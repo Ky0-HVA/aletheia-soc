@@ -1,0 +1,84 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: flink-taskmanager
+  namespace: aletheia
+  labels: { app: flink, component: taskmanager }
+spec:
+  serviceName: flink-taskmanager
+  replicas: 3
+  selector: { matchLabels: { app: flink, component: taskmanager } }
+  template:
+    metadata:
+      labels: { app: flink, component: taskmanager }
+    spec:
+      serviceAccountName: flink
+      initContainers:
+      - name: wait-jm
+        image: busybox:1.37
+        command: ["sh","-c","until nc -z flink-jobmanager 6123; do sleep 2; done"]
+      containers:
+      - name: taskmanager
+        image: flink:2.2.1-java17
+        args: ["taskmanager"]
+        env:
+        - name: FLINK_PROPERTIES
+          value: |
+            jobmanager.rpc.address: flink-jobmanager
+            taskmanager.memory.process.size: 4352m
+            taskmanager.memory.jvm-metaspace.size: 512m
+            taskmanager.memory.jvm-overhead.min: 256m
+            taskmanager.memory.jvm-overhead.max: 409m
+            taskmanager.memory.network.fraction: 0.10
+            taskmanager.memory.network.min: 256m
+            taskmanager.memory.network.max: 512m
+            taskmanager.memory.framework.off-heap.size: 128m
+            taskmanager.memory.managed.fraction: 0.35
+            taskmanager.memory.managed.size: 1430m
+            taskmanager.numberOfTaskSlots: 4
+            classloader.check-leaked-classloader: false
+            state.backend.type: rocksdb
+            state.backend.rocksdb.memory.managed: true
+            state.backend.rocksdb.compaction.style: LEVEL
+            state.backend.rocksdb.compaction.level.use-dynamic-size: true
+            state.backend.rocksdb.writebuffer.size: 64mb
+            state.backend.rocksdb.writebuffer.count: 3
+            state.backend.rocksdb.thread.num: 2
+            state.backend.rocksdb.compression.per.level: LZ4_COMPRESSION
+            state.checkpoints.dir: s3://soc-checkpoints/cluster
+            high-availability.type: kubernetes
+            high-availability.cluster-id: aletheia-flink-rgw
+            kubernetes.cluster-id: aletheia-flink-rgw
+            kubernetes.namespace: aletheia
+            high-availability.storageDir: s3://soc-checkpoints/ha
+            s3.endpoint: http://rook-ceph-rgw-soc.rook-ceph.svc.cluster.local
+            s3.path.style.access: true
+        - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-writer-credentials, key: access-key } } }
+        - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-writer-credentials, key: secret-key } } }
+        - { name: AWS_REGION, value: us-east-1 }
+        - { name: AWS_ENDPOINT_URL_S3, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+        - { name: AWS_ENDPOINT_URL,    valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+        - { name: ENABLE_BUILT_IN_PLUGINS, value: "flink-s3-fs-presto-2.2.1.jar" }
+        - { name: KAFKA_USER, valueFrom: { secretKeyRef: { name: aletheia-kafka-credentials, key: username } } }
+        - { name: KAFKA_PASS, valueFrom: { secretKeyRef: { name: aletheia-kafka-credentials, key: password } } }
+        volumeMounts:
+        - { name: tm-state,   mountPath: /opt/flink/state }
+        - { name: aletheia-ca, mountPath: /etc/ssl/aletheia-ca, readOnly: true }
+        - { name: weights,    mountPath: /etc/aletheia, readOnly: true }
+        resources:
+          requests: { memory: 4352Mi, cpu: 500m }
+          limits:   { memory: 4896Mi, cpu: 4000m }
+      volumes:
+      - { name: aletheia-ca, configMap: { name: aletheia-ca-bundle, optional: true } }
+      - name: weights
+        projected:
+          sources:
+          - { configMap: { name: threat-score-weights } }
+          - { configMap: { name: offline-ioc-list } }
+          - { configMap: { name: sigma-rules, optional: true } }
+  volumeClaimTemplates:
+  - metadata: { name: tm-state }
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: local-path
+      resources: { requests: { storage: 20Gi } }

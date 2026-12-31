@@ -1,0 +1,92 @@
+name: internal_network_scan
+title: "Internal network scan from one source"
+hypothesis: |
+  An intruder inside maps the network before it moves: one source reaching many internal hosts
+  (horizontal: who answers on 445, 389, 3389, 88?) or many ports on one internal host (vertical: what
+  does this server run?), in minutes. No other hunt reads internal-to-internal flows — 62.8% of the
+  lab's firewall rows — and `external_fanout` drops every private destination.
+
+  Counted per 10-minute window. Discovery protocols every host speaks to its neighbours (NetBIOS name
+  and datagram, mDNS, SSDP, LLMNR, WS-Discovery, DHCP, NTP) and broadcast addresses are not a scan.
+  An authorised scanner, NMS or backup server is declared in the tenant's known environment
+  with this hunt in its scope; the bridge reads it on the alert.
+
+  Thresholds: 20+ internal hosts from one source (horizontal) or 15+ ports on one host
+  (vertical) within 10 minutes. Emits at severity 3, and 4 when more than half the
+  attempts were blocked.
+mitre_tactics:    ["TA0007"]
+mitre_techniques: ["T1046", "T1018"]
+playbook:         network
+schedule:         "5 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT src_ip, scan_kind, dst_ip, ports, targets, attempts, blocked_share, window_start,
+         sim_run_id, sim_scenario, event_ids, first_seen, last_seen
+  FROM (
+    SELECT src_ip, 'horizontal' AS scan_kind, '' AS dst_ip, ports, targets, attempts, blocked_share,
+           w AS window_start, sim_run_id, sim_scenario, event_ids, first_seen, last_seen
+    FROM (
+      -- Aggregated first: the branch's constant `'' AS dst_ip` above would otherwise shadow the column.
+      SELECT
+        src_ip, w,
+        arrayStringConcat(arraySort(groupUniqArray(port)), ',') AS ports,
+        uniqExact(dst_ip) AS targets,
+        count() AS attempts,
+        round(countIf(outcome = 'blocked') / count(), 2) AS blocked_share,
+        {{ provenance }},
+        min(time) AS first_seen,
+        max(time) AS last_seen
+      FROM (
+        SELECT src_ip, dst_ip, toUInt32(ifNull(dst_port, 0)) AS port, outcome, time,
+               raw, event_id, toStartOfTenMinutes(time) AS w
+        FROM soc.events_all
+        WHERE tenant_id = '{{ tenant_id }}'
+          AND {{ window }}
+          AND class_uid = 4001
+          AND isIPv4String(src_ip) AND isIPv4String(dst_ip) AND src_ip != dst_ip
+          AND (isIPAddressInRange(src_ip, '10.0.0.0/8') OR isIPAddressInRange(src_ip, '172.16.0.0/12')
+               OR isIPAddressInRange(src_ip, '192.168.0.0/16'))
+          AND (isIPAddressInRange(dst_ip, '10.0.0.0/8') OR isIPAddressInRange(dst_ip, '172.16.0.0/12')
+               OR isIPAddressInRange(dst_ip, '192.168.0.0/16'))
+          AND NOT endsWith(dst_ip, '.255')
+          AND port NOT IN (67, 68, 123, 137, 138, 1900, 3702, 5353, 5355)
+      )
+      GROUP BY src_ip, w
+      HAVING targets >= 20
+    )
+    UNION ALL
+    SELECT
+      src_ip,
+      'vertical' AS scan_kind,
+      dst_ip,
+      arrayStringConcat(arraySort(groupUniqArray(port)), ',') AS ports,
+      uniqExact(port) AS targets,
+      count() AS attempts,
+      round(countIf(outcome = 'blocked') / count(), 2) AS blocked_share,
+      w AS window_start,
+      {{ provenance }},
+      min(time) AS first_seen,
+      max(time) AS last_seen
+    FROM (
+      SELECT src_ip, dst_ip, toUInt32(ifNull(dst_port, 0)) AS port, outcome, time,
+             raw, event_id, toStartOfTenMinutes(time) AS w
+      FROM soc.events_all
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND {{ window }}
+        AND class_uid = 4001
+        AND isIPv4String(src_ip) AND isIPv4String(dst_ip) AND src_ip != dst_ip
+        AND (isIPAddressInRange(src_ip, '10.0.0.0/8') OR isIPAddressInRange(src_ip, '172.16.0.0/12')
+             OR isIPAddressInRange(src_ip, '192.168.0.0/16'))
+        AND (isIPAddressInRange(dst_ip, '10.0.0.0/8') OR isIPAddressInRange(dst_ip, '172.16.0.0/12')
+             OR isIPAddressInRange(dst_ip, '192.168.0.0/16'))
+        AND NOT endsWith(dst_ip, '.255')
+        AND port NOT IN (0, 67, 68, 123, 137, 138, 1900, 3702, 5353, 5355)
+    )
+    GROUP BY src_ip, dst_ip, w
+    HAVING targets >= 15
+  )
+severity_expr: "4 if blocked_share > 0.5 else 3"
+iris:
+  case_title: "Internal {{ scan_kind }} scan — {{ src_ip }} → {{ targets }} targets ({{ tenant_id }})"
+  classification: "Discovery"

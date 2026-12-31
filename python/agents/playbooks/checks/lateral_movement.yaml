@@ -1,0 +1,171 @@
+domain: lateral_movement
+
+checks:
+  - id: lateral_movement.logons_from_address
+    question: Which hosts did this address log on to, with which accounts and how (network, remote desktop)?
+    applies_to: [ip]
+    role: any
+    needs: [targets]
+    sql: |
+      SELECT hostname, coalesce(target_user, user_name) AS account, actor_user, logon_type, auth_protocol,
+             rule_id, count() AS logons, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE src_ip = {entity}
+        AND {window}
+        AND (rule_id IN ('win_eid_4624', 'linux_auth_success') OR rule_id LIKE 'auth-success%')
+      GROUP BY hostname, account, actor_user, logon_type, auth_protocol, rule_id
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: targets, take: values, column: hostname}
+      - {fact: accounts, take: values, column: account}
+      - {fact: remote_logons, take: sum, column: logons, where: {logon_type: ['3', '10']}}
+    supports: "Network (3) or remote-desktop (10) logons from this address onto hosts it scanned or never used — the move itself."
+    refutes: "Logons onto the servers it always uses, with its own user. Only sources that record logons with the source address count."
+    stage: TA0008
+    mechanism: lateral.ssh
+    proof_role: precondition
+
+  - id: lateral_movement.logons_from_host
+    question: Which hosts did this machine log on to, or present explicit credentials to, with which accounts and how?
+    applies_to: [host]
+    role: any
+    needs: [targets]
+    sql: |
+      SELECT hostname, dst_hostname, coalesce(target_user, user_name) AS account, actor_user, logon_type,
+             auth_protocol, rule_id, count() AS logons, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {window}
+        AND ((src_hostname = {entity}
+              AND (rule_id IN ('win_eid_4624', 'linux_auth_success') OR rule_id LIKE 'auth-success%'))
+          OR (hostname = {entity} AND rule_id = 'win_eid_4648'))
+      GROUP BY hostname, dst_hostname, account, actor_user, logon_type, auth_protocol, rule_id
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: targets, take: values, column: [hostname, dst_hostname]}
+      - {fact: accounts, take: values, column: account}
+      - {fact: remote_logons, take: sum, column: logons, where: {logon_type: ['3', '10']}}
+    supports: "This machine's session reached others: a network or remote-desktop logon, or explicit credentials (4648) handed to a named server."
+    refutes: "Its own console logons and the servers its user always reaches. `src_hostname` keeps the source's spelling, so a full name or a different case is missed."
+    stage: TA0008
+    mechanism: lateral.ssh
+    proof_role: precondition
+
+  - id: lateral_movement.service_logons
+    question: Did this machine log on to a database, or open a database port on an internal peer, that it never used before?
+    applies_to: [host, ip]
+    role: any
+    needs: [targets, network]
+    baseline: true
+    sql: |
+      SELECT hostname, dst_ip, dst_hostname, dst_port, coalesce(target_user, user_name) AS account, rule_id, outcome,
+             count() AS sessions, min(time) AS first_seen, max(time) AS last_seen,
+             any(device_vendor) AS device_vendor, any(device_product) AS device_product, any(device_name) AS device_name
+      FROM {events}
+      WHERE {entity.src}
+        AND ({baseline} OR {window})
+        AND ((class_uid = 4001 AND direction = 'internal' AND dst_port IN {list:database_services.ports}
+              AND ifNull(outcome, '') NOT IN ('blocked', 'failure') AND ifNull(bytes_in, 1) > 0)
+          OR (rule_id LIKE 'auth-success%' AND rule_id ILIKE {list:database_services.marker}))
+      GROUP BY hostname, dst_ip, dst_hostname, dst_port, account, rule_id, outcome
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_sessions, take: new, column: first_seen}
+      - {fact: new_targets, take: values, column: [dst_hostname, dst_ip, hostname], since: first_seen}
+      - {fact: accounts, take: values, column: account, since: first_seen}
+    supports: "A web or application tier reaching a database it never used, or logging on to one as a privileged login — the hop from the service to its data, which no admin protocol shows. A session that formed: a refused or unanswered port is a sweep's."
+    refutes: "The application's own connection string, over its whole baseline: an application server reaches its database every minute."
+    stage: TA0008
+    mechanism: lateral.database_service
+    proof_role: precondition
+    bears: {reading: malicious, fact: new_sessions, weight_tier: E2, mechanism: new_database_service_logon}
+
+  - id: lateral_movement.ssh_network_channels
+    question: Did this machine establish internal SSH network sessions (port 22 or SSH App-ID) to peers it never reached before?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    baseline: true
+    sql: |
+      SELECT dst_ip, dst_hostname, dst_port, app_name, outcome, count() AS sessions,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.src}
+        AND class_uid = 4001
+        AND direction = 'internal'
+        AND (dst_port = 22 OR app_name ILIKE '%ssh%')
+        AND ifNull(outcome, '') NOT IN ('blocked', 'failure')
+        AND ifNull(bytes_in, 1) > 0
+        AND ifNull(app_name, '') != 'incomplete'
+        AND ({baseline} OR {window})
+      GROUP BY dst_ip, dst_hostname, dst_port, app_name, outcome
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_ssh_peers, take: new, column: first_seen}
+      - {fact: ssh_peers, take: values, column: dst_ip}
+      - {fact: seen_before, take: seen_before, column: first_seen}
+    supports: "Established internal SSH flows (bytes returned, handshake completed) to a peer outside this machine's baseline."
+    refutes: "Zero established SSH flows in live network telemetry, or only baseline bastion or git peers."
+    stage: TA0008
+    mechanism: lateral.ssh
+    proof_role: precondition
+    bears:
+      - {reading: benign, fact: seen_before, weight_tier: B1}
+
+  - id: lateral_movement.ssh_daemon_children
+    question: Did an SSH daemon on this host spawn interactive shells or remote commands in the incident window?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT parent_process_name, process_name, user_name, any(cmd_line) AS command, count() AS launches,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND parent_process_name IN ('sshd', 'sshd.exe')
+        AND {window}
+      GROUP BY parent_process_name, process_name, user_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: launches, take: sum, column: launches}
+      - {fact: children, take: values, column: process_name}
+      - {fact: accounts, take: values, column: user_name}
+    supports: "An SSH daemon spawning shells or commands on the destination host — execution effect of an inbound SSH lateral move."
+    refutes: "No process started under sshd on this host in the window."
+    stage: TA0008
+    mechanism: lateral.ssh
+    proof_role: effect
+
+  - id: lateral_movement.ssh_peer_baseline
+    question: Did this machine routinely establish internal SSH sessions to the same peers before the incident window?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    baseline: true
+    sql: |
+      SELECT dst_ip, dst_port, count() AS sessions, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.src}
+        AND class_uid = 4001
+        AND direction = 'internal'
+        AND (dst_port = 22 OR app_name ILIKE '%ssh%')
+        AND ifNull(outcome, '') NOT IN ('blocked', 'failure')
+        AND ifNull(bytes_in, 1) > 0
+        AND ({baseline} OR {window})
+      GROUP BY dst_ip, dst_port
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: seen_before_ssh, take: seen_before, column: first_seen}
+      - {fact: baseline_peers, take: values, column: dst_ip, before: first_seen, since: last_seen}
+    supports: "Established internal SSH sessions to the same peers before the incident window: routine bastion, Git, or configuration-management traffic."
+    refutes: "No prior internal SSH history exists for these peers before the incident window."
+    stage: TA0008
+    mechanism: lateral.ssh
+    proof_role: anchor
+    bears: {reading: benign, fact: seen_before_ssh, weight_tier: B1}

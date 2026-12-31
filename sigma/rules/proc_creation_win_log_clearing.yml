@@ -1,0 +1,39 @@
+title: Windows Event Log Cleared from the Command Line
+id: 5595a3d3-b0a8-40e7-94ac-bd5f8bc1dd2a
+status: test
+description: |
+  An event log cleared with wevtutil or the PowerShell event-log cmdlets. Clearing logs wholesale
+  is post-compromise anti-forensics; routine operations archive logs, they do not wipe them. The
+  realtime counterpart of the command-line half of the `log_clearing` hunt.
+author: Aletheia SOC
+date: 2026-10-04
+tags:
+  - attack.defense-evasion
+  - attack.t1070.001
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_wevtutil:
+    - CommandLine|contains:
+        - 'wevtutil cl '
+        - 'wevtutil.exe cl '
+        - 'wevtutil clear-log '
+        - 'wevtutil.exe clear-log '
+    - OriginalFileName: 'wevtutil.exe'
+      CommandLine|contains:
+        - ' cl '
+        - ' clear-log '
+    - CommandLine|re|i: '\bwevtutil(\.exe)?"?\s+(cl|clear-log)\s'
+  selection_dotnet:
+    CommandLine|contains|all:
+      - 'eventlogsession'
+      - '.clearlog('
+  selection_powershell:
+    CommandLine|contains:
+      - 'clear-eventlog'
+      - 'remove-eventlog'
+  condition: 1 of selection_*
+falsepositives:
+  - Lab rebuilds that reset their logs on purpose
+level: high

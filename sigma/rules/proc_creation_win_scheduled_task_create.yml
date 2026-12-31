@@ -1,0 +1,38 @@
+title: Scheduled Task Created or Changed
+id: 60a8b0fa-fdbe-477e-914c-38d10da1db2b
+status: test
+description: |
+  A scheduled task registered or changed with schtasks or the ScheduledTasks cmdlets. Registration
+  only: listing tasks (`/query`) is what admins and monitoring agents run all day. The realtime
+  counterpart of the Windows half of the `scheduled_task_persistence` hunt.
+author: Aletheia SOC
+date: 2026-10-04
+tags:
+  - attack.persistence
+  - attack.execution
+  - attack.t1053.005
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  schtasks_img:
+    - Image|endswith: '\schtasks.exe'
+    - OriginalFileName: 'schtasks.exe'
+  schtasks_cli:
+    CommandLine|contains|windash:
+      - ' -create'
+      - ' -change'
+  selection_cmdlet:
+    CommandLine|contains:
+      - 'register-scheduledtask'
+      - 'new-scheduledtask'
+  selection_com:
+    CommandLine|contains|all:
+      - 'schedule.service'
+      - 'registertaskdefinition'
+  filter_servicing:
+    ParentImage|endswith: '\tiworker.exe'
+  condition: ((schtasks_img and schtasks_cli) or 1 of selection_*) and not filter_servicing
+falsepositives:
+  - Software installers and management agents that register their own tasks
+level: medium

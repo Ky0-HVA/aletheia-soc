@@ -1,0 +1,203 @@
+category: cloud
+description: Cloud/control-plane alerts (root API use, IAM privilege escalation, bulk export, Kubernetes RBAC, hypervisor control plane).
+investigation_phases:
+  - id: 1
+    name: "Entity Graph"
+    todo: "Which identities and resources this principal touched across cloud IAM, Kubernetes control plane, and hypervisor layers"
+    checks: ["cloud.call_trail", "cloud.source_addresses"]
+    evidence: "Alert identity ARN/principal, target resources, source IP/ASN/region (in raw line), user agent, and 24h corroborating alerts."
+    if_found: "Separate sessions by principal, source, client, namespace and time. Check each touched resource before treating it as compromised."
+    if_empty: "If caller identity is blank or control-plane audit is missing (`BLIND`), pivot from host/case context and keep scope unmeasured."
+  - id: 2
+    name: "Call trail"
+    todo: "Every API call by this identity in the 24h around the alert, not just the flagged one; identify first-seen calls, console sign-ins, and swarm attempts"
+    checks: ["cloud.call_trail", "cloud.first_calls", "cloud.console_signins", "cloud.swarm_got_through", "cloud.source_addresses"]
+    evidence: "Full CloudTrail/audit call sequence, first-seen verbs, console login events, refused vs succeeded calls, and raw source region."
+    if_found: "Compare pre-alert changes with later calls by session. At 200 rows split the window and rerun. Mark any unexamined interval BLIND."
+    if_empty: "A familiar IP supports automation only. Verify coverage, grants, new credentials and resource changes independently."
+  - id: 3
+    name: "Grant provenance"
+    todo: "The IAM changes before the call that could have granted it (Attach*Policy, Put*Policy, CreateRole, AddUserToGroup); CloudTrail does not record which policy allowed a call"
+    checks: ["cloud.grant_changes", "cloud.grant_baseline", "cloud.k8s_control_plane_tamper", "cloud.k8s_control_plane_baseline"]
+    evidence: "IAM/RBAC grant events prior to the flagged call, GitOps/Terraform baseline history, and webhook/NetworkPolicy mutations."
+    if_found: "Add the grantor identity, modified policy/role/RBAC binding, and any admission/NetworkPolicy tamper event to breach root-cause scope; open `persistence` branch on unbaselined grants."
+    if_empty: "Bound the negative to the observed grants, period and provider. Check earlier permissions and credential misuse. A GitOps baseline supports automation and cannot refute abuse."
+  - id: 4
+    name: "Resource impact"
+    todo: "What the touched resource holds — bulk data reads/exports, destructive object-storage write-then-delete ransomware (`storage_write_then_delete`), credentials, Kubernetes clusters, or hypervisor control plane access"
+    checks: ["cloud.data_access", "cloud.cluster_exec", "cloud.hypervisor_control"]
+    evidence: "S3/object bulk reads, PutObject+DeleteObject/versioning/Object Lock tampering (`storage_write_then_delete`), KMS/Secrets Manager reads, EKS/K8s pod exec/token minting, and vSphere snapshot/network/syslog edits."
+    if_found: "Open `data_exfiltration` on bulk secret/object reads, flag cloud ransomware/extortion scope on write-then-delete or versioning/Object Lock edits, `container` on cluster exec, `persistence` on webhook tamper, `ransomware` on a hypervisor control change, and mark downstream compromised workloads/keys in scope."
+    if_empty: "Document the exact actions and regions covered. A missing impact record alone cannot establish that a call was blocked."
+  - id: 5
+    name: "Persistence in the plane"
+    todo: "New keys, roles, OAuth/federation trusts, service account tokens, or webhook backdoors created after the alert"
+    checks: ["cloud.new_credentials", "cloud.grant_changes", "cloud.k8s_control_plane_tamper"]
+    evidence: "CreateAccessKey, CreateUser, UpdateAssumeRolePolicy, `serviceaccounts/token` minting, and post-alert ClusterRoleBinding creation."
+    if_found: "Include every newly minted key, shadow admin role, token, and federated trust in coordinated revocation scope."
+    if_empty: "Record which post-alert mechanisms were covered. Check earlier keys, trusts, RBAC and activity in other regions before clearing persistence."
+  - id: 6
+    name: "Synthesis"
+    todo: "Verdict + MITRE map + IOCs + timeline; record any control-plane log source or region visibility that remained BLIND"
+    checks: ["cloud.call_trail", "cloud.grant_changes", "cloud.data_access", "cloud.new_credentials"]
+    evidence: "Unified timeline linking caller session, grant provenance, resource data/exec impact, and persisted credentials."
+    if_found: "Trigger coordinated 7-phase response across compromised keys, IAM grants, K8s/hypervisor controls, and exposed data."
+    if_empty: "Keep open on any required blind source. Dismiss only if no attack-related line remains AND (complete required logs do not confirm the triggering event OR the customer confirms this activity with no impact)."
+response_tasks:
+  - id: preserve-cloud-audit-evidence
+    action: "export the full CloudTrail/K8s/vSphere audit window, touched IAM policy JSONs, and role trust docs before revoking grants"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only snapshot of control-plane events and IAM policies"
+    auto_execute: false
+  - id: contain-disable-cloud-key
+    action: "disable the key/role and revoke its sessions"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: accounts
+    service_impact: "a workload that calls with this key or role fails until it is re-issued"
+    precautions:
+      - "Read cloud.call_trail for the key's legitimate callers before disabling it"
+    auto_execute: false
+  - id: notify-cloud-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify cloud platform/workload owners, IAM security, and legal/compliance if secret stores or customer buckets were read"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "notification only; informs downstream key rotation and data assessment"
+    precautions:
+      - "Wait until key revocation and data-access scoping complete before triggering tenant/workload rotations"
+    auto_execute: false
+  - id: eradicate-remove-cloud-grants
+    action: "remove attacker-created grants and principals"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: accounts
+    service_impact: "access granted through them ends"
+    precautions:
+      - "Export each grant and principal's policy before removing it"
+      - "Confirm with the account owner that none is a sanctioned change"
+    auto_execute: false
+  - id: verify-cloud-clean-state
+    action: "verify 0 active sessions, 0 shadow keys/ClusterRoleBindings, and restored admission/NetworkPolicy guardrails over 24h"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only audit verification against cloud/K8s control planes"
+    auto_execute: false
+  - id: recover-restore-cloud-policy
+    action: "restore the policy state"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: service
+    service_impact: "a rollback can revoke access granted legitimately after the incident began"
+    precautions:
+      - "Diff the current policy against the last known-good before restoring it"
+    auto_execute: false
+  - id: lessons-record-cloud
+    action: "record root cause, detection gap, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: false
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; this is the incident record"
+    auto_execute: false
+checklist:
+  - "Inspect `cloud.call_trail` and `cloud.source_addresses` across the full 24h window (plus raw log line for cloud region, unavailable in normalized columns)"
+  - "Correlate `cloud.grant_changes` and `cloud.grant_baseline` to determine whether the calling privilege was recently added vs long-standing GitOps/Terraform automation"
+  - "Check `cloud.first_calls` and `cloud.swarm_got_through` for anomalous first-time verbs (STS AssumeRole, GetSecretValue, PutBucketPolicy) or denied calls preceding a success"
+  - "Check `cloud.data_access` to verify whether secrets, KMS keys, snapshots, bulk S3/storage objects were read (`data_exfiltration`) OR destructively overwritten/deleted (`storage_write_then_delete` versioning/Object Lock sabotage)"
+  - "Check `cloud.k8s_control_plane_tamper`, `cloud.cluster_exec`, and `cloud.hypervisor_control` for Kubernetes webhooks/NetworkPolicy/RBAC edits or vSphere control-plane tampering"
+  - "Check `cloud.new_credentials` for newly minted IAM keys, federated trusts, or `serviceaccounts/token` persistence created after the flagged call"
+decision_logic: |
+  IF cloud.new_credentials or unbaselined cloud.grant_changes / cloud.k8s_control_plane_tamper succeeded AND corroborates with novel source IP or cloud.data_access:
+    VERDICT = CONFIRMED_CLOUD_COMPROMISE · revoke sessions/keys, open persistence and/or data_exfiltration scope
+  ELSE IF grant, credential and resource checks were complete AND no attack-related line remains AND (complete required logs do not confirm the triggering event OR the customer confirms this activity with no impact):
+    VERDICT = BENIGN_SANCTIONED_CONTROL_PLANE · record controller identity and maintenance ref
+  ELSE IF source IP is novel or data_access/grant_baseline returned UNMEASURED:
+    VERDICT = HOLD_FOR_REVIEW · verify out-of-band change ticket and caller session provenance with cloud owner
+  ELSE:
+    VERDICT = NEEDS_CONTAINMENT_REVIEW · escalate for key/session audit
+expected_outcomes:
+  benign:
+    - "Established Terraform/ArgoCD/Flux service principal performing recurring plan/apply in its historical region with documented baseline"
+    - "Sanctioned admin break-glass change matching an approved ticket and known corporate VPN/SSO source"
+  malicious:
+    - "Leaked IAM access key or STS token from an unfamiliar ASN/region enumerating IAM then reading Secrets Manager / S3 or minting new keys"
+    - "Principal deleting ValidatingWebhookConfiguration, altering NetworkPolicy, or disabling ESXi syslog via `cloud.hypervisor_control`"
+  ambiguous_needs_context:
+    - "First-seen admin API call from a known corporate CIDR without a visible change ticket — confirm via `@kira` or cloud owner before key revocation"
+common_mistakes:
+  - "Looking only at the single flagged API call instead of the 24h `cloud.call_trail` and preceding IAM grant events"
+  - "Missing the cloud region or error code because they only live in the `raw` CloudTrail record, not extracted columns"
+  - "Disabling a shared production IAM role before checking `cloud.call_trail` for legitimate dependent workloads"
+  - "Treating a noisy IAM recon burst as benign without verifying `cloud.swarm_got_through` for the one call that succeeded"
+escalate_if:
+  - "Root user activity or organization-wide SCP/trust-policy modification occurred"
+  - "Customer data buckets, KMS keys, or production secret stores were accessed from an untrusted external IP"
+  - "Kubernetes admission webhooks / NetworkPolicies or vSphere hypervisor logging were tampered with"
+time_budget:
+  total_minutes: 40
+  per_check:
+    cloud.call_trail: 8
+    cloud.grant_changes: 7
+    cloud.data_access: 8
+    cloud.new_credentials: 5
+    cloud.k8s_control_plane_tamper: 6
+    cloud.hypervisor_control: 6
+tora_hints:
+  - "Does this identity normally make this call, or is this the first time in its history?"
+  - "What else did the identity call in the same session — including `serviceaccounts/token` minting, admission webhook registration, or `NetworkPolicy` deletion (`cloud.k8s_control_plane_tamper`)?"
+  - "Was the permission or role that allowed this call granted or modified shortly before it, or does this principal have a baseline history as a GitOps/provisioning controller (`cloud.grant_baseline`, `cloud.k8s_control_plane_baseline`)?"
+  - "Is the source address one this identity has used before (the region is only in the raw line)?"
+scope:
+  pivot: user_name
+checks:
+  - cloud.swarm_got_through
+  - cloud.call_trail
+  - cloud.first_calls
+  - cloud.source_addresses
+  - cloud.console_signins
+  - cloud.grant_changes
+  - cloud.grant_baseline
+  - cloud.new_credentials
+  - cloud.data_access
+  - cloud.cluster_exec
+  - cloud.hypervisor_control
+  - cloud.k8s_control_plane_tamper
+  - cloud.k8s_control_plane_baseline
+branches:
+  - when: {check: cloud.source_addresses, fact: new_sources, above: 0}
+    open: credential_access
+    why: "The principal called from an address or client new in its history: whose key, and where else it was used."
+  - when: {check: cloud.console_signins, fact: without_mfa, above: 0}
+    open: credential_access
+    why: "A console sign-in with a password and no MFA."
+  - when: {check: cloud.grant_changes, fact: changes, above: 0}
+    open: persistence
+    why: "A policy, role or binding was granted: the provenance of the call, and what outlives the session."
+  - when: {check: cloud.new_credentials, fact: created, above: 0}
+    open: persistence
+    why: "Keys, users, login profiles or identity providers were created: a way back into the plane."
+  - when: {check: cloud.hypervisor_control, fact: changes, above: 0}
+    open: persistence
+    why: "SSH, the shell, lockdown, an account or a permission changed on the hypervisor."
+  - when: {check: cloud.hypervisor_control, fact: changes, above: 0}
+    open: ransomware
+    why: "A hypervisor control changed, or a guest was powered off or removed. Either can precede encryption below every guest: whether recovery data, defences and backups were touched, and where it spread."
+  - when: {check: cloud.data_access, fact: calls, above: 0}
+    open: data_exfiltration
+    why: "The principal read, copied or shared data in bulk — collection, and exfiltration if it left the account."
+  - when: {check: cloud.cluster_exec, fact: calls, above: 0}
+    open: container
+    entries: {fact: workloads, kind: workload}
+    why: "A shell, attach or privileged pod in the cluster — the workloads it reached, and a path to their node."
+  - when: {check: cloud.k8s_control_plane_tamper, fact: tamper_calls, above: 0}
+    open: persistence
+    why: "Admission webhooks or cluster network policies were altered: check control-plane persistence and exposed paths."

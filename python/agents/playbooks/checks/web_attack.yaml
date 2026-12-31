@@ -1,0 +1,315 @@
+domain: web_attack
+
+checks:
+  - id: web_attack.worker_children
+    question: Which processes did a web or application worker on this host start — a shell, a script host, a tool?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT parent_process_name, process_name, user_name, any(cmd_line) AS command, count() AS launches,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND {window}
+        AND parent_process_name IN {list:web_workers.process}
+      GROUP BY parent_process_name, process_name, user_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: children, take: values, column: process_name}
+      - fact: shells
+        take: values
+        column: process_name
+        in: [cmd.exe, powershell.exe, pwsh.exe, wscript.exe, cscript.exe, mshta.exe, rundll32.exe, regsvr32.exe, certutil.exe, bitsadmin.exe, net.exe, net1.exe, whoami.exe, sh, bash, dash, python, python3, perl, nc, ncat, curl, wget]
+      - {fact: launches, take: sum, column: launches}
+    supports: "A shell or a living-off-the-land binary under w3wp, httpd, nginx, tomcat, php-fpm or node — the exploit ran code. This is execution proof; an attempt in the access log is not."
+    refutes: "Only the worker's own helpers (csc.exe compiling a page, the app's scheduled jobs). Linux records no parent: there the access log and the timeline carry it."
+    stage: TA0002
+    mechanism: execution.webshell_spawn
+    proof_role: precondition
+    bears: {reading: malicious, fact: shells, weight_tier: E3, mechanism: web_worker_shell}
+
+  - id: web_attack.webroot_writes
+    question: Was a server page written under a web root, an upload directory or a plugin path on this host?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT rule_id, process_name, user_name, file_path, count() AS writes, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND file_path ILIKE {list:web_paths.marker}
+        AND file_path ILIKE {list:web_scripts.marker}
+      GROUP BY rule_id, process_name, user_name, file_path
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: files, take: values, column: file_path}
+      - {fact: writers, take: values, column: process_name}
+      - {fact: worker_files, take: values, column: file_path, where: {process_name: [w3wp.exe, httpd, httpd.exe, apache2, nginx, nginx.exe, tomcat.exe, tomcat8.exe, tomcat9.exe, tomcat10.exe, tomcat11.exe, java, java.exe, php-fpm, php-fpm7.0, php-fpm7.1, php-fpm7.2, php-fpm7.3, php-fpm7.4, php-fpm8.0, php-fpm8.1, php-fpm8.2, php-fpm8.3, php-fpm8.4, php-fpm8.5, php-fpm7, php-fpm80, php-fpm81, php-fpm82, php-fpm83, php-fpm84, php-fpm85, php-cgi, php-cgi.exe, php-cgi7.0, php-cgi7.1, php-cgi7.2, php-cgi7.3, php-cgi7.4, php-cgi8.0, php-cgi8.1, php-cgi8.2, php-cgi8.3, php-cgi8.4, php-cgi8.5, php.exe, node, node.exe, gunicorn, uwsgi, cmd.exe, powershell.exe, pwsh.exe, wscript.exe, cscript.exe, mshta.exe, certutil.exe, sh, bash, dash, python, python3, perl]}}
+    supports: "A page written by the worker itself or by a shell under it, outside a deployment — a webshell."
+    refutes: "A deployment by the release account at its usual time. No file event does NOT clear a webshell: a module or in-memory shell writes none (web_attack.server_modules)."
+    stage: TA0003
+    mechanism: persistence.webshell_write
+    proof_role: precondition
+    bears: {reading: malicious, fact: worker_files, weight_tier: E3, mechanism: webroot_webshell_write}
+
+  - id: web_attack.webroot_writer_history
+    question: Did the process the alert flagged write server pages under this host's web roots before the incident window — a deployment or an application that writes its own pages?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT process_name, user_name, count() AS writes, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND process_name IN {flagged:process_name}
+        AND ({baseline} OR {window})
+        AND file_path ILIKE {list:web_paths.marker}
+        AND file_path ILIKE {list:web_scripts.marker}
+      GROUP BY process_name, user_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: wrote_before, take: seen_before, column: first_seen}
+    supports: "The same process and account wrote pages under the web root before the window: a release or an application's own uploads."
+    refutes: "The flagged process never wrote a page here before the window."
+    stage: TA0003
+    mechanism: persistence.webshell_write
+    proof_role: anchor
+    bears: {reading: benign, fact: wrote_before, weight_tier: B1}
+
+  - id: web_attack.server_modules
+    question: Did a module, assembly or valve settle into a web worker on this host — installed by a command, or loaded new in the window?
+    applies_to: [host]
+    role: any
+    needs: [on_host, image_loads]
+    baseline: true
+    sql: |
+      SELECT rule_id, process_name, coalesce(image_loaded, cmd_line) AS module, any(user_name) AS account,
+             count() AS hits, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND ({baseline} OR {window})
+        AND ((rule_id = 'win_eid_7' AND process_name IN {list:web_workers.process})
+          OR (class_uid = 1007 AND cmd_line ILIKE {list:server_modules.marker}))
+      GROUP BY rule_id, process_name, module
+      ORDER BY first_seen DESC
+      LIMIT 200
+    reads:
+      - {fact: new_modules, take: new, column: first_seen}
+      - {fact: modules, take: values, column: module}
+    supports: "A module new to the worker in the window, or an install command — a fileless webshell that survives a page clean-up."
+    refutes: "The worker's own modules over its whole baseline. A module loaded without an install command is seen only in image loads (Sysmon event 7): without them the zero is BLIND, not a negative."
+    stage: TA0003
+    mechanism: persistence.webshell_write
+    proof_role: effect
+    bears: {reading: malicious, fact: new_modules, weight_tier: E3, mechanism: web_worker_module_install}
+
+  - id: web_attack.privilege_escalation
+    question: Did anything on this host try to turn a service account into SYSTEM or root — a Potato, a token tool, an escalation survey, a SUID change?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT rule_id, user_name, parent_process_name, process_name, any(cmd_line) AS command, count() AS hits,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND ((rule_id IN ('win_eid_4672', 'win_eid_4673') AND raw ILIKE {list:service_accounts.marker})
+          OR (class_uid = 1007 AND (cmd_line ILIKE {list:privesc_tools.marker}
+                                    OR cmd_line ILIKE {list:privesc_tools.flags})))
+      GROUP BY rule_id, user_name, parent_process_name, process_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: hits, take: sum, column: hits}
+      - {fact: commands, take: values, column: command}
+      - {fact: accounts, take: values, column: user_name}
+    supports: "A service account (IIS APPPOOL, NT SERVICE, www-data) followed by SYSTEM or root on the same chain — the Potato family needs no exploit, only SeImpersonate. The account's change itself is endpoint.process_tree's `escalations`, whatever the tool is called."
+    refutes: "Special privileges assigned to the usual administrators only: a logon's 4672 is no command. Once SYSTEM or root is reached, rebuild — nothing on the host can be trusted."
+    stage: TA0004
+    mechanism: privesc.service_to_system
+    proof_role: precondition
+    bears: {reading: malicious, fact: commands, weight_tier: E3, mechanism: service_to_system_privesc}
+
+  - id: web_attack.config_secrets
+    question: Did anything on this host read or copy an application's secrets — web.config, a machine key, connection strings, a key store, cloud credentials?
+    applies_to: [host]
+    role: any
+    needs: [on_host, file_reads]
+    sql: |
+      SELECT rule_id, user_name, process_name, coalesce(cmd_line, file_path, rule_description) AS touched,
+             count() AS hits, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND ((class_uid = 1007 AND cmd_line ILIKE {list:app_secrets.marker})
+          OR (rule_id IN ('win_eid_11', 'win_eid_15') AND file_path ILIKE {list:app_secrets.marker})
+          OR (rule_id = 'win_eid_4663' AND raw ILIKE {list:app_secrets.marker}))
+      GROUP BY rule_id, user_name, process_name, touched
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: hits, take: sum, column: hits}
+      - {fact: touched, take: values, column: touched}
+    supports: "A signing or machine key, or a connection string, read by the worker's chain — it outlives patching: a patched server can be re-entered on a forged request."
+    refutes: "Only the deployment tooling. A command or a copy shows in process and file events; a read — a worker loading the machine key — only in file-read auditing: without it the zero is BLIND, not a negative."
+    stage: TA0006
+    mechanism: credential.store_or_memory_dump
+    proof_role: precondition
+    bears: {reading: malicious, fact: hits, weight_tier: E3, mechanism: app_secret_access}
+
+  - id: web_attack.database_abuse
+    question: Did a database service on this host start a command interpreter or another program, or run the statements that turn it into a command runner (xp_cmdshell, COPY FROM PROGRAM, a UDF)?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT event_id, time, hostname, rule_id, user_name, actor_user, session_id, parent_process_name, parent_pid, parent_cmd_line,
+             process_name, process_pid, process_path, original_file_name, process_hash, coalesce(cmd_line, raw) AS command,
+             (class_uid = 1007 AND parent_process_name IN {list:db_workers.process}
+               AND (ifNull(process_name, '') IN ('cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh', 'wscript.exe', 'cscript.exe', 'mshta.exe', 'powershell_ise.exe', 'wsl.exe', 'bash.exe', 'sh.exe', 'sh', 'bash', 'dash', 'ash', 'zsh', 'ksh', 'busybox')
+                 OR match(ifNull(process_name, ''), '^(python|perl|ruby|php|node|lua|tclsh)[0-9.]*(\\.exe)?$')
+                 OR lower(ifNull(original_file_name, '')) IN ('cmd.exe', 'powershell.exe', 'pwsh.dll', 'wscript.exe', 'cscript.exe', 'mshta.exe', 'powershell_ise.exe', 'wsl.exe', 'bash.exe', 'sh.exe', 'python.exe', 'perl.exe'))) AS interpreter,
+             (url_path IS NULL AND raw ILIKE {list:db_workers.marker}) AS statement,
+             ((match(lower(ifNull(cmd_line, '')), '^((/usr)?/bin/|"?[a-z]:\\\\windows\\\\(system32|syswow64)\\\\)?(((ba|da)?sh[ \\t]+-c|cmd(\\.exe)?"?[ \\t]+/c)[ \\t]+["\\x27]?)?(test[ \\t]+![ \\t]+-f[ \\t]+["\\x27]?[a-z0-9_./][a-z0-9_./-]*["\\x27]?[ \\t]*&&[ \\t]*)?((/usr(/local)?)?/bin/)?((cp|copy)([ \\t]+(-[a-z]+|/y))?([ \\t]+["\\x27]?[a-z0-9_./\\\\][a-z0-9_.:/\\\\-]*["\\x27]?){2}|pgbackrest[ \\t]+--stanza=[a-z0-9_.-]+[ \\t]+archive-(push|get)([ \\t]+["\\x27]?[a-z0-9_./][a-z0-9_./-]*["\\x27]?){1,2}|wal-g[ \\t]+wal-(push|fetch)([ \\t]+["\\x27]?[a-z0-9_./][a-z0-9_./-]*["\\x27]?){1,2})["\\x27]?[ \\t]*$')
+                 AND match(lower(ifNull(cmd_line, '')), 'pg_(wal|xlog)[/\\\\]([0-9a-f]{24}|[0-9a-f]{8}\\.history|recovery(xlog|history))'))
+               OR match(lower(ifNull(cmd_line, '')), '^((/usr)?/bin/)?((ba|da)?sh[ \\t]+-c[ \\t]+["\\x27]?)?(((/usr)?/bin/)?locale[ \\t]+-a|wsrep_sst_[a-z0-9_-]+([ \\t]+["\\x27]?[a-z0-9_./:-][a-z0-9_.,:/@=-]*["\\x27]?)+)["\\x27]?[ \\t]*$')) AS routine
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND (class_uid IS NULL OR class_uid != 6003 OR rule_id IS NULL
+          OR (rule_id NOT LIKE 'ch-query-%' AND rule_id NOT LIKE 'audit-llm-%'))
+        AND ((class_uid = 1007 AND parent_process_name IN {list:db_workers.process}
+              AND ifNull(process_name, '') NOT IN {list:db_workers.helpers})
+          OR (url_path IS NULL AND raw ILIKE {list:db_workers.marker}))
+      ORDER BY routine, interpreter DESC, statement DESC, time
+      LIMIT 5 BY parent_process_name, user_name, command
+      LIMIT 200
+    reads:
+      - {fact: hits, take: rows}
+      - {fact: children, take: values, column: process_name}
+      - {fact: role_lines, take: rows, where: {interpreter: ['1', 'True', 'true'], routine: ['0', 'False', 'false']}}
+      - {fact: statements, take: rows, where: {statement: ['1', 'True', 'true']}}
+      - {fact: launches, take: rows, where: {interpreter: ['0', 'False', 'false'], statement: ['0', 'False', 'false'], routine: ['0', 'False', 'false']}}
+    supports: "The database service starting a command interpreter is work outside its role: someone runs operating-system commands through the engine. Trace what the command ran and fetched, which file, and who logged in to the database (sa, root, postgres)."
+    refutes: "The database's own helpers, its log archiving and its replica copy. A copy or archive tool it starts is no proof, however often. Database audit logs are rarely ingested; the program under the service is what this reads. A request carrying the same words is an attempt (public_service.injection_requests), not this."
+    stage: TA0002
+    mechanism: execution.database_command
+    proof_role: precondition
+    bears:
+      - {reading: malicious, fact: role_lines, weight_tier: E3, mechanism: database_command_execution, alone: true}
+      - {reading: malicious, fact: statements, weight_tier: E3, mechanism: database_command_execution}
+      - {reading: malicious, fact: launches, weight_tier: E2, mechanism: database_command_execution}
+
+  - id: web_attack.staging
+    question: Was data gathered to leave this host — an archive built, a database exported, a bulk copy or sync started?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT user_name, parent_process_name, process_name, any(cmd_line) AS command, count() AS runs,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND {window}
+        AND (process_name IN {list:staging_tools.process} OR cmd_line ILIKE {list:staging_tools.marker})
+      GROUP BY user_name, parent_process_name, process_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: runs, take: sum, column: runs}
+      - {fact: tools, take: values, column: process_name}
+    supports: "An archive or a dump in a temporary or public path, then a connection out to a destination new for the host (network.new_external)."
+    refutes: "The backup job under its own account at its usual hour."
+    stage: TA0009
+    mechanism: collection.host_staging
+    proof_role: precondition
+    bears: {reading: malicious, fact: runs, weight_tier: E2, mechanism: collection_staging}
+
+  - id: web_attack.inbound_web_sessions
+    question: Did external or internal clients establish active HTTP or HTTPS sessions to this web host in the incident window?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    sql: |
+      SELECT src_ip, dst_port, app_name, outcome, count() AS sessions,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.dst}
+        AND class_uid = 4001
+        AND dst_port IN {list:web_services.ports}
+        AND ifNull(outcome, '') NOT IN ('blocked', 'failure')
+        AND ifNull(bytes_in, 1) > 0
+        AND {window}
+      GROUP BY src_ip, dst_port, app_name, outcome
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: sessions, take: sum, column: sessions}
+      - {fact: clients, take: values, column: src_ip}
+    supports: "Active network sessions reached the host's web ports during the window — network precondition for web shell invocation."
+    refutes: "Zero answered network connections reached the host's web ports in the window."
+    stage: TA0002
+    mechanism: execution.webshell_spawn
+    proof_role: precondition
+
+  - id: web_attack.worker_post_exploit_egress
+    question: Did this web host initiate outbound or internal non-DNS connections to destinations never contacted before the incident window?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    baseline: true
+    sql: |
+      SELECT dst_ip, dst_port, direction, count() AS connections,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.src}
+        AND class_uid = 4001
+        AND direction IN ('outbound', 'internal')
+        AND ifNull(dst_port, 0) != 53
+        AND ({baseline} OR {window})
+      GROUP BY dst_ip, dst_port, direction
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_egress, take: new, column: first_seen}
+      - {fact: destinations, take: values, column: dst_ip, since: first_seen}
+    supports: "New outbound or internal connections initiated from the web server after worker activity — callback or lateral pivot effect."
+    refutes: "All outbound and internal connections from the web host match its baseline."
+    stage: TA0002
+    mechanism: execution.webshell_spawn
+    proof_role: effect
+
+  - id: web_attack.worker_children_baseline
+    question: Did the web or application workers on this host routinely start the same helper child processes before the incident window?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT parent_process_name, process_name, count() AS launches,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND parent_process_name IN {list:web_workers.process}
+        AND ({baseline} OR {window})
+      GROUP BY parent_process_name, process_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: seen_before_children, take: seen_before, column: first_seen}
+    supports: "The same web worker child processes ran on this host prior to the incident window (compilers, scheduled workers)."
+    refutes: "No prior history of web worker child processes exists on this host before the window."
+    stage: TA0002
+    mechanism: execution.webshell_spawn
+    proof_role: anchor
+    bears: {reading: benign, fact: seen_before_children, weight_tier: B1}

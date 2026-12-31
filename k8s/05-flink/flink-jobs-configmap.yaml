@@ -1,0 +1,357 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: flink-job-submitter
+  namespace: aletheia
+spec:
+  ttlSecondsAfterFinished: 86400
+  backoffLimit: 0
+  template:
+    metadata:
+      labels: { app: flink, component: job-submitter }
+    spec:
+      restartPolicy: Never
+      initContainers:
+      - name: wait-jm
+        image: busybox:1.37
+        command:
+        - sh
+        - -c
+        - |
+          n=0
+          until wget -qO- http://flink-jobmanager:8081/overview >/dev/null 2>&1; do
+            n=$((n+3))
+            if [ "$n" -ge 300 ]; then
+              echo "[wait-jm] GAVE UP after ${n}s — http://flink-jobmanager:8081/overview never answered."
+              echo "[wait-jm] the probe, unmuted:"
+              wget -S -T 5 -O /dev/null http://flink-jobmanager:8081/overview 2>&1 | tail -6
+              exit 1
+            fi
+            sleep 3
+          done
+      containers:
+      - name: submit
+        image: flink:2.2.1-java17
+        env:
+        - { name: KAFKA_USER,     valueFrom: { secretKeyRef: { name: aletheia-kafka-credentials, key: username } } }
+        - { name: KAFKA_PASS,     valueFrom: { secretKeyRef: { name: aletheia-kafka-credentials, key: password } } }
+        - { name: CATALOG_TOKEN,  valueFrom: { secretKeyRef: { name: iceberg-catalog-token, key: token } } }
+        - { name: S3_ENDPOINT,    valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+        command: ["bash","-c"]
+        args:
+        - |
+          set -u
+          JAR=/jobs/aletheia-flink-jobs.jar
+          if [ ! -f "$JAR" ]; then
+            echo "[ERR] jar not present at $JAR — build it via 'make build-flink-jobs' first"
+            exit 1
+          fi
+          # NB: HADOOP_CLASSPATH is scoped to the OCSFIcebergSinkJob submit BELOW — NOT global. Setting
+          # it globally put the shaded jar on the client 'app' classloader for every job, which broke the
+          # 3 realtime jobs with a LinkageError on committedOffsets(OffsetResetStrategy) (see that note).
+          # S2.3 — SASL_SSL by default. Override SECURITY_PROTOCOL=SASL_PLAINTEXT
+          # for lab runs without TLS.
+          SECURITY_PROTOCOL="${SECURITY_PROTOCOL:-SASL_SSL}"
+          CA_LOCATION="${CA_LOCATION:-/etc/ssl/aletheia-ca/ca.crt}"
+          JM=flink-jobmanager:8081
+          REST=http://flink-jobmanager:8081
+          # ONE JOB AT A TIME: stop it with a savepoint, submit it again from that savepoint, then the next. A job
+          # cancelled without one loses its state: CEP, ThreatScore and UEBA their windows; a lake sink resumes at its
+          # group's committed offsets, which need not match the lake's last commit (it once read the topic from
+          # earliest(), and each deploy wrote Kafka's whole retention into the lake again). A stop
+          # pass over every job before any submit left the lake sink stopped when a later job could not
+          # be stopped (lab 10-27: CEP was RESTARTING, its stop failed, the sink stayed FINISHED and the lake took
+          # no row until someone looked). Now each job is down only for its own cycle, and only the four named
+          # below are touched: a CompactionJob the CronJob runs is left to finish.
+          #   sink   (the lake sink): never cancelled. One that cannot be stopped with a savepoint keeps
+          #          running on the jar it has, and the Job fails with the job's own failure printed.
+          #   state  (CEP, ThreatScore, UEBA): they resume from their consumer group's committed offsets, so one
+          #          that cannot take a savepoint — a RESTARTING job has tasks that do not run, and none can be
+          #          taken of it — is cancelled and starts without its state, its failure printed first.
+          # The savepoints are kept by job name in $SPF until the job runs from its own, so the next run resumes
+          # one this run took and could not use. Drop a line from that file to start its job without state.
+          SPF=/jobs/savepoints.tsv
+          touch "$SPF" || { echo "[stop] cannot write $SPF — a savepoint could not be kept for the resubmit"; exit 1; }
+          sp_get() { awk -F'\t' -v n="$1" '$1 == n { p = $2 } END { print p }' "$SPF"; }
+          sp_put() {  # sp_put NAME [PATH]: keep PATH for NAME, or forget NAME
+            { awk -F'\t' -v n="$1" '$1 != n' "$SPF"; [ -z "${2:-}" ] || printf '%s\t%s\n' "$1" "$2"; } > "$SPF.tmp" \
+              && mv "$SPF.tmp" "$SPF"
+          }
+          # live NAME: "<jid> <STATE>" of each instance of NAME the JobManager has not ended (RUNNING, RESTARTING…).
+          # Fails when the JobManager cannot be listed: an empty answer must mean "none", never "could not ask".
+          live() {
+            local l
+            l=$(flink list -r -m "$JM" 2>&1) || { printf '%s\n' "$l" | tail -4 | sed 's/^/          /' >&2; return 1; }
+            printf '%s\n' "$l" | awk -F' : ' -v n="$1" 'NF >= 3 && length($2) == 32 && $2 ~ /^[0-9a-f]+$/ {
+              s = $3; st = $3; sub(/ \([A-Z_]+\)$/, "", s); sub(/^.*\(/, "", st); sub(/\)$/, "", st)
+              if (s == n) print $2, st }'
+          }
+          state_of() { flink list -a -m "$JM" 2>/dev/null | grep -F " : $1 : " | sed -nE 's/.*\(([A-Z_]+)\)$/\1/p' | tail -1; }
+          # cause JID: the job's latest failure as the JobManager holds it — where, the exception, its Caused-by lines.
+          cause() {
+            local body
+            body=$(curl -s --max-time 10 "$REST/jobs/$1/exceptions?maxExceptions=1" 2>&1)
+            if ! printf '%s' "$body" | grep -q '"stacktrace"'; then
+              echo "          the JobManager names no failure of $1: $(printf '%s' "$body" | head -c 300)"
+              return
+            fi
+            printf '%s' "$body" | grep -oE '"(taskName|location)":"[^"]*"' | head -2 | sed 's/^/          /'
+            printf '%s\n' "$body" | awk '{ gsub(/\\n/, "\n"); gsub(/\\t/, " "); print }' \
+              | sed -n 's/^.*"stacktrace":"//p; /^Caused by: /p' \
+              | head -8 | sed 's/^/          /'
+          }
+          # fin_sp JID: the savepoint a job that ended FINISHED took on its stop, from its checkpoint statistics.
+          fin_sp() {
+            curl -s --max-time 10 "$REST/jobs/$1/checkpoints" | sed -n 's/.*"savepoint":{//p' \
+              | grep -oE '"external_path":"[^"]+"' | head -1 | sed -E 's/^"external_path":"//; s/"$//'
+          }
+          # stop_sp JID: stop a RUNNING job with a savepoint and print the savepoint's path; print nothing when there
+          # is none. The client waits 16 min, past the 900 s checkpoint timeout, so a stop it reports failed did not
+          # complete; one that finishes as the client gives up is read back from the job's checkpoint statistics,
+          # so a sink that did stop is never taken for one still running.
+          stop_sp() {
+            local out sp i st
+            if out=$(flink stop -m "$JM" -Dclient.timeout=16min "$1" 2>&1 </dev/null); then
+              sp=$(printf '%s\n' "$out" | sed -n 's/^Savepoint completed\. Path: //p' | tail -1)
+              [ -n "$sp" ] && { echo "$sp"; return; }
+            fi
+            echo "[stop] the stop did not return a savepoint; flink said:" >&2
+            printf '%s\n' "$out" | grep -E '^(Caused by: |[a-z][A-Za-z0-9_.]*(Exception|Error)\b|Savepoint)' | head -6 \
+              | sed 's/^/          /' >&2
+            for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+              st=$(state_of "$1")
+              case "$st" in
+                FINISHED) fin_sp "$1"; return ;;
+                RUNNING|RESTARTING|FAILING|CANCELLING) sleep 5 ;;
+                *) return ;;
+              esac
+            done
+          }
+          ok=0; fail=0; failed=""; settle=""
+
+          # Each job submits INDEPENDENTLY. `flink run` builds the job graph CLIENT-SIDE here, so
+          # a job whose main() throws (e.g. OCSFIcebergSinkJob's Table-API path missing a provided
+          # dep, or a bad catalog/S3 config) fails at submit — and under the old `set -e` that
+          # aborted the whole script, so ThreatHuntingCEPJob (→ soc-cep-alerts → IRIS cases) NEVER
+          # ran. That is why one failure must not stop the others, and it still does not.
+          #
+          # What it must not do is exit 0. The rule was "exit 0 if ANY job submitted", and on
+          # 2026-09-07 that reported success for `3 ok, 1 failed: OCSFIcebergSinkJob` — the ONE job
+          # that writes the lake. Nothing downstream has a lake to read, so three of four is not a
+          # partial success, it is an outage with three quarters of a green tick. All four are
+          # required; the per-job ✓/✗ above stays the diagnostic.
+          # tasks JID: "<state> <tasks running> <tasks total>" of a job, from the JobManager's overview.
+          tasks() {
+            curl -s --max-time 10 "$REST/jobs/overview" | awk '{ gsub(/\},\{"jid"/, "}\n{\"jid\""); print }' \
+              | grep -F "\"jid\":\"$1\"" \
+              | sed -nE 's/.*"state":"([A-Z_]+)".*"tasks":\{"running":([0-9]+),.*"total":([0-9]+),.*/\1 \2 \3/p' | head -1
+          }
+          # running JID: every task of the job runs within 180s. A job reads RUNNING once it is scheduled, while its
+          # tasks still restore their state; a restore that fails sends it RESTARTING after it read RUNNING (lab 10-27:
+          # UEBA and ThreatScore "running from their savepoint", RESTARTING a minute later). A task runs only once
+          # its state is restored.
+          running() {
+            local jid="$1" t="" deadline=$(( $(date +%s) + 180 ))
+            while [ "$(date +%s)" -lt "$deadline" ]; do
+              t=$(tasks "$jid")
+              case "$t" in
+                "RUNNING "*) [ "$(echo "$t" | cut -d' ' -f2)" = "$(echo "$t" | cut -d' ' -f3)" ] \
+                               && [ "$(echo "$t" | cut -d' ' -f2)" -gt 0 ] && return 0 ;;
+                FAILED*|CANCELED*|FINISHED*|SUSPENDED*) echo "  [state] $jid is ${t%% *}"; cause "$jid"; return 1 ;;
+              esac
+              sleep 5
+            done
+            echo "  [state] $jid: ${t:-not listed} (state, tasks running, tasks total) after 180s"
+            cause "$jid"
+            return 1
+          }
+          # submit LABEL NAME ARGS…: from NAME's kept savepoint when there is one (claim mode: the job owns it and
+          # Flink deletes it once checkpoints supersede it), dropped from the file once the job runs. The pointer is
+          # the savepoint's `_metadata`, not its directory: a store that answers a HEAD on the directory's key as an
+          # object makes Flink open the directory as the metadata file, and every restore fails on 404 NoSuchKey.
+          submit() {
+            local label="$1" name="$2" sp out rc jid
+            shift 2
+            sp=$(sp_get "$name")
+            case "$sp" in ""|*/_metadata) ;; *) sp="${sp%/}/_metadata" ;; esac
+            echo "──────── [submit] $label${sp:+ from $sp} ────────"
+            if [ -n "$sp" ]; then
+              out=$(flink run -m "$JM" -d -s "$sp" -cm claim "$@" 2>&1); rc=$?
+            else
+              out=$(flink run -m "$JM" -d "$@" 2>&1); rc=$?
+            fi
+            if [ "$rc" -ne 0 ]; then
+              printf '%s\n' "$out"
+              echo "  ERR $label FAILED to submit (flink error above)"
+              return 1
+            fi
+            printf '%s\n' "$out" | tail -2
+            jid=$(printf '%s\n' "$out" | grep -oE 'JobID [0-9a-f]{32}' | tail -1 | cut -d' ' -f2)
+            if [ -z "$jid" ] || ! running "$jid"; then
+              echo "  ERR $label did not reach RUNNING"
+              if [ -n "$sp" ]; then
+                echo "      $sp stays in $SPF and the next run resumes it. Starting the job without state (drop its"
+                echo "      line there) loses that state; a lake sink then resumes at its group's committed offsets."
+              fi
+              return 1
+            fi
+            if [ -n "$sp" ]; then
+              sp_put "$name"
+              echo "  OK  $label running from its savepoint"
+            else
+              echo "  OK  $label running, started without a savepoint: a first start, or a job that could take none"
+            fi
+          }
+          # cycle LABEL NAME KIND ARGS…: stop every live instance of NAME, then submit NAME again.
+          cycle() {
+            local label="$1" name="$2" kind="$3" inst jid st sp n out
+            shift 3
+            inst=$(live "$name") || { echo "[stop] could NOT list jobs on $JM — $label left as it is"; return 1; }
+            while read -r jid st; do
+              [ -n "$jid" ] || continue
+              echo "[stop] $name ($jid, $st): savepoint, then stop"
+              sp=""
+              [ "$st" != RUNNING ] || sp=$(stop_sp "$jid")
+              if [ -n "$sp" ]; then
+                sp_put "$name" "$sp" || { echo "[stop] $name's savepoint $sp could not be kept in $SPF"; return 1; }
+                echo "[stop] $name → $sp"
+                continue
+              fi
+              echo "[stop] no savepoint of $name ($jid, $(state_of "$jid")). Its latest failure, from the JobManager:"
+              cause "$jid"
+              if [ "$kind" = sink ]; then
+                echo "[stop] NOT cancelled: started without its savepoint, a lake sink resumes at its group's committed"
+                echo "       offsets, not at the lake's last commit. It keeps running on the jar it has; the failure"
+                echo "       above is what to fix before the next deploy."
+                return 1
+              fi
+              echo "[stop] cancelling $name: it resumes from its consumer group's committed offsets, without its state"
+              if ! out=$(flink cancel -m "$JM" "$jid" 2>&1 </dev/null); then
+                printf '%s\n' "$out" | tail -4 | sed 's/^/          /'
+                echo "[stop] the cancel failed — $label not resubmitted"
+                return 1
+              fi
+              sp_put "$name"   # a savepoint kept from an earlier run is older than what this job had reached
+            done <<< "$inst"
+            if [ -z "$inst" ] && [ -z "$(sp_get "$name")" ]; then
+              # Nothing live and no savepoint kept: when the newest instance the JobManager remembers ended
+              # FINISHED, it was stopped with a savepoint whose path was never kept (a submitter deleted mid-stop),
+              # and that savepoint is resumed rather than the job started over.
+              jid=$(flink list -a -m "$JM" 2>/dev/null | awk -F' : ' -v n="$name" 'NF >= 3 {
+                s = $3; st = $3; sub(/ \([A-Z_]+\)$/, "", s); sub(/^.*\(/, "", st); sub(/\)$/, "", st)
+                if (s == n) { j = $2; t = st } } END { if (t == "FINISHED") print j }')
+              sp=""
+              [ -z "$jid" ] || sp=$(fin_sp "$jid")
+              if [ -n "$sp" ]; then
+                sp_put "$name" "$sp" && echo "[stop] $name ended FINISHED ($jid) with no savepoint kept: resuming $sp"
+              fi
+            fi
+            # The slots must be free before the submit: wait until NAME has no live instance, with a bound.
+            n=$(( $(date +%s) + 120 ))
+            while :; do
+              inst=$(live "$name") || { echo "[stop] could not re-list jobs — $label not resubmitted"; return 1; }
+              [ -z "$inst" ] && break
+              if [ "$(date +%s)" -ge "$n" ]; then
+                echo "[stop] $name is STILL live 120s after its stop — submitting would run it twice:"
+                printf '%s\n' "$inst" | sed 's/^/          /'
+                return 1
+              fi
+              sleep 5
+            done
+            submit "$label" "$name" "$@" && return 0
+            # A job that keeps state and could not restore it starts without it, from its consumer group's committed
+            # offsets, rather than stay down; a lake sink stays down with its savepoint kept.
+            [ "$kind" = state ] && [ -n "$(sp_get "$name")" ] || return 1
+            echo "[restore] $name did not restore its savepoint (above): it starts without its state"
+            inst=$(live "$name") || { echo "[restore] could not list jobs — $label not resubmitted"; return 1; }
+            while read -r jid st; do
+              [ -n "$jid" ] || continue
+              flink cancel -m "$JM" "$jid" >/dev/null 2>&1 </dev/null || echo "[restore] the cancel of $jid failed"
+            done <<< "$inst"
+            n=$(( $(date +%s) + 120 ))
+            while inst=$(live "$name") && [ -n "$inst" ]; do
+              [ "$(date +%s)" -lt "$n" ] || { echo "[restore] $name is still live 120s after its cancel"; return 1; }
+              sleep 5
+            done
+            sp_put "$name"
+            submit "$label" "$name" "$@"
+          }
+          run_job() {
+            if cycle "$@"; then ok=$((ok+1)); settle="$settle $2"; else fail=$((fail+1)); failed="$failed $1"; fi
+          }
+
+          # OCSFIcebergSinkJob ONLY: Iceberg's FlinkCatalogFactory.clusterHadoopConf() resolves
+          # org.apache.hadoop.conf.Configuration via the client/system ('app') classloader → the shaded
+          # jar (bundles hadoop-client-api) must be on HADOOP_CLASSPATH for this job. But that
+          # ALSO puts flink-connector-kafka on 'app', and since org.apache.flink.* is PARENT-FIRST,
+          # OffsetsInitializer then loads from 'app' while org.apache.kafka.* OffsetResetStrategy loads
+          # child-first from the user jar → LinkageError on committedOffsets(OffsetResetStrategy) for the
+          # 3 realtime jobs. The sink names no Kafka type in its start offsets so it's immune.
+          # Scope HADOOP_CLASSPATH to the sink; unset before the realtime jobs.
+          # The group is named for the store it was first written to beside another: its committed offsets are
+          # where the lake ends, and a group under another name would start somewhere else.
+          export HADOOP_CLASSPATH="$JAR"
+          run_job OCSFIcebergSinkJob insert-into_aletheia.soc.events sink \
+            -c io.aletheia.soc.OCSFIcebergSinkJob "$JAR" \
+            --kafka-bootstrap redpanda.aletheia.svc.cluster.local:9092 --kafka-topic soc-events,soc-old-events \
+            --kafka-user "$KAFKA_USER" \
+            --security-protocol "$SECURITY_PROTOCOL" --ssl-ca-location "$CA_LOCATION" \
+            --catalog-uri http://iceberg-rest-catalog.aletheia.svc.cluster.local:8181 --s3-endpoint "$S3_ENDPOINT" \
+            --warehouse s3://soc-staging/warehouse --table soc.events \
+            --group-id flink-iceberg-sink-ceph
+          unset HADOOP_CLASSPATH
+
+          run_job ThreatHuntingCEPJob ThreatHuntingCEPJob state \
+            -c io.aletheia.soc.ThreatHuntingCEPJob "$JAR" \
+            --kafka-bootstrap redpanda.aletheia.svc.cluster.local:9092 --kafka-topic soc-events \
+            --kafka-user "$KAFKA_USER" \
+            --security-protocol "$SECURITY_PROTOCOL" --ssl-ca-location "$CA_LOCATION" \
+            --alerts-topic soc-cep-alerts --cep-rules-file /etc/cep/cep-rules.yaml
+
+          # ThreatScoreJob also raises the two alerts that need no rule, each on the topic the bridge reads it on:
+          # a security product's own verdict of severity_id >= 4 (soc-sigma-alerts) and an event whose src_ip or
+          # dst_ip is an address of the IOC list (soc-ti-alerts). `--vendor-ioc off` stops both and keeps the graph.
+          run_job ThreatScoreJob ThreatScoreJob state \
+            -c io.aletheia.soc.ThreatScoreJob "$JAR" \
+            --kafka-bootstrap redpanda.aletheia.svc.cluster.local:9092 --kafka-topic soc-events \
+            --scores-topic soc-threat-scores --alerts-topic soc-cep-alerts \
+            --kafka-user "$KAFKA_USER" \
+            --security-protocol "$SECURITY_PROTOCOL" --ssl-ca-location "$CA_LOCATION" \
+            --weights-file /etc/aletheia/threat-score-weights.yaml --ioc-file /etc/aletheia/offline-ioc-list.txt \
+            --sigma-rules-file /etc/aletheia/sigma-rules.json \
+            --vendor-ioc on --sigma-alerts-topic soc-sigma-alerts --ti-alerts-topic soc-ti-alerts
+
+          run_job BehaviorProfileJob BehaviorProfileJob state \
+            -c io.aletheia.soc.BehaviorProfileJob "$JAR" \
+            --kafka-bootstrap redpanda.aletheia.svc.cluster.local:9092 --kafka-topic soc-events \
+            --ueba-topic soc-ueba-signals \
+            --kafka-user "$KAFKA_USER" \
+            --security-protocol "$SECURITY_PROTOCOL" --ssl-ca-location "$CA_LOCATION"
+
+          # A job that restores and then fails restarts in a loop no submit sees (lab 10-24: CEP 152 restarts;
+          # 10-27: RESTARTING through a deploy). Each job submitted here is read once more after a minute.
+          if [ -n "$settle" ]; then
+            echo "──────── [settle] 60s, then each job submitted here once more ────────"
+            sleep 60
+            for name in $settle; do
+              inst=$(live "$name") || { echo "  ERR could not list jobs to read $name"; fail=$((fail+1)); failed="$failed $name"; continue; }
+              case "$inst" in
+                *" RUNNING") echo "  OK  $name RUNNING" ;;
+                *)
+                  jid=${inst%% *}
+                  [ -n "$jid" ] || jid=$(flink list -a -m "$JM" 2>/dev/null | awk -F' : ' -v n="$name" '{ s = $3; sub(/ \([A-Z_]+\)$/, "", s) } s == n { j = $2 } END { print j }')
+                  echo "  ERR $name is ${inst:-not live ($(state_of "$jid"))} a minute after its submit. Its latest failure:"
+                  cause "$jid"
+                  ok=$((ok-1)); fail=$((fail+1)); failed="$failed $name" ;;
+              esac
+            done
+          fi
+
+          echo "════════ [submit] DONE — ${ok} ok, ${fail} failed:${failed:- none} ════════"
+          [ "$fail" -eq 0 ] || { echo "[ERR] $fail job(s) failed:$failed — see the flink errors above"; exit 1; }
+        volumeMounts:
+        - { name: jobs, mountPath: /jobs }
+        - { name: cep-rules, mountPath: /etc/cep, readOnly: true }
+      volumes:
+      - { name: jobs, persistentVolumeClaim: { claimName: flink-jobs-pvc } }
+      - { name: cep-rules, configMap: { name: cep-rules, optional: true } }

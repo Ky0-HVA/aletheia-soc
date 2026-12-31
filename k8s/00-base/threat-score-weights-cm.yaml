@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: threat-score-weights
+  namespace: aletheia
+  labels: { aletheia.io/owner: runtime }
+data:
+  threat-score-weights.yaml: |
+    {
+      "base_severity_mul": 2.0,
+      "process_event":     4.0,
+      "auth_fail":         5.0,
+      "auth_chain_60s":   10.0,
+      "ioc_match":        20.0,
+      "k8s_privesc":      15.0,
+      "cloudtrail_root":  20.0,
+      "sigma_low":         4.0,
+      "sigma_medium":      8.0,
+      "sigma_high":       15.0,
+      "sigma_critical":   25.0
+    }

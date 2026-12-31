@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cep-iris-bridge
+  namespace: aletheia
+  labels: { app: cep-iris-bridge, component: dispatcher }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: cep-iris-bridge } }
+  template:
+    metadata:
+      labels: { app: cep-iris-bridge, component: dispatcher }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser:    1000
+        runAsGroup:   1000
+        fsGroup:      1000
+        seccompProfile: { type: RuntimeDefault }
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      initContainers:
+      - name: wait-deps
+        image: busybox:1.37
+        command: ["sh","-c","until nc -z redpanda 9092; do sleep 2; done; until nc -z iris-mcp 8080; do sleep 2; done; until nc -z tora-agent 8080; do sleep 2; done"]
+      containers:
+      - name: bridge
+        image: aletheia-soc/agents:v0.1.0
+        imagePullPolicy: IfNotPresent
+        command: ["python","-m","cep_iris_bridge.app"]
+        env:
+        - { name: KAFKA_BROKERS, value: "redpanda.aletheia.svc.cluster.local:9092" }
+        - { name: KAFKA_SECURITY_PROTOCOL, value: "SASL_SSL" }
+        - { name: KAFKA_USER,     valueFrom: { secretKeyRef: { name: aletheia-kafka-credentials, key: username } } }
+        - { name: KAFKA_PASSWORD, valueFrom: { secretKeyRef: { name: aletheia-kafka-credentials, key: password } } }
+        - { name: KAFKA_CA,       value: "/etc/ssl/aletheia-ca/ca.crt" }
+        - { name: TORA_URL,          value: "http://tora-agent.aletheia.svc.cluster.local:8080" }
+        - { name: KIRA_URL,          value: "http://kira-agent.aletheia.svc.cluster.local:8080" }
+        - { name: BRIDGE_KIRA_MAX_INFLIGHT, value: "2" }
+        - { name: TOPOLOGY_URL,      value: "http://hunt-engine.aletheia.svc.cluster.local:8080" }
+        - { name: IRIS_TRANSPORT, value: "mcp" }
+        - { name: SOC_DATA_TRANSPORT, value: "mcp" }
+        - { name: CACHE_REDIS_URL, value: "redis://redis.aletheia.svc.cluster.local:6379/0" }
+        - { name: CH_BRIDGE_READER_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: bridge-reader-password, optional: true } } }
+        - { name: KNOWLEDGE_API_URL, value: "http://feedback-collector.aletheia.svc.cluster.local:8081" }
+        - { name: IRIS_WEBHOOK_SECRET, valueFrom: { secretKeyRef: { name: iris-webhook-secret, key: secret } } }
+        - { name: FLINK_JOBS, value: "insert-into_aletheia.soc.events,ThreatHuntingCEPJob,ThreatScoreJob,BehaviorProfileJob" }
+        ports: [ { containerPort: 8080, name: http } ]
+        volumeMounts:
+        - { name: aletheia-ca, mountPath: /etc/ssl/aletheia-ca, readOnly: true }
+        - { name: crown-jewels, mountPath: /etc/aletheia-crown-jewels, readOnly: true }
+        - { name: net-baselines, mountPath: /etc/aletheia-network-baselines, readOnly: true }
+        - { name: infra-cm,      mountPath: /etc/aletheia-infrastructure, readOnly: true }
+        - { name: known-env,     mountPath: /etc/aletheia-known-env, readOnly: true }
+        - { name: content,     mountPath: /etc/aletheia-content, readOnly: true }
+        - { name: content-key, mountPath: /etc/aletheia-content-key, readOnly: true }
+        readinessProbe: { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 15, periodSeconds: 10 }
+        livenessProbe:  { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 60, periodSeconds: 30 }
+        resources:
+          requests: { memory: 256Mi, cpu: 200m }
+          limits:   { memory: 1Gi,   cpu: 1500m }
+      volumes:
+      - { name: aletheia-ca, configMap: { name: aletheia-ca-bundle } }
+      - { name: crown-jewels, configMap: { name: aletheia-crown-jewels, optional: true } }
+      - { name: net-baselines, configMap: { name: aletheia-network-baselines, optional: true } }
+      - { name: infra-cm,      configMap: { name: aletheia-infrastructure, optional: true } }
+      - { name: known-env,     configMap: { name: aletheia-known-env, optional: true } }
+      - { name: content,     secret: { secretName: aletheia-content, optional: true } }
+      - { name: content-key, secret: { secretName: aletheia-content-verify-key, optional: true } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: cep-iris-bridge, namespace: aletheia }
+spec:
+  selector: { app: cep-iris-bridge }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]

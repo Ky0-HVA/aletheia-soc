@@ -1,0 +1,209 @@
+category: lateral_movement
+description: Lateral movement — the channels into a machine against its role's baseline, its admin sessions out, the logons and remote executions it left on others, and the account it used.
+stages: [TA0008]
+checks:
+  - network.admin_in
+  - network.admin_out
+  - network.exploit_targets
+  - network.remote_channels
+  - lateral_movement.logons_from_address
+  - lateral_movement.logons_from_host
+  - lateral_movement.service_logons
+  - endpoint.remote_exec
+  - endpoint.logons
+  - endpoint.command_timeline
+  - network.fan_out
+investigation_phases:
+  - id: 1
+    name: "Inbound Conduit & Origin"
+    todo: "Compare inbound admin/remote-access channels (`admin_in`, `remote_channels`) against role baseline (7d endpoint / 30d server) and inspect what ran before the first hop"
+    checks: ["network.admin_in", "network.remote_channels", "endpoint.command_timeline", "endpoint.logons"]
+    evidence: "Inbound SMB/WinRM/RDP/SSH/RMM connections, source peers, pre-hop command sequence, and local logons on source host."
+    if_found: "Anchor source host, patient-zero upstream source IP, and any remote-access tool (`remote_access` branch) in scope."
+    if_empty: "If inbound channel telemetry is incomplete (`BLIND`), reconstruct initial entry via logon EID 4624/4648 timestamps."
+  - id: 2
+    name: "Outbound Admin & Exploit Reach"
+    todo: "Trace all outbound internal admin connections (`admin_out`), exploit probes (`exploit_targets`), and wide sweeps (`fan_out`) from this stepping stone"
+    checks: ["network.admin_out", "network.exploit_targets", "network.fan_out"]
+    evidence: "Outbound connections over 445/135/3389/5985/22/DB ports to new internal peers, exploit attempts, and peak fan-out counts."
+    if_found: "Open `outbreak` urgently if `exploit_targets > 0`, `discovery_scan` if `fan_out` swept >10-20 hosts, and add every peer host to containment map."
+    if_empty: "If outbound flow checks ran clean (NetFlow/firewall healthy), lateral movement did not propagate further outward from this node."
+  - id: 3
+    name: "Target Logons & DB Access"
+    todo: "Map every authenticated logon (`4624` type 3/10, `4648` explicit creds, `service_logons` on DBs) sent by this host/address to downstream servers"
+    checks: ["lateral_movement.logons_from_address", "lateral_movement.logons_from_host", "lateral_movement.service_logons"]
+    evidence: "Target hosts, logon types/explicit creds, actor vs target accounts, and newly accessed database services (`service_logons`)."
+    if_found: "Open `endpoint` on every reached target host and `identity` on every actor/target/DB login account used for the hop."
+    if_empty: "If downstream auth telemetry is missing (`BLIND`), check EDR/host process trees directly on connected internal peers."
+  - id: 4
+    name: "Remote Execution Artefacts"
+    todo: "Confirm whether code actually ran on each reached target: `PsExec`/service installs (7045/4697), `wmiprvse`/`winrshost` shells, or remote scheduled tasks"
+    checks: ["endpoint.remote_exec", "endpoint.command_timeline"]
+    evidence: "Service/task creation on targets, child processes under `wmiprvse.exe`/`wsmprovhost.exe`, SSH/WinRM commands, and copied binaries."
+    if_found: "Check the source action, successful remote sign-in and a separate harmful action in the destination session. Cite the direction and session keys. Keep attempted targets separate and mark missing links UNKNOWN."
+    if_empty: "If `0` remote execution artefacts exist while logons succeeded (host EDR healthy), audit target shares/data access before clearing targets."
+  - id: 5
+    name: "Synthesis"
+    todo: "Verdict, lateral graph from origin -> stepping stone -> targets -> compromised accounts, coordinated isolation cut, and BLIND audit"
+    checks: ["network.admin_out", "lateral_movement.logons_from_host", "endpoint.remote_exec", "lateral_movement.service_logons"]
+    evidence: "Complete lateral hop graph connecting host pairs, accounts/service accounts, execution mechanisms, and untouched clean targets."
+    if_found: "Isolate source AND reached targets together after preserving artifacts, and disable move accounts (honoring `logon_type_profile`)."
+    if_empty: "Close as benign IT administration only when jump-host source, target hosts, and account are confirmed by a change record, the admin owner or a `known_env` entry's `confirm` checks AND remote execution artefacts answered non-BLIND; a maintenance baseline supports that reading but never closes the case alone."
+checklist:
+  - "History of connections INTO the host by channel — admin protocols, remote-access tools, VPN/overlay — against its role's baseline (endpoint 7 days, server 30): new channels, new peers, odd hours"
+  - "Connections OUT of the host to internal machines over admin protocols, and which peers are new"
+  - "Logons on each target from this source (4624 type 3/10 by source address or workstation name, 4648 explicit credentials) and the account each used, actor and target"
+  - "Remote-execution artefacts on each target: a PsExec-style service (7045/4697), a shell under wmiprvse/wsmprovhost/winrshost, a scheduled task written to run a command"
+  - "What ran on the source before its first move, in time order"
+tora_hints:
+  - "Are the inbound and outbound admin channels (`network.admin_in`, `network.admin_out`) normal for this machine's role vs first-seen?"
+  - "Which target hosts and DB services accepted logons from this source (`lateral_movement.logons_from_host`, `lateral_movement.service_logons`)?"
+  - "Do target hosts show remote-execution children (`endpoint.remote_exec` under wmiprvse/winrshost/PsExec) proving payload execution?"
+  - "Which accounts bridged the move (differentiating interactive admin users vs service accounts)?"
+decision_logic: |
+  IF a harmful source action is linked to successful access on another host AND independent evidence confirms harmful follow-through in that destination session:
+    VERDICT = CONFIRMED_LATERAL_MOVEMENT · identify affected targets, request approval for coordinated containment, open outbreak/endpoint/identity
+  ELSE IF lateral_movement.logons_from_* shows unbaselined internal logons from a workstation without jump-host/IT approval:
+    VERDICT = SUSPECTED_LATERAL_SPREAD · contain source/accounts and audit touched servers for staging/persistence
+  ELSE IF the admin hops are confirmed by a `known_env` entry's `confirm` checks for the jump host / admin account or by the customer (a change record alone confirms nothing), with all telemetry non-BLIND and nothing found (the maintenance baseline supports this, never decides it alone):
+    VERDICT = BENIGN_AUTHORIZED_ADMIN
+  ELSE:
+    VERDICT = HOLD_FOR_REVIEW · verify out-of-band with admin owner and inspect unmeasured target host EDR
+expected_outcomes:
+  benign:
+    - "Authorized IT sysadmin logging onto managed servers from a declared PAM/jump host inside maintenance hours"
+    - "Approved configuration management (SCCM/Ansible) pushing routine tasks along its baseline peer list"
+  malicious:
+    - "Workstation initiating SMB/WMI/WinRM sessions (`admin_out`) and `PsExec`/WMI shells (`remote_exec`) across newly reached servers"
+    - "Compromised app host authenticating directly into production databases (`service_logons`) with unfamiliar accounts"
+  ambiguous_needs_context:
+    - "Help-desk workstation running remote PowerShell/RDP to 2-3 servers during an unplanned outage without a visible ticket"
+common_mistakes:
+  - "Isolating only the initial source workstation while leaving downstream targets where `remote_exec` already landed untouched"
+  - "Disabling a compromised service account blindly before mapping its dependencies (`identity.logon_type_profile`)"
+  - "Looking only at SMB/RDP and missing database-protocol pivoting (`lateral_movement.service_logons`)"
+escalate_if:
+  - "Lateral movement reached a Domain Controller, database tier, backup server, hypervisor, or PKI/IdP server"
+  - "`network.exploit_targets` shows active worm/exploit propagation (`outbreak` trigger)"
+  - "Remote execution landed across >= 2 internal segments or compromised privileged Tier-0 accounts"
+time_budget:
+  total_minutes: 40
+  per_check:
+    network.admin_in: 5
+    network.admin_out: 6
+    lateral_movement.logons_from_host: 7
+    lateral_movement.service_logons: 6
+    endpoint.remote_exec: 8
+    endpoint.command_timeline: 8
+branches:
+  - when: {check: network.exploit_targets, fact: targets, above: 0}
+    open: outbreak
+    entries: {fact: targets, kind: ip}
+    why: "This machine attacked other inside machines — an outbreak: each target gets the outbreak checks, detected or not (WM-C)."
+  - when: {check: lateral_movement.logons_from_address, fact: targets, above: 0}
+    open: endpoint
+    entries: {fact: targets, kind: host}
+    why: "The source logged on to these hosts: each gets the endpoint checks — the move landed there."
+  - when: {check: lateral_movement.logons_from_host, fact: targets, above: 0}
+    open: endpoint
+    entries: {fact: targets, kind: host}
+    why: "The host logged on to, or handed credentials to, these hosts: each gets the endpoint checks."
+  - when: {check: lateral_movement.logons_from_address, fact: accounts, above: 0}
+    open: identity
+    entries: {fact: accounts, kind: user}
+    why: "Each account the move used gets the identity checks."
+  - when: {check: lateral_movement.logons_from_host, fact: accounts, above: 0}
+    open: identity
+    entries: {fact: accounts, kind: user}
+    why: "Each account the move used gets the identity checks."
+  - when: {check: lateral_movement.service_logons, fact: new_targets, above: 0}
+    open: endpoint
+    entries: {fact: new_targets, kind: host}
+    why: "The machine reached these databases: each gets the endpoint checks, the database service's shell among them — the move landed there."
+  - when: {check: lateral_movement.service_logons, fact: accounts, above: 0}
+    open: identity
+    entries: {fact: accounts, kind: user}
+    why: "Each login the move used on a database gets the identity checks."
+  - when: {check: network.remote_channels, fact: hits, above: 0}
+    open: remote_access
+    why: "A remote-access tool or VPN/overlay channel carried the move."
+  - when: {check: network.fan_out, fact: peak_hosts, above: 10, strong: 20}
+    open: discovery_scan
+    why: "The source probed many internal hosts within one hour before or around the move; past 20 it is a sweep."
+response_tasks:
+  - id: preserve-lateral_movement-evidence
+    action: "export 4624/4648 logon graph, remote-exec service/task XMLs, pre-hop command history, and socket maps before isolating hosts"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation of lateral movement hop trail"
+    auto_execute: false
+  - id: contain-isolate-source-targets
+    action: "isolate the source and every target that received a logon or a remote execution from it"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: network
+    service_impact: "every isolated host loses the network; a domain controller or file server among them stops serving"
+    precautions:
+      - "List each target and its role before isolating: a DC or server needs a service plan"
+    auto_execute: false
+  - id: contain-disable-move-accounts
+    action: "disable or reset the accounts the move used and revoke their sessions"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: accounts
+    service_impact: "the accounts' users and services stop until re-enabled"
+    precautions:
+      - "A service account the move used breaks its services — check identity.logon_type_profile first"
+    auto_execute: false
+  - id: notify-lateral_movement-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify IT infrastructure, DB/AD owners, and target system owners of reached hosts and accounts pending reset"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "coordination notice only; aligns DC/server containment and account recovery"
+    precautions:
+      - "Coordinate simultaneously across source and target hosts to prevent attacker fallback pivots"
+    auto_execute: false
+  - id: eradicate-remove-move-artefacts
+    action: "remove the services, scheduled tasks and tools the move left on each target"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: network
+    service_impact: "may need restarts on each target"
+    precautions:
+      - "Export each service and task definition before removing it"
+    auto_execute: false
+  - id: verify-lateral_movement-clean-state
+    action: "verify 0 unauthorized internal admin sessions, 0 residual PsExec/WMI/task artifacts across all targets, and clean auth telemetry over 48h"
+    requires_approval: false
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only multi-host verification"
+    auto_execute: false
+  - id: recover-restore-admin-reach
+    action: "return the hosts to service once no persistence remains, and restore who may reach which host over admin protocols"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: network
+    service_impact: "the hosts return; admin reach goes back to the declared paths"
+    precautions:
+      - "Verify all reached targets' persistence checks and compromised move accounts are cleared before rejoining network"
+    auto_execute: false
+  - id: lessons-jump-hosts-tiering
+    action: "restrict admin protocols to jump hosts, enforce tiered admin accounts, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: true
+    approver_role: [ciso]
+    reversible: true
+    blast_radius: enterprise
+    service_impact: "every administrator's access path changes"
+    precautions:
+      - "Stage the change: jump hosts first, then the block"
+    auto_execute: false

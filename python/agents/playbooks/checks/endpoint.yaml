@@ -1,0 +1,656 @@
+domain: endpoint
+
+checks:
+  - id: endpoint.process_launches
+    question: Which processes started on this host around the alert, under which parents and accounts?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT parent_process_name, process_name, uniqExact(user_name) AS accounts,
+             any(coalesce(cmd_line, rule_description)) AS command, count() AS launches,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND {window}
+      GROUP BY parent_process_name, process_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: launches, take: sum, column: launches}
+      - {fact: children, take: values, column: process_name}
+      - {fact: lifecycle_cmds, take: sum, column: launches, where: {process_name: [systemctl, service, kill, pkill, killall, taskkill.exe, sc.exe, gitlab-runner, gitlab-runner.exe, github-runner, github-runner.exe, Runner.Listener, Runner.Listener.exe, Runner.Worker, Runner.Worker.exe, runner.listener, runner.listener.exe, runner.worker, runner.worker.exe, jenkins, jenkins.exe, buildkite-agent, buildkite-agent.exe, argoexec, tekton-controller]}}
+      - {fact: cicd_children, take: sum, column: launches, where: {parent_process_name: [gitlab-runner, gitlab-runner.exe, github-runner, github-runner.exe, Runner.Listener, Runner.Listener.exe, Runner.Worker, Runner.Worker.exe, runner.listener, runner.listener.exe, runner.worker, runner.worker.exe, jenkins, jenkins.exe, buildkite-agent, buildkite-agent.exe, argoexec, tekton-controller]}}
+    supports: "A shell, script host or LOLBin under a parent that should not start one (an office app, a web or database worker, a service host); a burst of launches at the alert time."
+    refutes: "Only the expected parents (explorer, services, the software's own updater)."
+    stage: TA0002
+    mechanism: execution.host_process_spawn
+    proof_role: precondition
+
+  - id: endpoint.new_parent_child
+    question: Which parent → child pairs ran on this host for the first time in the incident window?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT parent_process_name, process_name, count() AS launches, any(user_name) AS account,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND ({baseline} OR {window})
+      GROUP BY parent_process_name, process_name
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_pairs, take: new, column: first_seen}
+      - {fact: new_shells, take: new, column: first_seen, where: {process_name: [cmd.exe, powershell.exe, pwsh.exe, wscript.exe, cscript.exe, mshta.exe, sh, bash, dash, python, python3, perl]}}
+    supports: "A shell or interpreter under an established parent with no history on this host — the supply-chain or exploitation shape."
+    refutes: "The pair has a long history on this host. Linux records no parent, so there the child alone is compared."
+    stage: TA0002
+    mechanism: execution.host_process_spawn
+    proof_role: precondition
+    bears: {reading: malicious, fact: new_shells, weight_tier: E1, mechanism: new_shell_under_parent}
+
+  - id: endpoint.flagged_pair_history
+    question: Did the process the alert flagged, under the same parent and matching rule with no loaded module, run on this host before the incident window?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT parent_process_name, process_name, count() AS launches, any(user_name) AS account,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND rule_id IN {flagged:rule_id}
+        AND process_name IN {flagged:process_name}
+        AND parent_process_name IN {flagged:parent_process_name}
+        AND ifNull(image_loaded, '') = ''
+        AND ({baseline} OR {window})
+      GROUP BY parent_process_name, process_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: seen_before, take: seen_before, column: first_seen}
+    supports: "The flagged parent and child ran together on this host before the window: a routine the host already had."
+    refutes: "The flagged pair is new to this host."
+    stage: TA0002
+    mechanism: execution.host_process_spawn
+    proof_role: anchor
+    bears: {reading: benign, fact: seen_before, weight_tier: B1}
+
+  - id: endpoint.flagged_fleet_prevalence
+    question: On how many other hosts of the tenant did the process the alert flagged, under the same parent and matching rule with no loaded module, run before the incident window?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT hostname, count() AS launches, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname != {entity}
+        AND class_uid = 1007
+        AND rule_id IN {flagged:rule_id}
+        AND process_name IN {flagged:process_name}
+        AND parent_process_name IN {flagged:parent_process_name}
+        AND ifNull(image_loaded, '') = ''
+        AND ({baseline} OR {window})
+      GROUP BY hostname
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: hosts_before, take: seen_before, column: first_seen}
+    supports: "The flagged pair ran on three or more other hosts before the window: a job the whole fleet runs."
+    refutes: "The flagged pair ran nowhere else before the window."
+    stage: TA0002
+    mechanism: execution.host_process_spawn
+    proof_role: anchor
+    bears: {reading: benign, fact: hosts_before, above: 2, weight_tier: B1}
+
+  - id: endpoint.suspicious_commands
+    question: Did a command on this host hide what it ran, pull a payload in, run from a temporary path, open a relay, or hand a shell to a network connection?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT event_id, user_name, process_name, rule_id, any(coalesce(cmd_line, rule_description)) AS command,
+             (match(lower(raw), '-enc |-encodedcommand|(powershell|pwsh)[^|&]*\\s(-|/|–|—|―|\\\\u201[345])(enc(odedcommand)?\\s|e(c|n(c(o(d(e(d(c(o(m(m(a(n(d)?)?)?)?)?)?)?)?)?)?)?)?)?\\s+(\\\\?["\\x27])?[a-z0-9+][a-z0-9+/=]{15,})|frombase64string|downloadstring|downloadfile|invoke-expression|\\biex\\s*(\\\\?["\\x27]|[($])|\\|\\s*iex\\b|urlcache|bitsadmin.*/transfer|mshta |regsvr32.*/i:|rundll32.*javascript|/dev/tcp/|/dev/udp/|mkfifo|fsockopen|pty\\.spawn|socat.*exec:|nc -e |ncat .*-e |\\bportp[a-z]*\\s+(add|set)\\s+v[46]tov[46]')
+              OR match(lower(concat(ifNull(process_path, ''), ' ', coalesce(cmd_line, rule_description, ''))), '/tmp/|/dev/shm/|[\\\\/]appdata[\\\\/]local[\\\\/]temp[\\\\/]|([\\\\/]windows|\\b[a-z]:)[\\\\/]te?mp[\\\\/]')
+              OR (ifNull(rule_id, '') = 'win_eid_4104' AND match(lower(raw), '(\\b(start-process|saps|invoke-item|ii|iex|invoke-expression|powershell|pwsh|rundll32|regsvr32|msiexec|wscript|cscript|mshta|iwr|invoke-webrequest|curl|wget|start-bitstransfer)(\\.exe)?\\s([^\\\\;|\\n]|\\\\[^nr])*|([=&;{|]|\\\\n|blocktext":\\s*"|/[ck]\\s|[\\s;{("n]\\.\\s)\\s*(\\\\?["\\x27])?)([a-z]:([^"\\x27;|:]*[\\\\/]appdata[\\\\/]+local|[\\\\/]+windows)?[\\\\/]+te?mp|\\$\\{?env:te?mp\\}?)[\\\\/][^\\s;|"\\x27:]*\\.(exe|scr|dll|msi|ps1|bat|cmd|vbs|vbe|js|jse|hta|com)\\b'))) AS more_than_hidden,
+             count() AS hits, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND (class_uid = 1007 OR rule_id = 'win_eid_4104')
+        AND (match(lower(raw), '-enc |-encodedcommand|(powershell|pwsh)[^|&]*\\s(-|/|–|—|―|\\\\u201[345])(enc(odedcommand)?\\s|e(c|n(c(o(d(e(d(c(o(m(m(a(n(d)?)?)?)?)?)?)?)?)?)?)?)?)?\\s+(\\\\?["\\x27])?[a-z0-9+][a-z0-9+/=]{15,})|frombase64string|downloadstring|downloadfile|invoke-expression|\\biex\\s*(\\\\?["\\x27]|[($])|\\|\\s*iex\\b|urlcache|bitsadmin.*/transfer|mshta |regsvr32.*/i:|rundll32.*javascript|/dev/tcp/|/dev/udp/|mkfifo|fsockopen|pty\\.spawn|socat.*exec:|nc -e |ncat .*-e |\\bportp[a-z]*\\s+(add|set)\\s+v[46]tov[46]')
+          OR match(lower(concat(ifNull(process_path, ''), ' ', coalesce(cmd_line, rule_description, ''))), '/tmp/|/dev/shm/|[\\\\/]appdata[\\\\/]local[\\\\/]temp[\\\\/]|([\\\\/]windows|\\b[a-z]:)[\\\\/]te?mp[\\\\/]')
+          OR (ifNull(rule_id, '') = 'win_eid_4104' AND match(lower(raw), '((\\b(start-process|saps|invoke-item|ii|iex|invoke-expression|powershell|pwsh|rundll32|regsvr32|msiexec|wscript|cscript|mshta|iwr|invoke-webrequest|curl|wget|start-bitstransfer)(\\.exe)?\\s([^\\\\;|\\n]|\\\\[^nr])*|([=&;{|]|\\\\n|blocktext":\\s*"|/[ck]\\s|[\\s;{("n]\\.\\s)\\s*(\\\\?["\\x27])?)([a-z]:([^"\\x27;|:]*[\\\\/]appdata[\\\\/]+local|[\\\\/]+windows)?[\\\\/]+te?mp|\\$\\{?env:te?mp\\}?)[\\\\/][^\\s;|"\\x27:]*\\.(exe|scr|dll|msi|ps1|bat|cmd|vbs|vbe|js|jse|hta|com)\\b|"path":\\s*"([a-z]:([^"\\x27;|:]*[\\\\/]appdata[\\\\/]+local|[\\\\/]+windows)?[\\\\/]+te?mp|\\$\\{?env:te?mp\\}?)[\\\\/])'))
+          OR match(lower(ifNull(cmd_line, raw)), '\\s[-/]w[a-z]*[\\s:]+hidden\\b|(powershell|pwsh)\\S*\\s+(.*\\s)?[-/]w(i[a-z]*)?[\\s:]+1\\b'))
+      GROUP BY event_id, user_name, process_name, rule_id, more_than_hidden
+      ORDER BY more_than_hidden DESC, first_seen
+      LIMIT 100
+    reads:
+      - {fact: hits, take: sum, column: hits}
+      - {fact: accounts, take: values, column: user_name}
+      - {fact: strong_commands, take: rows, where: {more_than_hidden: ['1', 'True', 'true']}}
+      - {fact: hidden_only, take: rows, where: {more_than_hidden: ['0', 'False', 'false']}}
+    supports: "Execution meant to hide what ran, tooling pulled in from outside, or a shell bound to a socket (a reverse shell is its own command channel)."
+    refutes: "Only signed admin scripts or management agents that also ran before the window (endpoint.new_parent_child)."
+    stage: TA0002
+    mechanism: execution.suspicious_command
+    proof_role: precondition
+    bears:
+      - {reading: malicious, fact: strong_commands, weight_tier: E2, mechanism: suspicious_command_line}
+      - {reading: malicious, fact: hidden_only, weight_tier: E1, mechanism: suspicious_command_line}
+
+  - id: endpoint.socket_shell_line
+    question: Did a command on this host hand a shell's input and output to a network connection?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT event_id, time, hostname, rule_id, user_name, actor_user, parent_process_name, process_name, process_path,
+             cmd_line AS command
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND class_uid = 1007
+        AND ((process_name IN ('sh', 'bash', 'dash', 'ash', 'zsh', 'ksh', 'busybox')
+            AND ((match(lower(cmd_line), '/dev/(tcp|udp)/[^/\\s]+/[0-9]+')
+                AND match(lower(cmd_line), '(^|[\\s;|&(/"\\x27])(ba|da|z|k|a)?sh\\s+(-[abd-z]+\\s+)*([0-9&]*[<>]+&?\\s*/dev/(tcp|udp)/|[0-9]*<&\\s*[0-9])|while\\s+read\\s[^;]*;\\s*do\\s+\\$'))
+              OR match(lower(cmd_line), 'mkfifo\\s.*([\\s;|/](ba|da|z|k|a)?sh(\\s+-[il]+)?\\s*([0-9]?[<>][^|]*)?\\|\\s*(\\S*/)?(nc|ncat|netcat|telnet|openssl)\\s|[\\s;|/](nc|ncat|netcat|telnet|openssl)\\s[^|]*\\|\\s*(\\S*/)?(ba|da|z|k|a)?sh(\\s+-[il]+)?\\s*($|[0-9]?[<>;&"\\x27]))')))
+          OR (process_name IN ('nc', 'ncat', 'netcat', 'nc.traditional', 'nc.openbsd', 'busybox', 'nc.exe', 'nc64.exe', 'ncat.exe', 'netcat.exe')
+            AND match(lower(cmd_line), '\\s(-[a-z]*[ec]|--(sh-)?exec)\\s+["\\x27]?(\\S*[/\\\\])?(cmd|powershell|(ba|da|z|k|a)?sh)(\\.exe)?(\\s+-[il]+)?["\\x27]?(\\s*$|\\s+[^/\\s]+\\s+[0-9]+|\\s+-[^c\\s])'))
+          OR (process_name IN ('socat', 'socat.exe')
+            AND match(lower(cmd_line), '\\b(tcp|udp|openssl|ssl)[46]?(-connect|-listen|-l)?:')
+            AND match(lower(cmd_line), '\\b(exec|system):["\\x27]?(\\S*[/\\\\])?(cmd|powershell|(ba|da|z|k|a)?sh)(\\.exe)?(\\s+-[il]+)?["\\x27]?(,|\\s*$|\\s+(tcp|udp|openssl|ssl))'))
+          OR (process_name IN ('powershell.exe', 'pwsh.exe', 'pwsh')
+            AND match(lower(cmd_line), '\\bsockets\\.(tcpclient|tcplistener|socket)\\b.*\\.(getstream|receive)\\b')
+            AND match(lower(cmd_line), '\\biex\\b|\\binvoke-expression\\b|\\[scriptblock\\]::create|\\bredirectstandard(in|out)put\\b')))
+      ORDER BY time
+      LIMIT 100
+    reads:
+      - {fact: hits, take: rows}
+    supports: "A shell answered to whoever is at the other end of the connection: an interactive session of an operator."
+    refutes: "Nothing. A port probe, a certificate check, a relay and a listener that runs a script give no shell away and are not in it."
+    stage: TA0002
+    mechanism: execution.suspicious_command
+    proof_role: precondition
+    bears: {reading: malicious, fact: hits, weight_tier: E3, mechanism: shell_on_a_socket, alone: true}
+
+  - id: endpoint.office_script_line
+    question: Did an Office program on this host start a shell or a script host with an encoded command, a download method, a web answer or a downloaded program it runs, or a script lying in the public folder?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT event_id, time, hostname, rule_id, user_name, actor_user, parent_process_name, process_name, process_path,
+             cmd_line AS command
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND class_uid = 1007
+        AND parent_process_name IN ('winword.exe', 'excel.exe', 'powerpnt.exe', 'outlook.exe', 'onenote.exe', 'msaccess.exe', 'mspub.exe', 'visio.exe', 'eqnedt32.exe', 'acrord32.exe', 'acrobat.exe')
+        AND process_name IN ('cmd.exe', 'powershell.exe', 'pwsh.exe', 'wscript.exe', 'cscript.exe', 'mshta.exe', 'regsvr32.exe', 'certutil.exe', 'bitsadmin.exe', 'curl.exe', 'msdt.exe')
+        AND (match(lower(cmd_line), '\\s(-|/|–|—|―)((ec?|en|encod?|encode[a-z]*)\\s+["\\x27]?[a-z0-9+/=]{16,}|enc(odedcommand)?\\s+["\\x27]?[a-z0-9+/=]{8,})|frombase64string|\\.["\\x27]?download(string|file|data)(async|taskasync)?\\b|start-bitstransfer|\\burlcache\\b|\\bbitsadmin\\b.*/transfer\\b|mshta(\\.exe)?"?\\s+["\\x27]?(https?|javascript|vbscript):')
+          OR match(lower(cmd_line), '\\b(iex|invoke-expression|scriptblock)\\b.*\\b(irm|invoke-restmethod|iwr|invoke-webrequest|curl|wget)\\b|\\b(irm|invoke-restmethod|iwr|invoke-webrequest|curl|wget)\\b.*(\\b(iex|invoke-expression|scriptblock)\\b|\\|\\s*(\\S*[/\\\\])?(cmd|powershell|pwsh)\\b)')
+          OR match(lower(cmd_line), '\\b(irm|invoke-restmethod|iwr|invoke-webrequest|curl|wget)(\\.exe)?\\b.*\\s-(-?o[a-z-]*|[a-z]+o)[\\s:=]+["\\x27]?[^"\\x27;|&]*\\.(exe|scr|dll|msi|ps1|bat|cmd|vbs|vbe|js|jse|hta)\\b.*(;|&&|\\s[&|]{1,2}\\s|&["\\x27]?([a-z]:|%\\w+%|\\.)\\\\)[^;&|]*\\.(exe|scr|dll|msi|ps1|bat|cmd|vbs|vbe|js|jse|hta)\\b')
+          OR has(extractAll(lower(ifNull(cmd_line, '')), '[;{|&]\\s*(?:[&.]|\\S*\\b(?:start|saps|invoke-item|ii|rundll32|regsvr32|msiexec|cmd|powershell|pwsh|wscript|cscript)\\b)[^;|&$]*(\\$\\{?\\w+)'),
+                 extract(lower(ifNull(cmd_line, '')), '=[^;|&]*\\.(?:exe|scr|dll|msi|ps1|bat|cmd|vbs|vbe|js|jse|hta)\\b.*\\b(?:irm|invoke-restmethod|iwr|invoke-webrequest|curl|wget)(?:\\.exe)?\\b.*\\s-(?:-?o[a-z-]*|[a-z]+o)[\\s:=]+["\\x27]?(\\$\\{?\\w+)[\\s"\\x27;)}]'))
+          OR has(extractAll(lower(ifNull(cmd_line, '')), '[;&|]\\s*(?:(?:start|call|saps|start-process)\\s+(?:""\\s+)?)?["\\x27]?([^\\s"\\x27;&|]+)'),
+                 extract(lower(ifNull(cmd_line, '')), '\\b(?:irm|invoke-restmethod|iwr|invoke-webrequest|curl|wget)(?:\\.exe)?\\b.*\\s-(?:-?o[a-z-]*|[a-z]+o)[\\s:=]+["\\x27]?([^\\s"\\x27;&|]+)\\.(?:exe|scr|msi|bat|cmd|vbs|vbe|js|jse|hta)\\b'))
+          OR match(lower(cmd_line), '\\b((powershell|pwsh|wscript|cscript|mshta)(\\.exe)?["\\x27]?(\\s+[-/]+[a-z0-9:]+(\\s+[a-z0-9.]+)?)*|cmd(\\.exe)?["\\x27]?\\s+/[ck](\\s+(start|call))?)[\\s"\\x27&.(]+([a-z]:\\\\users\\\\public|%public%|\\$env:public)\\\\((downloads|libraries|music|pictures|videos)\\\\)?[^\\\\"\\x27\\s]+\\.(ps1|bat|cmd|vbs|vbe|js|jse|wsf|hta)\\b'))
+      ORDER BY time
+      LIMIT 100
+    reads:
+      - {fact: hits, take: rows}
+    supports: "A document ran code that was encoded or fetched, or a script dropped where any user can write: the opened attachment is the way in."
+    refutes: "Nothing. A macro that starts a named script from anywhere else is not in it, its window hidden or not (`endpoint.suspicious_commands` counts the hidden one), nor one whose curl, wget or Invoke-WebRequest line reads or saves a web answer without running it: that needs a second line."
+    stage: TA0002
+    mechanism: execution.suspicious_command
+    proof_role: precondition
+    bears: {reading: malicious, fact: hits, weight_tier: E3, mechanism: office_script_launch, alone: true}
+
+  - id: endpoint.masquerade_line
+    question: Did a program on this host run under the name of a Windows system process or a Linux kernel thread from a path that one never has?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT event_id, time, hostname, rule_id, user_name, actor_user, parent_process_name, process_name, process_path,
+             cmd_line AS command
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND class_uid = 1007
+        AND ((process_name IN ('svchost.exe', 'lsass.exe', 'services.exe', 'csrss.exe', 'winlogon.exe', 'smss.exe', 'wininit.exe')
+            AND match(process_path, '\\\\')
+            AND NOT match(lower(process_path), '(\\\\windows|\\\\systemroot)\\\\(system32|syswow64|sysarm32|sychpe32|winsxs\\\\[^\\\\]+)\\\\[^\\\\]+$|\\\\\\$windows\\.~(bt|ws)\\\\'))
+          OR (match(process_name, '^(kworker|kthreadd|ksoftirqd)') AND match(process_path, '^/')))
+      ORDER BY time
+      LIMIT 100
+    reads:
+      - {fact: hits, take: rows}
+    supports: "A program took a name the reader of a process list passes over. A kernel thread has no file at all."
+    refutes: "Nothing. A whole Windows tree at another place (an upgrade, a mounted image, a container layer) holds the shipped files and is not in it."
+    stage: TA0005
+    mechanism: evasion.masquerading
+    proof_role: precondition
+    bears: {reading: malicious, fact: hits, weight_tier: E3, mechanism: system_name_masquerade, alone: true}
+
+  - id: endpoint.process_tree
+    question: What is the process tree, by pid and ppid, of this host's sessions in the window?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT session_id, pid, ppid, process_name, cmd_line, user_name, first_seen, last_seen
+      FROM {processes}
+      WHERE hostname = {entity}
+        AND {window}
+      ORDER BY first_seen
+      LIMIT 300
+    reads:
+      - {fact: processes, take: rows}
+      - {fact: sessions, take: values, column: session_id}
+      - {fact: escalations, take: escalations, column: [pid, ppid, user_name, process_name, first_seen], in: [system, localsystem, root]}
+    supports: "The chain from the flagged process up to the service or account that started it. A process of SYSTEM or root under a parent of another account is the escalation itself, whatever the tool is called: nothing below SYSTEM starts one without a stolen token."
+    refutes: "The parent is the expected launcher. The table is a batch roll-up: its last refresh interval is missing."
+    scope_exempt: true
+
+  - id: endpoint.persistence
+    question: Was a way back in written on this host — an autostart key, a service, a scheduled task, a WMI subscription, a startup or web-root file, a module loaded from a user-writable directory?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT event_id, hostname, outcome, file_hash, file_path,
+             rule_id, user_name, coalesce(reg_key, wmi_target, file_path, image_loaded, rule_description) AS artefact,
+             match(lower(concat(ifNull(reg_key, ''), ' ', ifNull(reg_value, ''), ' ', ifNull(wmi_target, ''), ' ', ifNull(cmd_line, ''), ' ', ifNull(file_path, ''))),
+               'image file execution options\\\\(sethc|utilman|osk|magnify|narrator|displayswitch|atbroker)\\.exe\\\\debugger|(powershell|pwsh)\\S*\\s(.*\\s)?(-|/|–|—|―)(ec?|enc?|encod?|encode[a-z]*)\\s+["\\x27]?[a-z0-9+/=]{8,}|frombase64string|\\.download(string|file|data)|\\b(iex|invoke-expression)\\b.*\\b(irm|iwr|invoke-restmethod|invoke-webrequest)\\b|\\b(irm|iwr|invoke-restmethod|invoke-webrequest)\\b.*\\b(iex|invoke-expression)\\b|mshta(\\.exe)?"?\\s+["\\x27]?(https?|javascript|vbscript):|regsvr32.*/i:https?:|rundll32.*javascript:|\\b(curl|wget)\\b.*\\|\\s*(ba|da|z)?sh\\b|(users\\\\public|windows\\\\temp|appdata\\\\local\\\\temp|\\b[a-z]:\\\\te?mp)\\\\[^"]*\\.(exe|dll|ps1|vbs|vbe|js|jse|hta|bat|cmd|scr)\\b|/(tmp|var/tmp|dev/shm)/.*crontab -|(activescript|commandline)eventconsumer') AS attack_only,
+             (match(lower(concat(ifNull(reg_key, ''), ' ', ifNull(reg_value, ''), ' ', ifNull(wmi_target, ''), ' ', ifNull(cmd_line, ''), ' ', ifNull(file_path, ''))),
+               '\\s[-/]w[a-z]*[\\s:]+hidden\\b|(powershell|pwsh|wscript|cscript|mshta|rundll32)\\S*\\s.*(programdata|appdata)\\\\|/tn\\s+"?\\\\microsoft\\\\|image file execution options.*debugger|silentprocessexit|winlogon\\\\(shell|userinit)|appinit_dlls|lsa.*packages|authorized_keys|(wwwroot|/var/www/).*\\.(aspx?|ashx|asmx|jspx?|php|phtml)\\b|^\\s*"?c:\\\\windows\\\\[^\\\\"]+\\.exe|(\\\\downloads|%public%)\\\\[^"]*\\.(exe|dll|ps1|vbs|vbe|js|jse|hta|bat|cmd|scr)\\b|\\bbin(arypathname|path=)[\\s"\\x27\\\\]*(\\S*\\\\)?(%comspec%|(cmd|powershell|pwsh)(\\.exe)?["\\s])')
+              OR (ifNull(rule_id, '') IN ('win_eid_7045', 'win_eid_4697')
+                AND match(lower(ifNull(cmd_line, '')), '^("[^"]*\\\\|\\S*\\\\)?"?(%comspec%|(cmd|powershell|pwsh)(\\.exe)?(["\\s]|$))'))) AS both_sides,
+             any(reg_value) AS written, count() AS hits, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND (class_uid IS NULL OR class_uid != 6003 OR rule_id IS NULL
+          OR (rule_id NOT LIKE 'ch-query-%' AND rule_id NOT LIKE 'audit-llm-%'))
+        AND (reg_key ILIKE '%currentversion%run%' OR reg_key ILIKE '%winlogon%' OR reg_key ILIKE '%image file execution options%'
+          OR reg_key ILIKE '%appinit_dlls%' OR reg_key ILIKE '%lsa%packages%'
+          OR rule_id IN ('win_eid_7045', 'win_eid_4697', 'win_eid_4698', 'win_eid_4702', 'win_eid_19', 'win_eid_20', 'win_eid_21')
+          OR file_path ILIKE '%start menu%programs%startup%' OR file_path ILIKE '%inetpub%wwwroot%'
+          OR file_path ILIKE '%/var/www/%' OR file_path ILIKE '/etc/systemd/system/%' OR file_path ILIKE '/etc/cron%'
+          OR file_path ILIKE '%authorized_keys%'
+          OR raw ILIKE '%schtasks%/create%' OR raw ILIKE '%register-scheduledtask%' OR raw ILIKE '%new-service%' OR raw ILIKE '%sc%create%binpath%'
+          OR (class_uid = 1007 AND cmd_line ILIKE '%root%subscription%create%')
+          OR raw ILIKE '%systemctl%enable%' OR raw ILIKE '%crontab -%' OR raw ILIKE '%installutil%'
+          OR (rule_id = 'win_eid_7' AND (image_loaded ILIKE '%appdata%local%temp%' OR image_loaded ILIKE '%appdata%roaming%'
+            OR image_loaded ILIKE '%programdata%' OR image_loaded ILIKE '%users%public%' OR image_loaded ILIKE '%windows%temp%'
+            OR image_loaded ILIKE '%/tmp/%' OR image_loaded ILIKE '%/dev/shm/%')))
+      GROUP BY event_id, hostname, outcome, file_hash, file_path, rule_id, user_name, artefact, attack_only, both_sides
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: hits, take: sum, column: hits}
+      - {fact: artefacts, take: values, column: artefact}
+      - {fact: attack_ways, take: rows, where: {attack_only: ['1', 'True', 'true']}}
+      - {fact: shared_ways, take: rows, where: {attack_only: ['0', 'False', 'false'], both_sides: ['1', 'True', 'true']}}
+      - {fact: plain_installs, take: rows, where: {attack_only: ['0', 'False', 'false'], both_sides: ['0', 'False', 'false']}}
+    supports: "A way back in created in or after the window — every one of them; operators plant several. A signed binary loading a module from Temp, AppData or ProgramData is a search-order hijack (ATT&CK T1574)."
+    refutes: "None, but only for the sources that fill these columns; elsewhere absence is a visibility gap."
+    stage: TA0003
+    mechanism: persistence.host_artefact
+    proof_role: precondition
+    bears:
+      - {reading: malicious, fact: attack_ways, weight_tier: E3, mechanism: host_persistence_artefact}
+      - {reading: malicious, fact: shared_ways, weight_tier: E2, mechanism: host_persistence_artefact}
+      - {reading: malicious, fact: plain_installs, weight_tier: E1, mechanism: host_persistence_artefact}
+
+  - id: endpoint.defence_evasion
+    question: Did anyone on this host clear logs, tamper with a security tool or delete recovery data?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT event_id, hostname, outcome, cmd_line,
+             (ifNull(rule_id, '') IN ('win_eid_1102', 'win_eid_104') OR match(lower(raw),
+               'vssadmin(\\.exe)?["\\\\]*\\s+delete\\s+shadows\\b([^"\\\\]|\\\\.|"[^,:}\\]])*/all|wmic(\\.exe)?["\\\\]*\\s([^"\\\\]|\\\\.|"[^,:}\\]])*shadowcopy([^"\\\\]|\\\\.|"[^,:}\\]])*\\bdelete\\b|wbadmin(\\.exe)?["\\\\]*\\s+delete\\s+catalog|set-mppreference\\s([^"\\\\]|\\\\.|"[^,:}\\]])*-disable(realtimemonitoring|behaviormonitoring|ioavprotection|scriptscanning)[\\s:]+(\\$true|1)\\b|wevtutil(\\.exe)?["\\\\]*\\s+(cl|clear-log)\\b|clear-eventlog|auditctl\\s+-d\\b|systemctl\\s+(-\\S+\\s+)*(stop|disable|mask)\\s+([\\w@.:-]+\\s+)*["\\x27\\\\]*(auditd|wazuh)|\\b(sc|net1?)(\\.exe)?["\\\\]*\\s+(\\\\\\S+\\s+)?(stop|delete)\\s+["\\\\]*(windefend|sysmon)|stop-service\\s([^"\\\\|;]|\\\\.)*\\b(windefend|sysmon)')) AS attack_only,
+             match(lower(raw),
+               'vssadmin(\\.exe)?["\\\\]*\\s+(delete\\s+shadow|resize\\s+shadowstorage)|wbadmin(\\.exe)?["\\\\]*\\s+delete\\s+(systemstatebackup(\\s+-quiet)?\\s*["\\\\&|;>]|systemstatebackup\\b([^"\\\\]|\\\\.|"[^,:}\\]])*-deleteoldest\\b|([^"\\\\]|\\\\.|"[^,:}\\]])*-keepversions:["\\\\]*0\\b)|bcdedit(\\.exe)?["\\\\]*\\s([^"\\\\]|\\\\.|"[^,:}\\]])*(recoveryenabled\\s+["\\\\]*(no|off|false)\\b|bootstatuspolicy\\s+["\\\\]*ignoreallfailures)|(add|set)-mppreference\\s([^"\\\\]|\\\\.|"[^,:}\\]])*-exclusionpath\\b([^"\\\\;|&>]|\\\\[^nr]|"[^,:}\\]])*((users|windows|[a-z]:|env:|%)\\\\*(public|te?mp)|appdata|programdata|\\\\+downloads)\\b') AS both_sides,
+             rule_id, user_name, any(coalesce(cmd_line, rule_description)) AS command, count() AS hits,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND (class_uid IS NULL OR class_uid != 6003 OR rule_id IS NULL
+          OR (rule_id NOT LIKE 'ch-query-%' AND rule_id NOT LIKE 'audit-llm-%'))
+        AND (rule_id IN ('win_eid_1102', 'win_eid_104') OR match(lower(raw),
+          'wmic(\\.exe)?["\\\\]*\\s([^"\\\\]|\\\\.|"[^,:}\\]])*shadowcopy([^"\\\\]|\\\\.|"[^,:}\\]])*\\bdelete\\b|wevtutil(\\.exe)?["\\\\]*\\s+(cl|clear-log)\\b|clear-eventlog|auditctl\\s+-d\\b|systemctl\\s+(-\\S+\\s+)*(stop|disable|mask)\\s+([\\w@.:-]+\\s+)*["\\x27\\\\]*(auditd|wazuh)|\\b(sc|net1?)(\\.exe)?["\\\\]*\\s+(\\\\\\S+\\s+)?(stop|delete)\\s+["\\\\]*(windefend|sysmon)|stop-service\\s([^"\\\\|;]|\\\\.)*\\b(windefend|sysmon)|(add|set)-mppreference\\s([^"\\\\]|\\\\.|"[^,:}\\]])*-(exclusion|disable)|journalctl\\s([^"\\\\]|\\\\.|"[^,:}\\]])*--vacuum|wbadmin(\\.exe)?["\\\\]*\\s+delete|vssadmin(\\.exe)?["\\\\]*\\s+(delete\\s+shadow|resize\\s+shadowstorage)|bcdedit(\\.exe)?["\\\\]*\\s([^"\\\\]|\\\\.|"[^,:}\\]])*(recoveryenabled\\s+["\\\\]*(no|off|false)\\b|bootstatuspolicy)'))
+      GROUP BY event_id, hostname, outcome, cmd_line, rule_id, user_name, attack_only, both_sides
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: hits, take: sum, column: hits}
+      - {fact: attack_ways, take: rows, where: {attack_only: ['1', 'True', 'true']}}
+      - {fact: shared_ways, take: rows, where: {attack_only: ['0', 'False', 'false'], both_sides: ['1', 'True', 'true']}}
+      - {fact: plain_ways, take: rows, where: {attack_only: ['0', 'False', 'false'], both_sides: ['0', 'False', 'false']}}
+    supports: "Someone reduced visibility or recovery; deleting shadow copies or backups is the ransomware precursor."
+    refutes: "Nothing — absence does not clear the host."
+    stage: TA0005
+    mechanism: evasion.log_or_sensor_tamper
+    proof_role: precondition
+    bears:
+      - {reading: malicious, fact: attack_ways, weight_tier: E3, mechanism: log_or_sensor_tamper}
+      - {reading: malicious, fact: shared_ways, weight_tier: E2, mechanism: log_or_sensor_tamper}
+      - {reading: malicious, fact: plain_ways, weight_tier: E1, mechanism: log_or_sensor_tamper}
+
+  - id: endpoint.storage_failures
+    question: Did this host report a full disk, a full event log or failing storage, and when?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT hostname, rule_id, toDate(time) AS day, any(rule_description) AS report,
+             (ifNull(rule_id, '') = 'win_eid_1104' OR match(lower(raw),
+               'no space left on device|file ?system (is )?full|partition usage reached|is at or near capacity|not enough space on the disk|nodehasdiskpressure|freediskspacefailed')) AS disk_full,
+             (ifNull(rule_id, '') = 'win_eid_1104' OR match(lower(raw),
+               'the c: disk is at or near capacity|to the file [^a-z]*c:.*not enough space on the disk|/var/log[^"]*no space left on device|% /(var(/log)?)?"')) AS log_disk_full,
+             count() AS lines, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND rule_id IN ('win_eid_1104', 'win_eid_2013', 'win_eid_482', 'win_eid_7_system', 'win_eid_11_system', 'win_eid_51', 'win_eid_55', '531', '1007', 'linux_syslog')
+        AND match(lower(raw), '"(appname|program_name)":"(kernel|systemd|systemd-journald|rsyslogd|syslog-ng|kubelet)"|"channel":"(system|application|security)"|"full_log":"ossec: output: ')
+        AND (rule_id = 'win_eid_1104' OR match(lower(raw),
+          'no space left on device|file ?system (is )?full|partition usage reached|is at or near capacity|not enough space on the disk|nodehasdiskpressure|freediskspacefailed|i/o error|has a bad block|during a paging operation|detected a controller error|file system structure on (the disk|volume)|ext4-fs error|metadata i/o'))
+      GROUP BY hostname, rule_id, day, disk_full, log_disk_full
+      ORDER BY last_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: lines, take: sum, column: lines}
+      - {fact: full_reports, take: rows, where: {disk_full: ['1', 'True', 'true']}}
+    supports: "Nothing by itself: a full or failing disk is an operational fault. It says why a log may have been cleared, and an intruder can fill a disk too."
+    refutes: "Nothing — a host that reports no full disk is one whose system log may not be collected."
+    scope_exempt: true
+
+  - id: endpoint.discovery_burst
+    question: How many distinct discovery tools did each account run on this host in the window?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT user_name, uniqExact(process_name) AS tools, groupUniqArray(20)(process_name) AS tool_names,
+             count() AS runs, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND {window}
+        AND (process_name IN ('whoami.exe', 'nltest.exe', 'dsquery.exe', 'adfind.exe', 'ldifde.exe', 'csvde.exe', 'net.exe', 'net1.exe', 'quser.exe', 'qwinsta.exe', 'arp.exe', 'route.exe', 'nbtstat.exe', 'systeminfo.exe', 'tasklist.exe', 'netstat.exe', 'ipconfig.exe', 'whoami', 'id', 'uname', 'ifconfig', 'netstat', 'arp')
+          OR raw ILIKE '%net user%' OR raw ILIKE '%net group%' OR raw ILIKE '%net localgroup%' OR raw ILIKE '%nltest%/dclist%'
+          OR raw ILIKE '%get-aduser%' OR raw ILIKE '%get-adcomputer%' OR raw ILIKE '%sharphound%' OR raw ILIKE '%bloodhound%')
+      GROUP BY user_name
+      ORDER BY tools DESC
+      LIMIT 50
+    reads:
+      - {fact: most_tools, take: max, column: tools}
+      - {fact: directory_tools, take: union, column: tool_names, in: [adfind.exe, dsquery.exe, ldifde.exe, csvde.exe]}
+    supports: "Five or more distinct discovery tools within minutes by one account — a person on the box. One directory export (adfind, dsquery, ldifde, csvde) lists every account and machine of the domain."
+    refutes: "One or two tools, or an inventory account that runs them on a schedule."
+    stage: TA0007
+    mechanism: discovery.host_and_directory_recon
+    proof_role: precondition
+    bears: {reading: malicious, fact: most_tools, above: 4, weight_tier: E2, mechanism: discovery_tool_burst}
+
+  - id: endpoint.domain_recon
+    question: Did an account on this host list the domain's admin groups, its domain controllers or its trusts, or collect the whole directory graph or its secrets?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT user_name, process_name, any(coalesce(cmd_line, rule_description)) AS command, count() AS queries,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND {window}
+        AND (raw ILIKE '%domain admins%' OR raw ILIKE '%enterprise admins%' OR raw ILIKE '%nltest%/dclist%'
+          OR raw ILIKE '%nltest%/domain_trusts%' OR raw ILIKE '%sharphound%' OR raw ILIKE '%bloodhound%'
+          OR raw ILIKE '%goddi%')
+      GROUP BY user_name, process_name
+      ORDER BY first_seen
+      LIMIT 50
+    reads:
+      - {fact: queries, take: sum, column: queries}
+      - {fact: accounts, take: values, column: user_name}
+    supports: "The account asked which accounts hold domain admin, where the domain controllers are, which domains trust this one, or ran a BloodHound/SharpHound collection: it is choosing targets, whatever the count of tools."
+    refutes: "An administrator's own audit of the admin groups — read the account and the command."
+    stage: TA0007
+    mechanism: discovery.host_and_directory_recon
+    proof_role: precondition
+    bears: {reading: malicious, fact: queries, weight_tier: E2, mechanism: directory_admin_recon}
+
+  - id: endpoint.credential_access
+    question: Did anything on this host read LSASS memory, copy a registry hive or the directory database, touch secrets files, or read a browser or password store?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT rule_id, user_name,
+             (match(lower(ifNull(coalesce(cmd_line, rule_description), '')),
+                'mimikatz|sekurlsa|comsvcs(\\.dll)?"?\\s*,?\\s*(minidump|#\\s*\\+?24)|procdump.*lsass|\\bsave\\s+\\S*(hklm|hkey_local_machine)\\\\(sam|security)("|\\s|$)|\\bifm\\b|(copy|esentutl|move|compress-archive).*ntds\\.dit|harddiskvolumeshadowcopy.*config\\\\(sam|security|system)')
+              OR (ifNull(rule_id, '') = 'win_eid_10' AND match(lower(ifNull(rule_description, '')), 'lsass\\.exe access 0x[0-9a-f]*[13579bdf][0-9a-f]$')
+                AND match(ifNull(process_path, ''), '\\\\')
+                AND NOT match(lower(ifNull(process_path, '')), '^[a-z]:\\\\(windows\\\\((system32|syswow64)\\\\(wbem\\\\)?|ccm\\\\)?[^\\\\]+$|windows\\\\winsxs\\\\|program files( \\(x86\\))?\\\\[^\\\\]+\\\\|programdata\\\\microsoft\\\\windows defender( advanced threat protection|\\\\platform)\\\\)'))) AS attack_only,
+             (match(lower(ifNull(coalesce(cmd_line, rule_description), '')),
+               'login data|cookies\\.sqlite|logins\\.json|key4\\.db|local state|\\.kdbx|dpapi::|dump-keychain|find-(generic|internet)-password|\\bsave\\s+\\S*(hklm|hkey_local_machine)\\\\system("|\\s|$)|ntds|exportpfx')
+              OR match(lower(coalesce(cmd_line, raw)),
+               '\\b(cat|cp|scp|tar|curl|less|head|tail|base64)\\s([^"\\\\]|\\\\.|"[^,:}\\]])*(/etc/shadow|\\.ssh/id_|\\.aws/credentials|\\.kube/config)')) AS both_sides,
+             coalesce(cmd_line, rule_description) AS command, count() AS hits,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND (class_uid IS NULL OR class_uid != 6003 OR rule_id IS NULL
+          OR (rule_id NOT LIKE 'ch-query-%' AND rule_id NOT LIKE 'audit-llm-%'))
+        AND ((rule_id = 'win_eid_10' AND raw ILIKE '%lsass.exe%'
+            AND NOT match(lower(ifNull(rule_description, '')), ' access 0x(400|1000|1400)$'))
+          OR raw ILIKE '%mimikatz%' OR raw ILIKE '%sekurlsa%' OR raw ILIKE '%comsvcs%minidump%'
+          OR raw ILIKE '%procdump%lsass%' OR raw ILIKE '%reg%save%hklm%sam%' OR raw ILIKE '%reg%save%hklm%system%'
+          OR raw ILIKE '%reg%save%hklm%security%' OR raw ILIKE '%ntdsutil%' OR raw ILIKE '%ntds.dit%'
+          OR raw ILIKE '%harddiskvolumeshadowcopy%system32%config%'
+          OR (raw ILIKE '%vssadmin%create%shadow%' AND raw NOT ILIKE '%/autoretry=%volume{%') OR raw ILIKE '%/etc/shadow%' OR raw ILIKE '%.ssh/id_rsa%'
+          OR raw ILIKE '%.ssh/id_ed25519%'
+          OR (class_uid = 1007 AND cmd_line ILIKE {list:credential_stores.marker}))
+      GROUP BY rule_id, user_name, command, attack_only, both_sides
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: hits, take: sum, column: hits}
+      - {fact: attack_ways, take: rows, where: {attack_only: ['1', 'True', 'true']}}
+      - {fact: shared_ways, take: rows, where: {attack_only: ['0', 'False', 'false'], both_sides: ['1', 'True', 'true']}}
+      - {fact: plain_reads, take: rows, where: {attack_only: ['0', 'False', 'false'], both_sides: ['0', 'False', 'false']}}
+    supports: "Credentials left the host: every account that logged on here is in scope (endpoint.logons, then the identity checks for each)."
+    refutes: "Only the EDR's or antivirus's own LSASS access — read the command."
+    stage: TA0006
+    mechanism: credential.store_or_memory_dump
+    proof_role: precondition
+    bears:
+      - {reading: malicious, fact: attack_ways, weight_tier: E3, mechanism: credential_memory_or_hive_dump}
+      - {reading: malicious, fact: shared_ways, weight_tier: E2, mechanism: credential_memory_or_hive_dump}
+      - {reading: malicious, fact: plain_reads, weight_tier: E1, mechanism: credential_memory_or_hive_dump}
+
+  - id: endpoint.credential_dump_line
+    question: Did a command on this host save the SAM or SECURITY hive, copy the directory database or dump a process through comsvcs.dll, or did a program outside the system and product directories open LSASS with a right that reads its memory?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT event_id, time, hostname, rule_id, user_name, actor_user, parent_process_name, process_name, process_path,
+             coalesce(cmd_line, rule_description) AS command
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND ((class_uid = 1007
+            AND ((process_name = 'reg.exe'
+                AND match(lower(cmd_line), '\\bsave\\s+\\S*(hklm|hkey_local_machine)\\\\(sam|security)("|\\s)'))
+              OR (process_name = 'ntdsutil.exe' AND match(lower(cmd_line), '\\bifm\\b'))
+              OR (process_name = 'rundll32.exe'
+                AND match(lower(cmd_line), 'comsvcs(\\.dll)?"?\\s*,?\\s*(minidump|#\\s*\\+?24)\\b'))))
+          OR (rule_id = 'win_eid_10'
+            AND match(lower(rule_description), '-> [a-z]:\\\\windows\\\\system32\\\\lsass\\.exe access 0x[0-9a-f]*[13579bdf][0-9a-f]$')
+            AND match(process_path, '\\\\')
+            AND NOT match(lower(process_path), '^[a-z]:\\\\(windows\\\\((system32|syswow64)\\\\(wbem\\\\)?|ccm\\\\)?[^\\\\]+$|windows\\\\winsxs\\\\|program files( \\(x86\\))?\\\\[^\\\\]+\\\\|programdata\\\\microsoft\\\\windows defender( advanced threat protection|\\\\platform)\\\\)')))
+      ORDER BY time
+      LIMIT 100
+    reads:
+      - {fact: hits, take: rows}
+    supports: "This line copied the credentials of every account this host holds or of the whole domain, or dumped a process it names by number alone, which may be another than LSASS."
+    refutes: "Nothing. The SYSTEM hive saved alone, a key file read, and an LSASS open by a program of the system or product directories, are endpoint.credential_access's to show; a shadow copy and an open with the query rights alone take no credential."
+    stage: TA0006
+    mechanism: credential.store_or_memory_dump
+    proof_role: precondition
+    bears: {reading: malicious, fact: hits, weight_tier: E3, mechanism: credential_store_dump, alone: true}
+
+  - id: endpoint.remote_tools
+    question: Did a remote-access tool or a VPN/overlay client run on this host, under which account, and is it new here?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT process_name, original_file_name, process_path, user_name,
+             (NOT match(lower(ifNull(process_path, '')), '^([a-z]:\\\\program files( \\(x86\\))?\\\\|/usr/(s?bin|lib|libexec)/|/opt/|/applications/)')
+               OR match(lower(ifNull(cmd_line, '')), '\\s--(url|set-password)\\b|\\s-[rdl]\\s*\\S*:\\S|\\bsocks\\b')) AS both_sides,
+             count() AS runs,
+             any(coalesce(cmd_line, rule_description)) AS command, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND ({baseline} OR {window})
+        AND (process_name IN {list:remote_tools.process} OR process_name IN {list:vpn_overlay.process}
+          OR raw ILIKE {list:remote_tools.marker} OR raw ILIKE {list:vpn_overlay.marker})
+      GROUP BY process_name, original_file_name, process_path, user_name, both_sides
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_tools, take: new, column: first_seen}
+      - {fact: tools, take: values, column: process_name}
+      - {fact: accounts, take: values, column: user_name}
+      - {fact: shared_ways, take: new, column: first_seen, where: {both_sides: ['1', 'True', 'true']}}
+      - {fact: plain_installs, take: new, column: first_seen, where: {both_sides: ['0', 'False', 'false']}}
+    supports: "A remote tool or an overlay appeared for the first time in the window, or several at once — a backdoor until IT declares it."
+    refutes: "The tool has a long history on this host under IT's account — and IT declares it. A renamed build is found by tool.binaries, not here."
+    stage: TA0011
+    mechanism: c2.remote_access_overlay
+    proof_role: precondition
+    bears:
+      - {reading: malicious, fact: shared_ways, weight_tier: E2, mechanism: first_seen_remote_tool}
+      - {reading: malicious, fact: plain_installs, weight_tier: E1, mechanism: first_seen_remote_tool}
+
+  - id: endpoint.remote_exec
+    question: Did this host run something a remote execution leaves — a PsExec-style service, a shell under WMI, WinRM or winrs, a scheduled task written to run a command — for the first time?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT rule_id, process_name, parent_process_name, any(coalesce(cmd_line, rule_description)) AS command,
+             any(coalesce(target_user, actor_user, user_name)) AS account, count() AS hits,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND ({baseline} OR {window})
+        AND ((class_uid = 1007 AND (parent_process_name IN {list:remote_exec.parent}
+                                    OR process_name IN {list:remote_exec.process}))
+          OR (rule_id IN ('win_eid_7045', 'win_eid_4697') AND raw ILIKE {list:remote_exec.service_marker})
+          OR (rule_id = 'win_eid_4698' AND raw ILIKE {list:remote_exec.task_marker}))
+      GROUP BY rule_id, process_name, parent_process_name
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_artefacts, take: new, column: first_seen}
+      - {fact: hits, take: sum, column: hits}
+      - {fact: accounts, take: values, column: account}
+    supports: "Something ran here at another machine's command, new in this host's baseline — the landing of a lateral move."
+    refutes: "Management software (SCCM, monitoring) that has run under WMI or WinRM for the whole baseline."
+    stage: TA0008
+    mechanism: lateral.remote_service_exec
+    proof_role: precondition
+    bears: {reading: malicious, fact: new_artefacts, weight_tier: E2, mechanism: remote_service_or_wmi_exec}
+
+  - id: endpoint.command_timeline
+    question: What ran on this host, in time order, around the alert — what came before the first scan or move?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT time, user_name, session_id, parent_process_name, process_name, process_path, cmd_line, process_hash
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND (activity_id IS NULL OR activity_id != 2)
+        AND {window}
+      ORDER BY time DESC
+      LIMIT 300
+    reads:
+      - {fact: commands, take: rows}
+      - {fact: accounts, take: values, column: user_name}
+    supports: "Preparation in order — discovery, a download, a tool unpacked — before the scan or the move."
+    refutes: "Ordinary work around it. Linux records no parent."
+    stage: TA0002
+    mechanism: execution.host_process_spawn
+    proof_role: effect
+
+  - id: endpoint.logons
+    question: Who logged on to this host around the alert, how, and from where?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT event_id, hostname, outcome, session_issuer, session_id,
+             coalesce(target_user, user_name) AS account, logon_type, auth_protocol, src_ip, src_hostname,
+             rule_id, count() AS logons, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND (rule_id IN ('win_eid_4624', 'win_eid_4648', 'linux_auth_success') OR rule_id LIKE 'auth-success%')
+      GROUP BY event_id, hostname, outcome, session_issuer, session_id, account, logon_type, auth_protocol, src_ip, src_hostname, rule_id
+      ORDER BY first_seen, event_id
+      LIMIT 200
+    reads:
+      - {fact: accounts, take: values, column: account}
+      - {fact: sources, take: values, column: src_ip}
+    supports: "An interactive or remote-desktop logon (type 2, 10) or a network one (type 3) from an unusual source just before the activity — the session that did it."
+    refutes: "Usual accounts and sources support routine access only. At 200 rows split the time window. Verify remote access and its consequences separately."
+    scope_exempt: true
+
+  - id: endpoint.file_spread
+    question: On which hosts did this file run or appear, and since when — one machine or the estate?
+    applies_to: [file]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT hostname, process_name, count() AS events, uniqExact(user_name) AS accounts,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND ({baseline} OR {window})
+      GROUP BY hostname, process_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: hosts, take: values, column: hostname}
+      - {fact: new_hosts, take: new, column: first_seen}
+    supports: "The file appeared on many hosts at once inside the window — spread, mass deployment or a trojanised update."
+    refutes: "It has been across the estate for the whole history — standard software."
+    stage: TA0008
+    mechanism: lateral.remote_service_exec
+    proof_role: effect

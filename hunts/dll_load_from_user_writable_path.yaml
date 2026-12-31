@@ -1,0 +1,59 @@
+name: dll_load_from_user_writable_path
+title: "DLL loaded from a user-writable directory (search-order / sideload)"
+hypothesis: |
+  A signed, trusted executable loading a DLL out of Temp, AppData, ProgramData
+  or a user profile is the search-order hijack and sideloading shape. The
+  binary is legitimate and the code is not, which is why process-name hunting
+  misses it entirely — the only signal is WHERE the module came from.
+mitre_tactics:    ["TA0003", "TA0005"]
+mitre_techniques: ["T1574.001", "T1574.002"]
+playbook:         endpoint
+schedule:         "41 */6 * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    hostname,
+    any(process_name) AS loaded_by,
+    image_loaded,
+    count()   AS hits,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND image_loaded != ''
+    AND ( positionCaseInsensitive(image_loaded, '\\appdata\\local\\temp') > 0
+       OR positionCaseInsensitive(image_loaded, '\\appdata\\roaming') > 0
+       OR positionCaseInsensitive(image_loaded, '\\programdata\\') > 0
+       OR positionCaseInsensitive(image_loaded, '\\users\\public') > 0
+       OR positionCaseInsensitive(image_loaded, '\\windows\\temp') > 0
+       OR positionCaseInsensitive(image_loaded, '/tmp/') > 0
+       OR positionCaseInsensitive(image_loaded, '/dev/shm') > 0 )
+  GROUP BY hostname, image_loaded
+  HAVING hits >= 1
+severity_expr: "4"
+iris:
+  case_title: "DLL from a writable path — {{ hostname }} ({{ tenant_id }})"
+  classification: "Defense Evasion"
+fixtures:
+  positive:
+    why: "a DLL loaded out of the per-user Temp directory"
+    event:
+      rule_id: win_eid_7
+      image_loaded: 'c:\users\jane\appdata\local\temp\version.dll'
+      process_name: onedrive.exe
+      hostname: wks01
+  negative:
+    - why: "a system DLL from System32 — where DLLs belong"
+      event:
+        rule_id: win_eid_7
+        image_loaded: 'c:\windows\system32\kernel32.dll'
+        process_name: explorer.exe
+        hostname: wks01
+    - why: "a process event carrying no module at all"
+      event:
+        rule_id: win_eid_1
+        process_name: onedrive.exe
+        hostname: wks01

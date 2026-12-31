@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tora-agent
+  namespace: aletheia
+  labels: { app: tora-agent, component: ai-agent }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: tora-agent } }
+  template:
+    metadata:
+      labels: { app: tora-agent, component: ai-agent }
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 300
+      securityContext:
+        runAsNonRoot: true
+        runAsUser:    1000
+        runAsGroup:   1000
+        fsGroup:      1000
+        seccompProfile: { type: RuntimeDefault }
+      automountServiceAccountToken: false
+      initContainers:
+      - name: wait-deps
+        image: busybox:1.37
+        command: ["sh","-c","until nc -z clickhouse 8123; do sleep 2; done; until nc -z qdrant 6333; do sleep 2; done"]
+      containers:
+      - name: tora
+        image: aletheia-soc/agents:v0.1.0
+        imagePullPolicy: IfNotPresent
+        command: ["python","-m","agents.tora_agent"]
+        envFrom:
+        - configMapRef: { name: agent-llm-routing }
+        - configMapRef: { name: agent-llm-lanes }
+        env:
+        - { name: AGENT_ROLE, value: "TORA" }
+        - { name: CLICKHOUSE_URL, value: "http://clickhouse.aletheia.svc.cluster.local:8123" }
+        - { name: QDRANT_URL,     value: "http://qdrant.aletheia.svc.cluster.local:6333" }
+        - { name: KNOWLEDGE_API_URL, value: "http://feedback-collector.aletheia.svc.cluster.local:8081" }
+        - { name: KNOWLEDGE_READ_SECRET, valueFrom: { secretKeyRef: { name: knowledge-read-credentials, key: secret } } }
+        - { name: TORA_VERDICT_SECRET, valueFrom: { secretKeyRef: { name: tora-verdict-credentials, key: secret } } }
+        - { name: SOC_DATA_TRANSPORT, value: "mcp" }
+        - { name: IRIS_TRANSPORT,     value: "mcp" }
+        - { name: IRIS_MCP_URL,       value: "http://iris-mcp.aletheia.svc.cluster.local:8082/mcp" }
+        - { name: ROUTER_HEAVY_PREFERS, value: "local" }
+        - { name: ROUTER_LANE_SLOTS, value: "1" }
+        - { name: FALLBACK_OLLAMA_URL, value: "http://ollama-heavy.aletheia.svc.cluster.local:11434" }
+        - { name: FALLBACK_MODEL,      value: "qwen3:14b" }
+        - { name: CACHE_REDIS_URL, value: "redis://redis.aletheia.svc.cluster.local:6379/0" }
+        ports: [ { containerPort: 8080, name: http } ]
+        volumeMounts:
+        - { name: llm-whitelist, mountPath: /etc/aletheia, readOnly: true }
+        - { name: infra-cm, mountPath: /etc/aletheia-infrastructure, readOnly: true }
+        - { name: known-env, mountPath: /etc/aletheia-known-env, readOnly: true }
+        - { name: content,   mountPath: /etc/aletheia-content, readOnly: true }
+        - { name: content-key, mountPath: /etc/aletheia-content-key, readOnly: true }
+        - { name: crown-jewels, mountPath: /etc/aletheia-crown-jewels, readOnly: true }
+        readinessProbe: { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 15, periodSeconds: 10 }
+        livenessProbe:  { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 60, periodSeconds: 30 }
+        resources:
+          requests: { memory: 320Mi, cpu: 300m }
+          limits:   { memory: 2Gi,   cpu: 2000m }
+      volumes:
+      - { name: llm-whitelist, configMap: { name: llm-model-whitelist } }
+      - { name: infra-cm, configMap: { name: aletheia-infrastructure, optional: true } }
+      - { name: known-env, configMap: { name: aletheia-known-env, optional: true } }
+      - { name: content,   secret: { secretName: aletheia-content, optional: true } }
+      - { name: content-key, secret: { secretName: aletheia-content-verify-key, optional: true } }
+      - { name: crown-jewels, configMap: { name: aletheia-crown-jewels, optional: true } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: tora-agent, namespace: aletheia }
+spec:
+  selector: { app: tora-agent }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]

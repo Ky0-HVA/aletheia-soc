@@ -1,0 +1,66 @@
+name: new_service_persistence
+title: "New service installation (persistence)"
+hypothesis: |
+  Service installation (Windows event 7045, `systemctl enable`, InstallUtil)
+  is a common persistence + privilege mechanism. Services installed by
+  interactive users or pointing at temp/unsigned binaries are suspicious.
+mitre_tactics:    ["TA0003"]
+mitre_techniques: ["T1543"]
+playbook:         endpoint
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    rule_description,
+    any(coalesce(nullIf(cmd_line, ''), rule_description)) AS command,
+    count()   AS events,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    -- `rule_id = 'win_eid_7045'` is the discriminator on Windows, not the text: the real
+    -- System-channel message reads "A service WAS installed in the system", which the
+    -- `service installed` pattern never matched, and it does not carry the event id either — so a
+    -- genuine service install (an AnyDesk/RMM service, a dropped binary registered with `sc create`)
+    -- was invisible here while the estate looked clean.
+    -- The Security channel's 4697 is the same install; both are read by their id. A registering
+    -- command is read in `cmd_line` alone: `rule_description` also holds the `sys` tenant's query
+    -- audit, where the agents' own checks name these commands.
+    AND ( rule_id IN ('win_eid_7045', 'win_eid_4697')
+       OR match(lower(cmd_line), '(new-service|sc(\\.exe)? create |systemctl enable|installutil)') )
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), rule_description
+  HAVING events >= 1
+severity_expr: "4"
+iris:
+  case_title: "New service — {{ hostname }}/{{ actor }} ({{ tenant_id }})"
+  classification: "Persistence"
+fixtures:
+  positive:
+    why: "a service registered from the command line, pointing at a dropped binary"
+    event:
+      class_uid: 1007
+      process_name: sc.exe
+      cmd_line: "sc.exe create UpdSvc binPath= C:\\Users\\Public\\svc.exe start= auto"
+  negative:
+    - why: "querying a service is triage, not an install"
+      event:
+        class_uid: 1007
+        process_name: sc.exe
+        cmd_line: "sc.exe query UpdSvc"
+    - why: "reading a unit's state changes nothing"
+      event:
+        class_uid: 1007
+        process_name: systemctl
+        cmd_line: "systemctl status nginx"
+    - why: "the platform's own query naming the commands sits in rule_description, never in cmd_line"
+      event:
+        class_uid: 6003
+        rule_id: ch-query-select
+        rule_description: "SELECT rule_id FROM soc.events_all WHERE raw ILIKE '%new-service%' OR raw ILIKE '%installutil%'"

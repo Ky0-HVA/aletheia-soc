@@ -1,0 +1,84 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ch-querylog-shipper
+  namespace: aletheia
+  labels: { app: ch-querylog-shipper, component: audit }
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels: { app: ch-querylog-shipper, component: audit }
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+          - name: shipper
+            image: aletheia-soc/python-tools:v0.1.0
+            imagePullPolicy: IfNotPresent
+            env:
+            - { name: CLICKHOUSE_URL,      value: "http://clickhouse.aletheia.svc.cluster.local:8123" }
+            - { name: CLICKHOUSE_USER,     value: "ch_auditor" }
+            - { name: CLICKHOUSE_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: auditor-password } } }
+            - { name: GATEWAY_URL,         value: "http://vector-gateway.aletheia.svc.cluster.local:8088/historical" }
+            - { name: LOOKBACK_MINUTES,    value: "6" }
+            - { name: TENANT_ID,           value: "sys" }
+            command: ["python", "-c"]
+            args:
+            - |
+              import json, os, time, httpx
+              CH   = os.environ["CLICKHOUSE_URL"]
+              GW   = os.environ["GATEWAY_URL"]
+              MINS = int(os.environ.get("LOOKBACK_MINUTES", "6"))
+              TEN  = os.environ.get("TENANT_ID", "sys")
+              # Only completed/failed statements, and never this job's own reads of query_log —
+              # otherwise every run audits the previous run and the trail grows on itself.
+              sql = f"""
+                SELECT event_time, query_id, user, address, query, query_kind,
+                       read_rows, read_bytes, result_rows, exception_code, type, databases, tables
+                FROM system.query_log
+                WHERE event_time > now() - INTERVAL {MINS} MINUTE
+                  AND type IN ('QueryFinish','ExceptionBeforeStart','ExceptionWhileProcessing')
+                  AND query NOT LIKE '%system.query_log%'
+                FORMAT JSONEachRow
+              """
+              # Both hops are one large POST each — a typical window ships several hundred statements —
+              # and the gateway is simultaneously absorbing live ingest, so a transient 5xx/reset is
+              # normal. Without an in-container retry the whole pod exits and the Job retries it in a new
+              # pod: the run still succeeds, but it costs a pod and a backoff delay, and a failed pod is the
+              # one signal an operator should be able to read as "something is wrong". Retry here instead; the 6-minute lookback already overlaps the 5-minute schedule,
+              # so a duplicate row is by design and a retry can never open a gap.
+              def _post(url, **kw):
+                  for attempt in range(3):
+                      try:
+                          # /historical answers once Redpanda has the window: wait longer than the gateway's Kafka timeout.
+                          resp = httpx.post(url, timeout=150, **kw)
+                          resp.raise_for_status()
+                          return resp
+                      except Exception as e:
+                          if attempt == 2:
+                              raise
+                          print(f"[ch-audit] {url} attempt {attempt + 1}/3 failed ({e!r}) — retrying")
+                          time.sleep(2 * (attempt + 1))
+              AUTH = (os.environ.get("CLICKHOUSE_USER", ""), os.environ.get("CLICKHOUSE_PASSWORD", ""))
+              r = _post(CH, content=sql, auth=AUTH if AUTH[0] else None)
+              rows = [json.loads(l) for l in r.text.splitlines() if l.strip()]
+              if not rows:
+                  print("[ch-audit] no statements in window"); raise SystemExit(0)
+              body = "\n".join(json.dumps({**x, "tenant_id": TEN, "ch_audit": True}) for x in rows)
+              g = _post(GW, content=body,
+                        headers={"Content-Type": "application/x-ndjson",
+                                 "X-Aletheia-Vendor": "clickhouse_audit"})
+              print(f"[ch-audit] shipped {len(rows)} statements -> gateway {g.status_code}")
+            resources:
+              requests: { memory: 128Mi, cpu: 100m }
+              limits:   { memory: 512Mi, cpu: 500m }

@@ -1,0 +1,58 @@
+name: idp_mfa_factor_tamper
+title: "MFA factor reset / removed at the identity provider"
+hypothesis: |
+  An MFA factor was reset, deactivated or freshly enrolled at the IdP. Resetting
+  a victim's MFA through the help desk — then enrolling the attacker's own factor —
+  is the account-takeover route Scattered Spider and LAPSUS$ used repeatedly. MFA
+  removal is rare and precedes compromise, so it is worth a case on its own; a
+  reset by an actor who is not the account owner is the strongest form.
+
+  Read from `raw.eventType`, the IdP's own name for the lifecycle action; events
+  stored before the gateway kept `.mfa.factor.` out of its push branch carry
+  `rule_id = mfa-push-approved` instead.
+mitre_tactics:    ["TA0005", "TA0006"]
+mitre_techniques: ["T1556.006", "T1098.005"]
+playbook:         identity
+schedule:         "*/30 * * * *"
+lookback_days:    7
+tenants:          ["all"]
+sql: |
+  SELECT
+    argMax(user_name, time)                          AS actor,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    JSONExtractString(raw, 'eventType')              AS event_type,
+    JSONExtractString(arrayElement(JSONExtractArrayRaw(coalesce(raw, ''), 'target'), 1), 'alternateId') AS target_user,
+    src_ip,
+    count()                                          AS events,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 3002
+    AND JSONExtractString(raw, 'eventType') IN
+        ('user.mfa.factor.reset_all', 'user.mfa.factor.deactivate', 'system.mfa.factor.deactivate',
+         'user.mfa.factor.activate', 'user.mfa.factor.update')
+  GROUP BY user_key, ifNull(user_key, user_name), event_type, target_user, src_ip
+  HAVING events >= 1
+severity_expr: "4"
+iris:
+  case_title: "MFA factor change — {{ event_type }} on {{ target_user }} ({{ tenant_id }})"
+  classification: "Credential access — MFA tampering"
+fixtures:
+  positive:
+    why: "an admin resetting every second factor on an account"
+    event:
+      user_name: admin.helpdesk
+      raw:
+        eventType: user.mfa.factor.reset_all
+        target: jane.doe
+  negative:
+    - why: "an ordinary MFA challenge — the most common IdP event there is"
+      event:
+        user_name: jane.doe
+        raw:
+          eventType: user.authentication.auth_via_mfa
+          target: jane.doe

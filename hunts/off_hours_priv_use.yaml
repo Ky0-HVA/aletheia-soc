@@ -1,0 +1,34 @@
+name: off_hours_priv_use
+title: "Sudo elevation outside business hours"
+hypothesis: |
+  An account elevated with sudo on weekends or 18:00–08:00 in the TENANT's local time,
+  three or more times on one host. Off-hours elevation is a marker for opportunistic or
+  lateral activity under a borrowed account. Credential dumping is not timed: it is
+  `os_credential_dumping`, at any hour.
+mitre_tactics:    ["TA0004"]
+mitre_techniques: ["T1548.003"]
+playbook:         identity
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    14
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    count() AS off_hour_events,
+    arrayDistinct(groupArray(rule_id)) AS rules,
+    {{ provenance }},
+  max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id LIKE 'auth-sudo%'
+    AND ( {{ local_dow }} IN (6, 7) OR {{ local_hour }} NOT BETWEEN 8 AND 18 )
+  GROUP BY hostname, user_key, ifNull(user_key, user_name)
+  HAVING off_hour_events >= 3
+severity_expr: "4 if off_hour_events >= 5 else 3"
+iris:
+  case_title: "Off-hours privilege — {{ actor }}@{{ hostname }} ({{ tenant_id }})"
+  classification: "Suspicious privileged use"

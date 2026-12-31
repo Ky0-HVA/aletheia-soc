@@ -1,0 +1,197 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: vector-agent, namespace: aletheia }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: vector-agent }
+rules:
+- apiGroups: [""]
+  resources: [pods, namespaces, nodes]
+  verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: vector-agent }
+subjects: [{ kind: ServiceAccount, name: vector-agent, namespace: aletheia }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: vector-agent }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: vector-agent-config, namespace: aletheia }
+data:
+  vector.yaml: |-
+    api:
+      enabled: true
+      address: 127.0.0.1:8686
+
+    sources:
+      k8s_audit:
+        type: file
+        include: ["/var/log/k3s/audit.log", "/var/log/kubernetes/audit.log"]
+        read_from: beginning
+        fingerprint: { strategy: device_and_inode }
+        max_line_bytes: 1048576
+        internal_metrics: { include_file_tag: false }
+
+      pod_logs:
+        type: kubernetes_logs
+        extra_namespace_label_selector: "kubernetes.io/metadata.name=aletheia"
+        extra_label_selector: "component in (ai-agent,mcp-tool,runtime-security)"
+        exclude_paths_glob_patterns: ["**/vector-agent*.log", "**/vector-gateway*.log"]
+        max_line_bytes: 32768
+        internal_metrics: { include_file_tag: false }
+
+      vector_metrics:
+        type: internal_metrics
+        scrape_interval_secs: 15
+
+    transforms:
+      audit_drop_reads:
+        type: filter
+        inputs: [k8s_audit]
+        condition: |-
+          parsed, err = parse_json(string!(.message))
+          if err != null {
+            true
+          } else {
+            ev = object!(parsed)
+            verb = string(ev.verb) ?? ""
+            ref  = object(ev.objectRef) ?? {}
+            res  = string(ref.resource) ?? ""
+            sub  = string(ref.subresource) ?? ""
+            usr  = object(ev.user) ?? {}
+            who  = string(usr.username) ?? ""
+            !includes(["get", "list", "watch"], verb) ||
+              res == "secrets" ||
+              includes(["exec", "attach", "portforward"], sub) ||
+              who == "system:anonymous"
+          }
+
+      audit_envelope:
+        type: remap
+        inputs: [audit_drop_reads]
+        drop_on_error: true
+        source: |-
+          # What lies under 24 levels stays text, here and in pod_envelope: the buffer carries some 30, and a record nested
+          # deeper is dropped, told by this process's own log and counters alone. Whoever writes an object chooses its depth.
+          parsed, err = parse_json(string!(.message), max_depth: 24)
+          if err != null { abort }
+          . = object!(parsed)
+          .tenant_id = "sys"
+
+      pod_keep:
+        type: filter
+        inputs: [pod_logs]
+        condition: |-
+          msg = string(.message) ?? ""
+          keep = true
+          # Falco's line quotes the command line it reports: whoever writes a phrase below in it would hide the alert.
+          if starts_with(msg, "ALETHEIA_LEDGER ") || .kubernetes.pod_labels.component == "runtime-security" {
+            keep = true
+          } else if match(msg, r'^INFO: +[0-9.]+:[0-9]+ - "') {
+            keep = false
+          } else if match(msg, r'(Processing request of type |Terminating session: |Received session ID: |Negotiated protocol version: |GET stream disconnected)') {
+            keep = false
+          } else if match(msg, r'INFO.httpx.HTTP Request: (GET|POST|DELETE|PUT) http') {
+            # `.` not `:` between the level and the logger: the CLIENT side formats this
+            # `INFO:httpx:HTTP Request:` and the MCP SERVERS format the same line
+            # `INFO httpx HTTP Request:`. The first pattern matched only the colon form, so 32% of
+            # the flood walked straight through a filter that looked correct — iris-mcp alone still
+            # put 319 events a minute on the bus.
+            keep = false
+          }
+          keep
+
+      pod_envelope:
+        type: remap
+        inputs: [pod_keep]
+        drop_on_error: true
+        source: |-
+          .tenant_id = "sys"
+          .aletheia = { "vendor": "k8s_pod" }
+          .hostname = string(.kubernetes.pod_name) ?? null
+          .container = string(.kubernetes.container_name) ?? null
+          .namespace = string(.kubernetes.pod_namespace) ?? null
+
+          msg = string(.message) ?? ""
+          if starts_with(msg, "ALETHEIA_LEDGER ") {
+            rec, err = parse_json(slice!(msg, 16), max_depth: 24)
+            # A malformed record stays an ordinary pod log rather than being dropped: a truncated
+            # ledger line is still evidence that the agent was running.
+            if err == null {
+              pod = .hostname
+              . = object!(rec)
+              .tenant_id = "sys"
+              .aletheia  = { "vendor": "audit_llm" }
+              .pod_name  = pod
+            }
+          }
+          # Falco's events, from Falco's pod alone: the same record from another pod is that pod's text. What Falco says
+          # of itself, system calls it dropped among it, stays a pod log.
+          if .kubernetes.pod_labels.component == "runtime-security" {
+            rec, err = parse_json(msg, max_depth: 24)
+            if err == null && is_object(rec) && exists(rec.output_fields) {
+              . = object!(rec)
+              .tenant_id = "sys"
+              .aletheia  = { "vendor": "falco" }
+            }
+          }
+
+    sinks:
+      gateway:
+        type: http
+        inputs: [audit_envelope, pod_envelope]
+        uri: "http://vector-gateway.aletheia.svc.cluster.local:8088/historical"
+        method: post
+        encoding: { codec: json }
+        framing: { method: newline_delimited }
+        batch: { max_events: 500, timeout_secs: 5 }
+        request: { timeout_secs: 150 }
+        retry_strategy: { type: all }
+        buffer: { type: disk, max_size: 268435488, when_full: block }
+
+      vector_exporter:
+        type: prometheus_exporter
+        inputs: [vector_metrics]
+        address: 127.0.0.1:9598
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vector-agent
+  namespace: aletheia
+  labels: { app: vector-agent, component: collector }
+spec:
+  selector: { matchLabels: { app: vector-agent } }
+  template:
+    metadata:
+      labels: { app: vector-agent, component: collector }
+    spec:
+      serviceAccountName: vector-agent
+      securityContext:
+        runAsUser: 0
+      tolerations:
+      - { operator: Exists }
+      containers:
+      - name: vector
+        image: timberio/vector:0.58.0-debian
+        imagePullPolicy: IfNotPresent
+        args: ["--config", "/etc/vector/vector.yaml"]
+        env:
+        - { name: VECTOR_SELF_NODE_NAME, valueFrom: { fieldRef: { fieldPath: spec.nodeName } } }
+        - { name: PROCFS_ROOT, value: /host/proc }
+        - { name: SYSFS_ROOT,  value: /host/sys }
+        volumeMounts:
+        - { name: config,    mountPath: /etc/vector }
+        - { name: var-log,   mountPath: /var/log,  readOnly: true }
+        - { name: var-lib,   mountPath: /var/lib/docker/containers, readOnly: true }
+        - { name: data,      mountPath: /var/lib/vector }
+        resources:
+          requests: { memory: 128Mi, cpu: 100m }
+          limits:   { memory: 512Mi, cpu: 1000m }
+      volumes:
+      - { name: config,  configMap: { name: vector-agent-config } }
+      - { name: var-log, hostPath: { path: /var/log } }
+      - { name: var-lib, hostPath: { path: /var/lib/docker/containers } }
+      - { name: data,    hostPath: { path: /var/lib/vector, type: DirectoryOrCreate } }

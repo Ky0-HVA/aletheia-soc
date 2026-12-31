@@ -1,0 +1,57 @@
+name: internal_recon_burst
+title: "Internal reconnaissance burst from one host"
+hypothesis: |
+  Domain and host enumeration is the most reliable early signal of a
+  hands-on-keyboard intrusion: it happens on nearly every one, it happens
+  early, and it is noisy in a way that stands out per host.
+
+  Counted as a BURST rather than alerted per command, and that threshold is
+  the whole design. Any single one of these runs legitimately — an admin
+  checking group membership, a script calling nltest. Several DISTINCT
+  enumeration commands from one host inside one window is what an operator
+  working through a checklist looks like, and an administrator almost never
+  does. scheduled_task_persistence is the cautionary example here: 579 of its
+  580 findings were read-only `schtasks /query`, because it alerted per match.
+
+  The threshold is MEASURED, not chosen. Against 50k events of ordinary work
+  that includes helpdesk and inventory sessions running several of these tools:
+
+    >= 3 distinct tools -> 104 findings     >= 5 -> 0 findings
+    >= 4 distinct tools ->   9 findings     >= 6 -> 0 findings
+
+  4 was the first draft and would have produced ~900 findings/day at 5M
+  events/day. 5 is the first threshold ordinary work does not reach. Re-measure
+  before moving it: over a day of ordinary activity, with the recon tools in the corpus —
+  a corpus offering only ONE of the listed tools cannot test a >=N threshold at
+  all, and scored 0 arithmetically until seven more were added.
+mitre_tactics:    ["TA0007"]
+mitre_techniques: ["T1087.002", "T1018", "T1482", "T1069.002", "T1016"]
+playbook:         endpoint
+schedule:         "*/20 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    count(DISTINCT process_name) AS distinct_tools,
+    count()                      AS hits,
+    groupUniqArray(process_name) AS tools,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 1007
+    AND process_name IN ('nltest.exe', 'dsquery.exe', 'adfind.exe', 'net.exe', 'net1.exe',
+                         'whoami.exe', 'quser.exe', 'qwinsta.exe', 'arp.exe', 'route.exe',
+                         'nbtstat.exe', 'systeminfo.exe', 'tasklist.exe', 'netstat.exe')
+  GROUP BY hostname, user_key, ifNull(user_key, user_name)
+  HAVING distinct_tools >= 5
+severity_expr: "4 if distinct_tools >= 7 else 3"
+iris:
+  case_title: "Recon burst — {{ hostname }}/{{ actor }} ({{ tenant_id }})"
+  classification: "Discovery"

@@ -1,0 +1,7 @@
+**
+!scripts/
+scripts/*
+!scripts/portal_wire.py
+!scripts/portal_case_contract.py
+!scripts/portal_review_contract.py
+!scripts/portal_case_view.py

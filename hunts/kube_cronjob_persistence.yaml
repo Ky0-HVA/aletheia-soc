@@ -1,0 +1,86 @@
+name: kube_cronjob_persistence
+title: "K8s CronJob created or altered outside system namespaces"
+hypothesis: |
+  An attacker or compromised build pipeline registers a batch CronJob outside
+  kube-system and platform namespaces so execution periodically respawns even
+  if individual pods are terminated. Read from Kubernetes audit writes on
+  cronjobs.
+mitre_tactics:    ["TA0003", "TA0002"]
+mitre_techniques: ["T1053.003"]
+playbook:         container
+schedule:         "25 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    user_name,
+    user_key,
+    user_key_basis,
+    src_ip,
+    rule_id,
+    JSONExtractString(raw, 'objectRef', 'namespace')     AS namespace,
+    JSONExtractString(raw, 'objectRef', 'name')          AS workload,
+    coalesce(JSONExtractString(raw, 'sim_run_id'), '')   AS sim_run_id,
+    coalesce(JSONExtractString(raw, 'sim_scenario'), '') AS sim_scenario,
+    time,
+    time AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id IN ('create:cronjobs', 'update:cronjobs', 'patch:cronjobs')
+    AND outcome = 'success'
+    AND NOT (JSONExtractString(raw, 'objectRef', 'namespace') IN ('kube-system', 'aletheia'))
+    AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+    AND user_name NOT LIKE 'system:node:%'
+    AND NOT (user_name IN ('system:kube-controller-manager'))
+severity_expr: "4"
+fixtures:
+  positive:
+    why: "application service account registers a CronJob in default namespace for recurring execution"
+    event:
+      rule_id: "create:cronjobs"
+      outcome: "success"
+      user_name: "system:serviceaccount:default:purple-registry-sa"
+      hostname: "k3s-cp"
+      raw:
+        objectRef:
+          namespace: "default"
+          name: "purple-batch-sync"
+          resource: "cronjobs"
+  negative:
+    - why: "platform CronJob in aletheia namespace is managed by platform ops"
+      event:
+        rule_id: "create:cronjobs"
+        outcome: "success"
+        user_name: "system:admin"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            namespace: "aletheia"
+            name: "hunt-scheduler"
+            resource: "cronjobs"
+    - why: "one-off job created by kube-controller-manager is not a new CronJob definition"
+      event:
+        rule_id: "create:jobs"
+        outcome: "success"
+        user_name: "system:kube-controller-manager"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            namespace: "default"
+            name: "batch-worker-1"
+            resource: "jobs"
+    - why: "denied CronJob creation did not establish persistence"
+      event:
+        rule_id: "create:cronjobs"
+        outcome: "failure"
+        user_name: "system:serviceaccount:default:purple-registry-sa"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            namespace: "default"
+            name: "purple-batch-sync"
+            resource: "cronjobs"
+iris:
+  case_title: "K8s CronJob persistence — {{ namespace }}/{{ workload }} by {{ user_name }} ({{ tenant_id }})"
+  classification: "Persistence"

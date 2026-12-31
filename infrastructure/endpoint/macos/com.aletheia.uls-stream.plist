@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.aletheia.uls-stream</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>mkdir -p /var/log/aletheia /var/run; chmod 0750 /var/log/aletheia; echo $$ &gt; /var/run/aletheia-uls.pid; exec /usr/bin/log stream --style ndjson --level debug --predicate 'NOT process IN {"ossec-logcollector", "wazuh-logcollector", "wazuh-agentd", "wazuh-modulesd", "vector", "fluent-bit", "log"} AND ((subsystem == "com.apple.security" AND category IN {"trust", "keychain"}) OR subsystem == "com.apple.TCC" OR (subsystem == "com.apple.opendirectory" AND messageType IN {"default", "info", "error", "fault"}) OR (subsystem == "com.apple.xpc" AND category == "activity" AND messageType IN {"default", "info", "error", "fault"}) OR subsystem == "com.apple.backgroundtaskmanagement" OR (subsystem == "com.apple.network" AND category == "connection" AND messageType IN {"default", "info", "error", "fault"}) OR subsystem == "com.apple.gk" OR subsystem == "com.apple.ManagedClient" OR subsystem == "com.apple.systemextensions" OR process IN {"sudo", "su", "sshd", "loginwindow", "screensaver", "syspolicyd", "diskarbitrationd"} OR (process == "mDNSResponder" AND (eventMessage CONTAINS[c] "NXDOMAIN" OR eventMessage CONTAINS[c] "refused" OR eventMessage CONTAINS[c] "failed")))' &gt;&gt; /var/log/aletheia/uls.ndjson</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>1</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>Nice</key>
+  <integer>5</integer>
+  <key>StandardErrorPath</key>
+  <string>/var/log/aletheia/uls-stream.err</string>
+</dict>
+</plist>

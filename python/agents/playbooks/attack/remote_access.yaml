@@ -1,0 +1,165 @@
+category: remote_access
+description: Remote access — a remote-access tool or VPN/overlay present on the host, its first sighting against the baseline, its channels to the vendor, the sessions it brought in, the account that runs it, and whether IT declared it.
+stages: [TA0001, TA0011]
+checks:
+  - endpoint.remote_tools
+  - remote_access.installed
+  - network.remote_channels
+  - network.admin_in
+  - endpoint.logons
+  - tool.binaries
+  - tool.downloads
+investigation_phases:
+  - id: 1
+    name: "Tool Identification & KE Declaration"
+    todo: "Identify the exact remote-access tool or VPN/overlay on the host, its built-with binary features, download origin, and whether IT declared it (`KE`)"
+    checks: ["endpoint.remote_tools", "remote_access.installed", "tool.binaries", "tool.downloads"]
+    evidence: "Process name/path/hash, installer MSI/exe, service/registry install time, download URL/browser/curl source, and tenant KE remote-tool registry."
+    if_found: "Anchor host, binary hash, installer origin, and exact KE status (`declared: <entry>` vs `not declared`) in scope; open `endpoint` on fresh installs."
+    if_empty: "If endpoint process/install logs are missing (`BLIND`), inspect network App-ID / vendor domain connections carefully."
+  - id: 2
+    name: "Vendor Channels & Inbound Sessions"
+    todo: "Map outbound vendor domains/ports/App-IDs and any inbound sessions or unfamiliar external peers connected around tool execution"
+    checks: ["network.remote_channels", "network.admin_in"]
+    evidence: "Connections to AnyDesk/Atera/TeamViewer/ScreenConnect/RustDesk/ngrok/Tailscale/SSH relays, timestamps, and unfamiliar inbound source IPs (`admin_in`)."
+    if_found: "Open `c2_beaconing` for interactive attacker control channels and `lateral_movement` for every newly reached inbound source IP (`admin_in`)."
+    if_empty: "If `0` active outbound vendor channels or inbound sessions occurred (NetFlow/firewall healthy), assess dormant install vs failed start."
+  - id: 3
+    name: "Running Account & Session Activity"
+    todo: "Check which user/service account executed or runs the remote tool and which logons (`endpoint.logons`) correlated with its active sessions"
+    checks: ["endpoint.remote_tools", "endpoint.logons"]
+    evidence: "Running user SID, EID 4624/4648 session events around vendor connections, and elevated/SYSTEM privilege context."
+    if_found: "Open `identity` on every running/logged-on account to check phishing, MFA bypass, or compromised help-desk credentials."
+    if_empty: "If running under an IT help-desk technician matching KE tool + ticketed remote support session, narrow toward benign support."
+  - id: 4
+    name: "Synthesis"
+    todo: "Verdict (declared IT tool in ticketed use vs unauthorized backdoor/shadow IT RMM), IOCs, uninstall/block plan, and BLIND visibility check"
+    checks: ["remote_access.installed", "endpoint.remote_tools", "network.remote_channels", "tool.downloads"]
+    evidence: "Unified summary tying binary/download provenance, KE declaration check, vendor relay sessions, and host logons."
+    if_found: "End sessions + block vendor domains for affected host, preserve installer/logs, and uninstall undeclared RMM + its persistence."
+    if_empty: "Close as benign only when KE explicitly declares this exact tool/version AND session owner/ticket are confirmed non-BLIND."
+checklist:
+  - "The tool or overlay on the host: process, install, service — and its first sighting against the host's baseline"
+  - "Outbound to the vendor's domains, ports or firewall App-ID; inbound sessions it brought"
+  - "The account that runs it, and who logged on around its sessions"
+  - "Whether IT declared it in the tenant's known environment (KE): the entry that declares it, or not declared — never assume benign"
+  - "The binary's features: built-with name, hash, path, where it was downloaded from"
+tora_hints:
+  - "Is this remote-access tool or VPN/overlay explicitly declared in the tenant's KE (`remote_access.installed` / `endpoint.remote_tools`), or undeclared?"
+  - "Where was the binary downloaded from (`tool.downloads`), what are its built-with features (`tool.binaries`), and when did it first appear?"
+  - "Which outbound vendor channels (`network.remote_channels`) and new inbound sources (`network.admin_in`) connected around tool launch?"
+  - "Which accounts ran it or logged in (`endpoint.logons`) during its sessions?"
+decision_logic: |
+  IF remote tool is NOT declared in KE AND (downloaded from suspect source OR brought unfamiliar `admin_in`/post-install execution OR runs on a server):
+    VERDICT = CONFIRMED_UNAUTHORIZED_RMM_BACKDOOR · end sessions, block vendor domains, preserve binary/logs, uninstall, open endpoint/identity/c2_beaconing
+  ELSE IF undeclared shadow-IT RMM was installed by a regular user with no malicious follow-on activity:
+    VERDICT = UNAUTHORIZED_SHADOW_IT · verify with user/manager and remove per IT policy
+  ELSE IF the tool is declared (KE) AND its `confirm` checks passed or the customer confirmed it AND the remote sessions and what followed them were read non-BLIND with nothing found:
+    VERDICT = BENIGN_DECLARED_IT_TOOL
+  ELSE:
+    VERDICT = HOLD_FOR_REVIEW · confirm KE status and remote session owner before uninstalling production support software
+expected_outcomes:
+  benign:
+    - "Declared IT support tool (e.g., corporate ScreenConnect/TeamViewer instance in KE) invoked by authenticated help-desk staff for an open user ticket"
+  malicious:
+    - "Server or user endpoint suddenly installs portable AnyDesk/Atera/RustDesk/ngrok outside KE via temp download or post-phishing click"
+    - "Dual-use or renamed overlay VPN (`tailscale`, `chisel`, `frpc`) establishing persistent covert ingress without KE approval"
+  ambiguous_needs_context:
+    - "Vendor technician or contractor launching a legitimate-looking support client that hasn't yet been entered into KE"
+common_mistakes:
+  - "Assuming AnyDesk/TeamViewer/ScreenConnect is safe because it's signed commercial software — RMM is the top backdoor in real breaches"
+  - "Uninstalling a sanctioned IT management RMM before checking KE or outage impact on unattended remote infrastructure"
+  - "Blocking vendor relays at the firewall while leaving the portable RMM agent or secondary persistence installed on disk"
+escalate_if:
+  - "Undeclared RMM or overlay tunnel appears on a server, domain controller, jump host, or financial/executive workstation"
+  - "RMM binary arrived via email attachment, web shell, browser drive-by, or renamed installer (`tool.downloads`)"
+  - "Inbound sessions from unfamiliar external peers (`network.admin_in`) or lateral access followed installation"
+time_budget:
+  total_minutes: 30
+  per_check:
+    endpoint.remote_tools: 6
+    remote_access.installed: 5
+    network.remote_channels: 5
+    network.admin_in: 5
+    tool.downloads: 5
+    endpoint.logons: 4
+branches:
+  - when: {check: network.admin_in, fact: new_sources, above: 0}
+    open: lateral_movement
+    entries: {fact: new_source_ips, kind: ip}
+    why: "A peer new in the baseline came in over the channel: follow where it went."
+  - when: {check: remote_access.installed, fact: new_installs, above: 0}
+    open: endpoint
+    why: "The tool was installed in the window: the host gets the endpoint checks around the install."
+  - when: {check: endpoint.remote_tools, fact: accounts, above: 0}
+    open: identity
+    entries: {fact: accounts, kind: user}
+    why: "The account that runs the tool gets the identity checks."
+  - when: {check: endpoint.remote_tools, fact: tools, above: 0}
+    open: c2_beaconing
+    why: "A remote-access tool is a command channel the operator controls — its destinations and cadence are the C2 to scope."
+response_tasks:
+  - id: preserve-remote_access-evidence
+    action: "capture RMM binary hash, installer/download trail, connection config/IDs, and session logs before ending sessions or uninstalling"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation of RMM binary and session logs"
+    auto_execute: false
+  - id: contain-end-sessions-block-vendor
+    action: "end the tool's sessions and block its vendor domains and ports for this host"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: single_host
+    service_impact: "remote support through this tool stops for the host"
+    auto_execute: false
+  - id: notify-remote_access-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify IT service-desk, host owner, and endpoint engineering regarding unauthorized RMM enforcement or KE list updates"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "notification only; aligns shadow-IT policy and KE curation"
+    precautions:
+      - "Verify whether an IT support session is currently active before forcibly terminating commercial RMM channels"
+    auto_execute: false
+  - id: eradicate-uninstall-tool
+    action: "uninstall the tool or overlay and remove its service and keys, unless IT declares it"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: single_host
+    service_impact: "the tool is gone from the host"
+    precautions:
+      - "Check the KE declaration of remote tools first: a sanctioned tool is not removed"
+    auto_execute: false
+  - id: verify-remote_access-clean-state
+    action: "verify 0 active RMM processes/services, removed portable executables, blocked undeclared vendor relays, and clean 24h logs"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only host and firewall verification"
+    auto_execute: false
+  - id: recover-declared-tools-only
+    action: "return the host to service with only the declared remote tools"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: single_host
+    service_impact: "the host returns with its declared tools"
+    precautions:
+      - "Verify KE declared tool list with IT help-desk and confirm no portable RMM remains on disk before restoring network"
+    auto_execute: false
+  - id: lessons-declare-block-remote-tools
+    action: "declare estate's sanctioned remote tools (KE), enforce app control, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: true
+    approver_role: [ciso]
+    reversible: true
+    blast_radius: enterprise
+    service_impact: "undeclared remote tools stop working everywhere"
+    precautions:
+      - "Inventory the tools in use before enforcing application control"
+    auto_execute: false

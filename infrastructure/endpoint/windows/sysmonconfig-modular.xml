@@ -1,0 +1,182 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Sysmon schemaversion="4.90">
+  <HashAlgorithms>md5,sha256,IMPHASH</HashAlgorithms>
+  <CheckRevocation>False</CheckRevocation>
+  <DnsLookup>False</DnsLookup>
+
+  <EventFiltering>
+    <RuleGroup name="sysmon_modular_process_create" groupRelation="or">
+      <ProcessCreate onmatch="exclude">
+        <Image condition="is">C:\Windows\System32\conhost.exe</Image>
+        <Image condition="is">C:\Program Files (x86)\ossec-agent\wazuh-agent.exe</Image>
+        <ParentImage condition="is">C:\Program Files (x86)\ossec-agent\wazuh-agent.exe</ParentImage>
+      </ProcessCreate>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_network_connect" groupRelation="or">
+      <NetworkConnect onmatch="include">
+        <Image name="technique_id=T1190,technique_name=Exploit Public-Facing Application" condition="end with">w3wp.exe</Image>
+        <Image name="technique_id=T1190,technique_name=Exploit Public-Facing Application" condition="end with">owstimer.exe</Image>
+        <Image name="technique_id=T1190,technique_name=Exploit Public-Facing Application" condition="end with">httpd.exe</Image>
+        <Image name="technique_id=T1190,technique_name=Exploit Public-Facing Application" condition="contains">tomcat</Image>
+        <Image name="technique_id=T1059.001,technique_name=PowerShell" condition="end with">powershell.exe</Image>
+        <Image name="technique_id=T1059.001,technique_name=PowerShell" condition="end with">pwsh.exe</Image>
+        <Image name="technique_id=T1059.003,technique_name=Windows Command Shell" condition="end with">cmd.exe</Image>
+        <Image name="technique_id=T1105,technique_name=Ingress Tool Transfer" condition="end with">certutil.exe</Image>
+        <Image name="technique_id=T1105,technique_name=Ingress Tool Transfer" condition="end with">bitsadmin.exe</Image>
+        <Image name="technique_id=T1105,technique_name=Ingress Tool Transfer" condition="end with">curl.exe</Image>
+        <Image name="technique_id=T1218.011,technique_name=Rundll32" condition="end with">rundll32.exe</Image>
+        <Image name="technique_id=T1218.005,technique_name=Mshta" condition="end with">mshta.exe</Image>
+        <Image name="technique_id=T1047,technique_name=WMI" condition="end with">wmic.exe</Image>
+        <Image name="technique_id=T1021.006,technique_name=Windows Remote Management" condition="end with">wsmprovhost.exe</Image>
+        <Image name="technique_id=T1572,technique_name=Protocol Tunneling" condition="contains">chisel</Image>
+        <Image name="technique_id=T1572,technique_name=Protocol Tunneling" condition="contains">cloudflared</Image>
+        <Image name="technique_id=T1572,technique_name=Protocol Tunneling" condition="contains">ngrok</Image>
+        <Image condition="begin with">C:\Users\</Image>
+        <Image condition="begin with">C:\ProgramData\</Image>
+        <Image condition="begin with">C:\Windows\Temp\</Image>
+        <DestinationPort name="technique_id=T1558,technique_name=Kerberos" condition="is">88</DestinationPort>
+        <DestinationPort name="technique_id=T1087.002,technique_name=LDAP" condition="is">389</DestinationPort>
+        <DestinationPort name="technique_id=T1021.002,technique_name=SMB" condition="is">445</DestinationPort>
+        <DestinationPort name="technique_id=T1021.001,technique_name=RDP" condition="is">3389</DestinationPort>
+        <DestinationPort name="technique_id=T1021.006,technique_name=WinRM" condition="is">5985</DestinationPort>
+        <DestinationPort name="technique_id=T1021.006,technique_name=WinRM HTTPS" condition="is">5986</DestinationPort>
+      </NetworkConnect>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_process_terminate" groupRelation="or">
+      <ProcessTerminate onmatch="include">
+        <Image condition="end with">w3wp.exe</Image>
+        <Image condition="end with">powershell.exe</Image>
+        <Image condition="end with">cmd.exe</Image>
+        <Image condition="begin with">C:\Users\</Image>
+        <Image condition="begin with">C:\Windows\Temp\</Image>
+        <Image condition="begin with">C:\ProgramData\</Image>
+      </ProcessTerminate>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_image_load" groupRelation="or">
+      <ImageLoad onmatch="include">
+        <Rule name="technique_id=T1574.002,technique_name=DLL Side-Loading" groupRelation="and">
+          <Image condition="end with">dns.exe</Image>
+          <ImageLoaded condition="not begin with">C:\Windows\System32\</ImageLoaded>
+        </Rule>
+        <Rule name="technique_id=T1505.004,technique_name=IIS Components" groupRelation="and">
+          <Image condition="end with">w3wp.exe</Image>
+          <ImageLoaded condition="contains any">C:\Users\;C:\Windows\Temp\;C:\ProgramData\;C:\inetpub\</ImageLoaded>
+        </Rule>
+        <ImageLoaded name="technique_id=T1574.002,technique_name=User Writable DLL" condition="begin with">C:\Users\</ImageLoaded>
+        <ImageLoaded name="technique_id=T1574.002,technique_name=Temp DLL" condition="begin with">C:\Windows\Temp\</ImageLoaded>
+        <ImageLoaded name="technique_id=T1574.002,technique_name=ProgramData DLL" condition="begin with">C:\ProgramData\</ImageLoaded>
+        <ImageLoaded name="technique_id=T1562.001,technique_name=AMSI" condition="end with">amsi.dll</ImageLoaded>
+        <ImageLoaded name="technique_id=T1059.001,technique_name=Unmanaged PowerShell" condition="end with">System.Management.Automation.ni.dll</ImageLoaded>
+        <Signed condition="is">false</Signed>
+      </ImageLoad>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_create_remote_thread" groupRelation="or">
+      <CreateRemoteThread onmatch="exclude">
+        <SourceImage condition="is">C:\Windows\System32\csrss.exe</SourceImage>
+        <SourceImage condition="is">C:\Windows\System32\wininit.exe</SourceImage>
+        <SourceImage condition="is">C:\Windows\System32\winlogon.exe</SourceImage>
+        <SourceImage condition="is">C:\Windows\System32\services.exe</SourceImage>
+      </CreateRemoteThread>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_process_access" groupRelation="or">
+      <ProcessAccess onmatch="include">
+        <Rule name="technique_id=T1003.001,technique_name=LSASS Memory" groupRelation="and">
+          <TargetImage condition="is">C:\Windows\System32\lsass.exe</TargetImage>
+          <GrantedAccess condition="contains any">0x1010;0x1410;0x1438;0x143a;0x1fffff;0x01000</GrantedAccess>
+        </Rule>
+        <Rule name="technique_id=T1055,technique_name=Process Injection Handle" groupRelation="and">
+          <TargetImage condition="end with">w3wp.exe</TargetImage>
+          <GrantedAccess condition="contains any">0x1fffff;0x143a;0x001F0FFF</GrantedAccess>
+        </Rule>
+      </ProcessAccess>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_file_create" groupRelation="or">
+      <FileCreate onmatch="include">
+        <TargetFilename name="technique_id=T1505.003,technique_name=SharePoint Web Shell" condition="contains">TEMPLATE\LAYOUTS\</TargetFilename>
+        <TargetFilename name="technique_id=T1505.003,technique_name=SharePoint Admin Web Shell" condition="contains">TEMPLATE\ADMIN\</TargetFilename>
+        <TargetFilename name="technique_id=T1505.003,technique_name=SharePoint ISAPI Web Shell" condition="contains">\Web Server Extensions\16\ISAPI\</TargetFilename>
+        <TargetFilename name="technique_id=T1505.003,technique_name=SharePoint 15 ISAPI" condition="contains">\Web Server Extensions\15\ISAPI\</TargetFilename>
+        <TargetFilename name="technique_id=T1505.003,technique_name=IIS Webroot Write" condition="begin with">C:\inetpub\wwwroot\</TargetFilename>
+        <TargetFilename name="technique_id=T1505.003,technique_name=ASP.NET Web Shell" condition="end with">.aspx</TargetFilename>
+        <TargetFilename name="technique_id=T1505.003,technique_name=ASP.NET Handler" condition="end with">.ashx</TargetFilename>
+        <TargetFilename name="technique_id=T1505.003,technique_name=ASP.NET Service" condition="end with">.asmx</TargetFilename>
+        <TargetFilename name="technique_id=T1547.001,technique_name=Startup Folder" condition="contains">\Start Menu\Programs\Startup\</TargetFilename>
+        <TargetFilename name="technique_id=T1053.005,technique_name=Scheduled Task File" condition="begin with">C:\Windows\System32\Tasks\</TargetFilename>
+        <TargetFilename name="technique_id=T1059.001,technique_name=PowerShell Script" condition="end with">.ps1</TargetFilename>
+        <TargetFilename name="technique_id=T1059.003,technique_name=Batch Script" condition="end with">.bat</TargetFilename>
+        <TargetFilename name="technique_id=T1059.005,technique_name=VBScript" condition="end with">.vbs</TargetFilename>
+        <TargetFilename name="technique_id=T1105,technique_name=Temp Executable" condition="begin with">C:\Windows\Temp\</TargetFilename>
+        <TargetFilename name="technique_id=T1105,technique_name=Public Drop" condition="begin with">C:\Users\Public\</TargetFilename>
+      </FileCreate>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_registry" groupRelation="or">
+      <RegistryEvent onmatch="include">
+        <TargetObject name="technique_id=T1547.001,technique_name=Run Key" condition="contains">\CurrentVersion\Run</TargetObject>
+        <TargetObject name="technique_id=T1546.012,technique_name=IFEO" condition="contains">\Image File Execution Options\</TargetObject>
+        <TargetObject name="technique_id=T1547.004,technique_name=Winlogon" condition="contains">\Windows NT\CurrentVersion\Winlogon\</TargetObject>
+        <TargetObject name="technique_id=T1543.003,technique_name=Windows Service ImagePath" condition="end with">\ImagePath</TargetObject>
+        <TargetObject name="technique_id=T1574.002,technique_name=DnsAdmins ServerLevelPluginDll" condition="contains">\Services\DNS\Parameters\ServerLevelPluginDll</TargetObject>
+        <TargetObject name="technique_id=T1003,technique_name=LSA Secrets / WDigest" condition="contains">\Control\SecurityProviders\WDigest\</TargetObject>
+        <TargetObject name="technique_id=T1547.005,technique_name=Security Packages" condition="contains">\Control\Lsa\Security Packages</TargetObject>
+        <TargetObject name="technique_id=T1562.001,technique_name=Defender Tampering" condition="contains">\Policies\Microsoft\Windows Defender\</TargetObject>
+        <TargetObject name="technique_id=T1547.010,technique_name=AppInit_DLLs" condition="contains">\AppInit_DLLs</TargetObject>
+      </RegistryEvent>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_ads" groupRelation="or">
+      <FileCreateStreamHash onmatch="include">
+        <TargetFilename condition="contains">:Zone.Identifier</TargetFilename>
+        <TargetFilename condition="begin with">C:\Users\</TargetFilename>
+        <TargetFilename condition="begin with">C:\Windows\Temp\</TargetFilename>
+      </FileCreateStreamHash>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_pipe" groupRelation="or">
+      <PipeEvent onmatch="include">
+        <Image name="technique_id=T1134,technique_name=Web Worker Named Pipe" condition="end with">w3wp.exe</Image>
+        <PipeName name="technique_id=T1569.002,technique_name=PsExec Pipe" condition="contains">\PSEXESVC</PipeName>
+        <PipeName name="technique_id=T1055,technique_name=Cobalt/Impacket Pipe" condition="contains any">msagent_;postex_;winsock;\paexec;\remcom;\csexec</PipeName>
+      </PipeEvent>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_wmi" groupRelation="or">
+      <WmiEvent onmatch="exclude"/>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_dns_query" groupRelation="or">
+      <DnsQuery onmatch="exclude">
+        <QueryName condition="is">localhost</QueryName>
+        <QueryName condition="end with">.in-addr.arpa</QueryName>
+        <QueryName condition="end with">.ip6.arpa</QueryName>
+        <Image condition="is">C:\Windows\System32\svchost.exe</Image>
+        <Image condition="is">C:\Windows\System32\dns.exe</Image>
+      </DnsQuery>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_file_delete" groupRelation="or">
+      <FileDelete onmatch="include">
+        <TargetFilename condition="contains">TEMPLATE\LAYOUTS\</TargetFilename>
+        <TargetFilename condition="begin with">C:\inetpub\wwwroot\</TargetFilename>
+        <TargetFilename condition="end with">.aspx</TargetFilename>
+        <TargetFilename condition="end with">.ashx</TargetFilename>
+        <TargetFilename condition="end with">.ps1</TargetFilename>
+      </FileDelete>
+      <FileDeleteDetected onmatch="include">
+        <TargetFilename condition="contains">TEMPLATE\LAYOUTS\</TargetFilename>
+        <TargetFilename condition="begin with">C:\inetpub\wwwroot\</TargetFilename>
+        <TargetFilename condition="end with">.aspx</TargetFilename>
+      </FileDeleteDetected>
+    </RuleGroup>
+
+    <RuleGroup name="sysmon_modular_process_tampering" groupRelation="or">
+      <ProcessTampering onmatch="exclude"/>
+    </RuleGroup>
+  </EventFiltering>
+</Sysmon>

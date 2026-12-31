@@ -1,0 +1,42 @@
+name: fail_then_create_user
+title: "Auth failures followed by new local user creation"
+hypothesis: |
+  Within 24h of ≥5 auth-fail events for a host, a new local user is
+  created on the same host. Classic post-exploitation pattern.
+mitre_tactics:    ["TA0003"]
+mitre_techniques: ["T1136.001"]
+playbook:         identity
+schedule:         "20 */6 * * *"
+tenants:          ["all"]
+lookback_days:    2
+sql: |
+  WITH fails AS (
+    SELECT hostname, {{ provenance }}, count() AS f
+    FROM soc.events_all
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND {{ window }}
+      AND rule_id LIKE 'auth-fail%'
+    GROUP BY hostname
+    HAVING f >= 5
+  ),
+  creates AS (
+    SELECT hostname, argMax(user_name, time) AS actor, user_key, min(user_key_basis) AS user_key_basis,
+           count() AS c, uniqExact(rule_description) AS distinct_evidence, groupUniqArray(20)(rule_description) AS evidence, {{ provenance }}, max(time) AS last_seen
+    FROM soc.events_all
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND {{ window }}
+      AND ( rule_description ILIKE '%useradd%'
+         OR rule_description ILIKE '%adduser%'
+         OR rule_description ILIKE '%net user%' )
+    GROUP BY hostname, user_key, ifNull(user_key, user_name)
+  )
+  SELECT c.hostname, c.actor AS actor, c.user_key AS user_key, c.user_key_basis AS user_key_basis,
+         c.c AS created, c.evidence AS evidence, c.distinct_evidence AS distinct_evidence, f.f AS prior_fails, c.last_seen AS last_seen,
+         arrayDistinct(arrayConcat(c.sim_run_id, f.sim_run_id))     AS sim_run_id,
+         arrayDistinct(arrayConcat(c.sim_scenario, f.sim_scenario)) AS sim_scenario,
+         arrayDistinct(arrayConcat(c.event_ids, f.event_ids))       AS event_ids
+  FROM creates c JOIN fails f USING (hostname)
+severity_expr: "5"
+iris:
+  case_title: "Fail-then-create — {{ actor }}@{{ hostname }} ({{ tenant_id }})"
+  classification: "Persistence"

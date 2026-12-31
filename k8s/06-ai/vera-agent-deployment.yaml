@@ -1,0 +1,98 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vera-agent
+  namespace: aletheia
+  labels: { app: vera-agent, component: ai-agent }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: vera-agent } }
+  template:
+    metadata:
+      labels: { app: vera-agent, component: ai-agent }
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser:    1000
+        runAsGroup:   1000
+        fsGroup:      1000
+        seccompProfile: { type: RuntimeDefault }
+      automountServiceAccountToken: false
+      initContainers:
+      - name: wait-deps
+        image: busybox:1.37
+        command: ["sh","-c","until nc -z clickhouse 8123; do sleep 2; done; until nc -z iris-mcp 8083; do sleep 2; done; until nc -z qdrant 6333; do sleep 2; done"]
+      terminationGracePeriodSeconds: 300
+      containers:
+      - name: vera
+        image: aletheia-soc/agents:v0.1.0
+        imagePullPolicy: IfNotPresent
+        command: ["python","-m","agents.vera_agent"]
+        envFrom:
+        - configMapRef: { name: agent-llm-routing }
+        - configMapRef: { name: agent-llm-lanes }
+        env:
+        - { name: AGENT_ROLE, value: "VERA" }
+        - { name: LOCAL_OLLAMA_URL, value: "http://ollama-heavy.aletheia.svc.cluster.local:11434" }
+        - { name: PRIMARY_MODEL,  value: "qwen3:14b" }
+        - { name: FALLBACK_MODEL, value: "qwen3:14b" }
+        - { name: LOCAL_VRAM_BUDGET_MB,     valueFrom: { configMapKeyRef: { name: agent-llm-heavy, key: vram-budget-mb } } }
+        - { name: LOCAL_MODEL_VRAM_COST_MB, value: "9500" }
+        - { name: FORCE_FALLBACK_ON_TOKENS, value: "32768" }
+        - { name: ROUTER_PRIMARY_TIMEOUT_S, value: "200" }
+        - { name: FALLBACK_OLLAMA_URL, value: "http://ollama-heavy.aletheia.svc.cluster.local:11434" }
+        - { name: ROUTER_FALLBACK_TIMEOUT_S, value: "60" }
+        - { name: ROUTER_HEAVY_PREFERS, value: "local" }
+        - { name: CACHE_REDIS_URL, value: "redis://redis.aletheia.svc.cluster.local:6379/0" }
+        - { name: CLICKHOUSE_URL, value: "http://clickhouse.aletheia.svc.cluster.local:8123" }
+        - { name: QDRANT_URL,     value: "http://qdrant.aletheia.svc.cluster.local:6333" }
+        - { name: IRIS_TRANSPORT,     value: "mcp" }
+        - { name: IRIS_MCP_URL,       value: "http://iris-mcp.aletheia.svc.cluster.local:8083/mcp" }
+        - { name: SOC_DATA_TRANSPORT, value: "mcp" }
+        - { name: DETECTION_PROPOSAL_SECRET, valueFrom: { secretKeyRef: { name: detection-proposal-credentials, key: secret } } }
+        ports: [ { containerPort: 8080, name: http } ]
+        volumeMounts:
+        - { name: llm-whitelist, mountPath: /etc/aletheia, readOnly: true }
+        - { name: crown-jewels,  mountPath: /etc/aletheia-crown-jewels, readOnly: true }
+        - { name: net-baselines,  mountPath: /etc/aletheia-network-baselines, readOnly: true }
+        - { name: infra-cm,       mountPath: /etc/aletheia-infrastructure, readOnly: true }
+        - { name: known-env, mountPath: /etc/aletheia-known-env, readOnly: true }
+        - { name: content,   mountPath: /etc/aletheia-content, readOnly: true }
+        - { name: content-key, mountPath: /etc/aletheia-content-key, readOnly: true }
+        readinessProbe: { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 15, periodSeconds: 10 }
+        livenessProbe:  { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 60, periodSeconds: 30 }
+        resources:
+          requests: { memory: 320Mi, cpu: 300m }
+          limits:   { memory: 2Gi,   cpu: 2000m }
+      volumes:
+      - { name: llm-whitelist, configMap: { name: llm-model-whitelist } }
+      - { name: crown-jewels,  configMap: { name: aletheia-crown-jewels, optional: true } }
+      - { name: net-baselines,  configMap: { name: aletheia-network-baselines, optional: true } }
+      - { name: infra-cm,       configMap: { name: aletheia-infrastructure, optional: true } }
+      - { name: known-env, configMap: { name: aletheia-known-env, optional: true } }
+      - { name: content,   secret: { secretName: aletheia-content, optional: true } }
+      - { name: content-key, secret: { secretName: aletheia-content-verify-key, optional: true } }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: agent-llm-routing, namespace: aletheia }
+data:
+  FALLBACK_OLLAMA_URL: "http://ollama-heavy.aletheia.svc.cluster.local:11434"
+  PRIMARY_MODEL:       "qwen2.5:7b-instruct-q4_K_M"
+  FALLBACK_MODEL:      "qwen3:14b"
+  EMBED_MODEL:         "bge-m3"
+  FORCE_FALLBACK_ON_TOKENS:   "4000"
+  ROUTER_PREFLIGHT_TIMEOUT_S: "1.5"
+  ROUTER_LANE_SLOTS:          "2"
+  ROUTER_PRIMARY_TIMEOUT_S:   "30"
+  ROUTER_FALLBACK_TIMEOUT_S:  "180"
+  ROUTER_NODE_TIMEOUT_S:      "300"
+  ROUTER_KEEP_ALIVE:          "30m"
+---
+apiVersion: v1
+kind: Service
+metadata: { name: vera-agent, namespace: aletheia }
+spec:
+  selector: { app: vera-agent }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]

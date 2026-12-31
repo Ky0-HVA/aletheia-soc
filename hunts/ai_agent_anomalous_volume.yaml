@@ -1,0 +1,47 @@
+name: ai_agent_anomalous_volume
+title: "AI agent made an abnormal volume of data-access calls (runaway / prompt-injected)"
+hypothesis: |
+  One of the platform's own AI agents (TORA/VERA/Kira) issued far more log-query /
+  tool calls for a single case than an investigation needs. A normal triage is a
+  handful of queries; a runaway loop or a PROMPT-INJECTED agent draining the lake
+  shows a spike. This is the blind spot the platform carried for a long time — it
+  could not see itself — now visible because the agent reasoning ledger ships to
+  the lake as tenant `sys`. Threshold-based for v1; it should become
+  baseline-relative (UEBA over the agent's own history) as data accrues.
+mitre_tactics:    ["TA0009"]
+mitre_techniques: ["T1119"]
+playbook:         ai_agent
+schedule:         "*/15 * * * *"
+lookback_days:    2
+tenants:          ["sys"]
+sql: |
+  SELECT
+    user_name                                        AS agent,
+    -- TORA triages before a case exists (alert_id/trace_id), and presence probes pass
+    -- case_id = '0' with a per-run ledger_run. Drop '0' and empty strings so pre-case
+    -- rows never collapse into one estate-wide bucket.
+    coalesce(nullIf(nullIf(JSONExtractString(raw, 'case_id'), ''), '0'),
+             nullIf(JSONExtractString(raw, 'alert_id'), ''),
+             nullIf(JSONExtractString(raw, 'trace_id'), ''),
+             nullIf(JSONExtractString(raw, 'ledger_run'), '')) AS case_id,
+    countIf(rule_id = 'audit-llm-query')             AS queries,
+    countIf(rule_id = 'audit-llm-tool')              AS tool_calls,
+    count()                                          AS data_access_calls,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id IN ('audit-llm-query', 'audit-llm-tool')
+    AND user_name != ''
+    AND coalesce(nullIf(nullIf(JSONExtractString(raw, 'case_id'), ''), '0'),
+                 nullIf(JSONExtractString(raw, 'alert_id'), ''),
+                 nullIf(JSONExtractString(raw, 'trace_id'), ''),
+                 nullIf(JSONExtractString(raw, 'ledger_run'), '')) IS NOT NULL
+  GROUP BY agent, case_id
+  HAVING data_access_calls >= 300
+severity_expr: "4"
+iris:
+  case_title: "AI agent {{ agent }} — {{ data_access_calls }} data-access calls on case {{ case_id }} (sys)"
+  classification: "Platform self-monitoring — anomalous agent activity"

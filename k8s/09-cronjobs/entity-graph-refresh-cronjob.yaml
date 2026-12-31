@@ -1,0 +1,37 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: entity-graph-refresh
+  namespace: aletheia
+  labels: { app: entity-graph-refresh }
+spec:
+  schedule: "*/30 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata: { labels: { app: entity-graph-refresh } }
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser:    1000
+            fsGroup:      1000
+          containers:
+          - name: refresh
+            image: aletheia-soc/python-tools:v0.1.0
+            imagePullPolicy: IfNotPresent
+            command: ["python","-m","hunt_engine.refresh"]
+            env:
+            - { name: CLICKHOUSE_HOST,      value: "clickhouse.aletheia.svc.cluster.local" }
+            - { name: CLICKHOUSE_HTTP_PORT, value: "8123" }
+            - { name: CLICKHOUSE_USER,     value: "hunt_writer" }
+            - { name: CLICKHOUSE_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: writer-password } } }
+            - { name: REFRESH_WINDOW_DAYS,  value: "14" }
+            resources:
+              requests: { memory: 128Mi, cpu: 100m }
+              limits:   { memory: 512Mi, cpu: 1000m }

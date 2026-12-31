@@ -1,0 +1,208 @@
+category: c2_beaconing
+description: Command and control — a periodic channel to an external destination with no history for this machine, told apart from updates, telemetry and SaaS by its cadence, the destination's reputation and history, the process behind it, and what ran after it began.
+stages: [TA0011]
+checks:
+  - network.steady_destinations
+  - network.new_external
+  - network.flow_profile
+  - network.remote_channels
+  - network.admin_out
+  - endpoint.process_launches
+  - endpoint.suspicious_commands
+  - endpoint.socket_shell_line
+  - endpoint.office_script_line
+  - endpoint.masquerade_line
+  - endpoint.persistence
+  - endpoint.credential_access
+  - endpoint.credential_dump_line
+investigation_phases:
+  - id: 1
+    name: "Channel shape"
+    todo: "Hours contacted, interval, jitter and payload size: one destination in many separate hours with small even volumes is a beacon; a variable interval is ordinary traffic"
+    checks: ["network.flow_profile", "network.steady_destinations"]
+    evidence: "Inter-arrival timing across 24h, destination IP/port recurrence, remote channel indicators, and raw packet/byte length if present in vendor logs."
+    if_found: "Lock the internal source host, destination IP/port, and periodic time-series window into primary C2 scope."
+    if_empty: "If connection cadence matches variable interactive browsing or NetFlow/firewall logs are missing (`BLIND`), adjust suspicion or flag telemetry gap."
+  - id: 2
+    name: "Destination"
+    todo: "The destination's history for THIS machine and for the estate, its owner, ASN and country, and threat intelligence — a TI miss is unknown, not clean"
+    checks: ["network.new_external", "network.steady_destinations", "network.remote_channels"]
+    evidence: "First-seen status on this host and tenant, ASN/org/country, passive DNS / domain resolution, and TI lookup (treating 0 hits as unknown)."
+    if_found: "Expand scope across every tenant host contacting the same destination (`steady_destinations`), even if TI is clean or destination mimics a CDN/update URL."
+    if_empty: "If destination belongs to verified tenant SaaS/vendor OS telemetry with matching signed binary in Phase 3, narrow toward benign traffic."
+  - id: 3
+    name: "Process behind it"
+    todo: "What opened the connection: a signed vendor service, a script host, a binary from a temporary path"
+    checks: ["endpoint.process_launches", "endpoint.suspicious_commands", "endpoint.socket_shell_line", "endpoint.office_script_line", "endpoint.masquerade_line"]
+    evidence: "Process name, parent_process, executable path, command line, code signature/hash, and user context."
+    if_found: "Confirm compromised host when an unsigned binary, script host, or temp-path executable opened the periodic channel; collect hash + process tree before isolating."
+    if_empty: "If process attribution is absent (`BLIND` EDR/Sysmon), keep verdict HOLD_FOR_REVIEW — never clear a periodic new external beacon blind."
+  - id: 4
+    name: "Persistence behind it"
+    todo: "What restarts the channel after a reboot: a service, task, autorun key or remote tool"
+    checks: ["endpoint.persistence"]
+    evidence: "Services (EID 7045/4697), scheduled tasks (EID 4698), Run keys, WMI subscriptions, cron/systemd edits, and installed RMM tools."
+    if_found: "Open `persistence` branch; include every autostart, service, task, and RMM mechanism in eradication scope so beacon does not return on reboot."
+    if_empty: "If host persistence telemetry ran healthy with 0 new startup items, focus eradication on active process/binary and initial entry vector."
+  - id: 5
+    name: "After the first beacon"
+    todo: "What ran on the host in the hours after the channel began: credential access, admin sessions to new peers, staging"
+    checks: ["endpoint.credential_access", "endpoint.credential_dump_line", "network.admin_out"]
+    evidence: "Post-beacon LSASS/SAM access, new admin connections (`445`/`3389`/`5985`/`22`), data staging, and outbound data volume."
+    if_found: "Open `credential_access` on credential dumps, `lateral_movement` on new internal peers, and `data_exfiltration` on steady outbound transfer."
+    if_empty: "If 0 credential dumps and 0 new internal peers occurred (EDR + network telemetry non-BLIND), impact remained bounded to the initial beacon host."
+  - id: 6
+    name: "Synthesis"
+    todo: "Verdict, TA0011 technique, IOCs (address, domain, process hash), timeline, and block-and-observe or isolate"
+    checks: ["network.steady_destinations", "endpoint.process_launches", "endpoint.persistence", "network.admin_out"]
+    evidence: "Unified C2 timeline combining periodic destination history, originating binary/hash, persistence, and post-beacon spread."
+    if_found: "Capture socket/process state first, block C2 destination at perimeter, eradicate binary + persistence, and hunt peer hosts reaching the same C2."
+    if_empty: "Close as benign only when process signature, vendor ownership, and absence of credential/lateral activity are all non-BLIND and verified."
+checklist:
+  - "Is the destination a service the estate already uses (update, telemetry, SaaS) — in this machine's own history, not only the estate's?"
+  - "Is the interval fixed with small, even payloads (a beacon) or variable (ordinary traffic)?"
+  - "Which process opened the connection — signed, unsigned, or from a temporary path?"
+  - "What would restart the channel after a reboot?"
+  - "Do other hosts reach the same destination — one host is a compromise, many a campaign or a shared update source?"
+tora_hints:
+  - "Has this host ever reached this destination before, in its own history?"
+  - "Is the interval fixed or jittered, and are the payloads small and even?"
+  - "Which process opened the connection, and is it signed?"
+  - "Is there a service, scheduled task or remote tool that would restart the channel after a reboot?"
+  - "Which other hosts in the tenant reach this destination?"
+decision_logic: |
+  IF the destination is known-bad in threat intelligence AND the interval is fixed AND the process is unsigned or runs from a temporary path:
+    VERDICT = CONFIRMED_C2 · isolate after capturing connections, then eradicate
+  ELSE IF the destination has no history for this machine AND the interval is fixed:
+    VERDICT = SUSPECTED_C2 · block the destination, keep the host online and observe
+  ELSE IF the destination's vendor ownership is verified AND the process is a signed vendor binary AND no credential access or new internal peers followed (non-BLIND); the estate's prior use supports this, never decides it alone:
+    VERDICT = BENIGN_TRAFFIC
+  ELSE:
+    VERDICT = INCONCLUSIVE · escalate with the checks that could not run named
+expected_outcomes:
+  benign:
+    - "An update or telemetry endpoint on a fixed cadence that other hosts of the estate reach too"
+    - "A SaaS keep-alive from a signed vendor process"
+  malicious:
+    - "Fixed-interval HTTPS to an address first seen in the window, from an unsigned binary under a temporary path"
+    - "DNS queries on a cadence to a domain with long, high-entropy labels (tunnelling)"
+  ambiguous_needs_context:
+    - "A new destination right after an OS or application update — possibly a new update endpoint"
+common_mistakes:
+  - "Isolating before capturing the connection list and the process tree — the channel's evidence is lost"
+  - "Reading a threat-intelligence miss as clean — unknown is not safe"
+  - "Calling it benign because many hosts beacon — a compromised update mechanism looks exactly like that"
+  - "Removing the beacon and not what restarts it — it returns after a reboot as a recurring alert"
+escalate_if:
+  - "The destination is on known intrusion infrastructure"
+  - "A persistence mechanism restarts the channel"
+  - "Credential access or admin sessions to new peers follow the first beacon"
+time_budget:
+  total_minutes: 30
+  per_check:
+    network.steady_destinations: 3
+    network.new_external: 2
+    network.flow_profile: 5
+    endpoint.process_launches: 5
+    endpoint.persistence: 5
+    endpoint.suspicious_commands: 3
+exercises:
+  - { id: "hunt_c2_beacon", stage: "c2" }
+  - { id: "apt_cozy_bear_7d", stage: "c2" }
+  - { id: "apt_dns_exfil_14d", stage: "c2" }
+branches:
+  - when: {check: endpoint.credential_access, fact: hits, above: 0}
+    open: credential_access
+    why: "Credentials were read on the host behind the channel — the beacon delivered credential theft, and every account that logged on there is in scope."
+  - when: {check: endpoint.persistence, fact: hits, above: 0}
+    open: persistence
+    why: "Something restarts the channel — removing the beacon without it brings the beacon back."
+  - when: {check: network.admin_out, fact: new_peers, above: 0}
+    open: lateral_movement
+    why: "After the channel began the host opened admin sessions to peers new to it — the operator is moving."
+  - when: {check: network.steady_destinations, fact: destinations, above: 0}
+    open: data_exfiltration
+    why: "A steady channel can carry the data out itself — DNS tunnelling and periodic posts move data over the C2 (T1041)."
+response_tasks:
+  - id: preserve-c2_beaconing-evidence
+    action: "capture active network sockets, DNS cache, volatile memory/process tree, and implant binary hash before blocking or isolating"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation of volatile C2 socket and process evidence"
+    auto_execute: false
+  - id: contain-block-destination
+    action: "block the destination address and domain at the perimeter"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: single_ip
+    service_impact: "none when the destination is external and not a service the estate uses; check its owner first"
+    auto_execute: false
+  - id: contain-block-host-destination
+    action: "block only this host's traffic to the destination and keep the host online to observe"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: single_ip
+    service_impact: "the channel stops; the host keeps the rest of its network"
+    precautions:
+      - "Preferred over isolation: the host's other traffic shows where the operator goes next"
+    auto_execute: false
+  - id: contain-isolate-host
+    action: "isolate the host from the network"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: single_host
+    service_impact: "the host loses the network; host_role=server needs L3 and the service owner told"
+    precautions:
+      - "Capture the connection list and the process tree first — isolation ends the channel's trail"
+    auto_execute: false
+  - id: notify-c2_beaconing-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify host/service owners and NetOps/TI team with confirmed C2 IOCs, compromised process hash, and affected peer hosts"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "notification and IOC sharing only"
+    precautions:
+      - "Verify destination is not shared corporate CDN/SaaS before broadcasting perimeter block advisories"
+    auto_execute: false
+  - id: eradicate-remove-implant
+    action: "remove the binary behind the channel and every persistence it wrote"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: single_host
+    service_impact: "may need a restart"
+    precautions:
+      - "Hash and collect the binary before deleting it"
+      - "Capture the process tree first"
+    auto_execute: false
+  - id: verify-c2_beaconing-clean-state
+    action: "verify 0 ongoing beacons or DNS callbacks toward the C2 destination across all tenant hosts over 24h-48h"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only estate-wide C2 recurrence check"
+    auto_execute: false
+  - id: recover-release-host
+    action: "release the host once no implant or persistence remains, and keep the destination blocked"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: single_host
+    service_impact: "the host's network returns"
+    precautions:
+      - "Verify persistence cleanup, credential rotation, and clean 24h observation before removing host isolation"
+    auto_execute: false
+  - id: lessons-record-beacon
+    action: "record cadence, destination, process for TI sharing, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: false
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; this is the incident record"
+    auto_execute: false

@@ -1,0 +1,368 @@
+version: 1
+
+detections:
+  - id: SSH_BRUTE_FORCE_SUCCESS
+    engine: cep
+    match_field: alert_type
+    title: "SSH brute-force followed by a successful auth"
+    severity: 5
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0006]
+    mitre_techniques: [T1110.001]
+    playbook:         identity
+
+  - id: AGENT_SHELL_THEN_RECON
+    engine: cep
+    match_field: alert_type
+    title: "AI agent container spawned a process, then ran recon"
+    severity: 5
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0002, TA0007]
+    mitre_techniques: [T1059, T1046]
+    playbook:         endpoint
+
+  - id: AGENT_MASS_READ
+    engine: cep
+    match_field: alert_type
+    title: "One agent identity read an unusual number of resources in a short window"
+    severity: 4
+    status: deprecated
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0009]
+    mitre_techniques: [T1213]
+    playbook:         ai_agent
+
+  - id: AGENT_COVERS_TRACKS
+    engine: cep
+    match_field: alert_type
+    title: "Agent read burst followed by a destructive operation"
+    severity: 5
+    status: deprecated
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0040]
+    mitre_techniques: [T1070]
+    playbook:         ai_agent
+
+  - id: K8S_PRIVESC_CHAIN
+    engine: cep
+    match_field: alert_type
+    title: "K8s RBAC grant then pod/exec by the same user"
+    severity: 5
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0004]
+    mitre_techniques: [T1078, T1548]
+    playbook:         cloud
+
+  - id: CLOUDTRAIL_ROOT_API_KEY
+    engine: cep
+    match_field: alert_type
+    title: "CloudTrail root-account API activity"
+    severity: 5
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0004]
+    mitre_techniques: [T1078.004]
+    playbook:         cloud
+
+  - id: RAPID_HIGH_SEV_BURST
+    engine: cep
+    match_field: alert_type
+    title: "Rapid burst of high-severity events from one source"
+    severity: 4
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0002]
+    mitre_techniques: []
+    playbook:         network
+
+  - id: SUSPICIOUS_PROCESS_CHAIN
+    engine: cep
+    match_field: alert_type
+    title: "Office/browser app spawns a script host (process-tree chain)"
+    severity: 4
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0002]
+    mitre_techniques: [T1059, T1204.002]
+    playbook:         endpoint
+
+  - id: SERVICE_SPAWNS_SHELL
+    engine: cep
+    match_field: alert_type
+    title: "Network service spawns a shell (IIS/Exchange/MSSQL/WinRM RCE, webshell)"
+    severity: 5
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0001, TA0002, TA0003]
+    mitre_techniques: [T1505.003, T1190, T1059]
+    playbook:         public_service
+
+  - id: RAPID_PROCESS_SPAWN_BURST
+    engine: cep
+    match_field: alert_type
+    title: "Rapid burst of process launches on one host (mass execution)"
+    severity: 3
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0002]
+    mitre_techniques: [T1059]
+    playbook:         endpoint
+
+  - id: LATERAL_SMB
+    engine: cep
+    match_field: alert_type
+    title: "SMB session sweep across hosts (lateral movement)"
+    severity: 4
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0008]
+    mitre_techniques: [T1021.002]
+    playbook:         network
+
+  - id: MFA_FATIGUE
+    engine: cep
+    match_field: alert_type
+    title: "Repeated denied MFA push prompts (MFA fatigue)"
+    severity: 4
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0006]
+    mitre_techniques: [T1621]
+    playbook:         identity
+
+  - id: VPN_IMPOSSIBLE_TRAVEL
+    engine: cep
+    match_field: alert_type
+    title: "Two VPN logins from different countries within the hour"
+    severity: 4
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0001, TA0006]
+    mitre_techniques: [T1078]
+    playbook:         identity
+
+  - id: UNMANAGED_DEVICE_ACCESS
+    engine: cep
+    match_field: alert_type
+    title: "Successful auth from an unmanaged device"
+    severity: 3
+    status: deprecated
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0001]
+    mitre_techniques: [T1078]
+    playbook:         identity
+
+  - id: CREDENTIAL_HOST_SWEEP_THEN_SUCCESS
+    engine: cep
+    match_field: alert_type
+    title: "Credential sweep across multiple hosts followed by successful authentication"
+    severity: 5
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0001, TA0006, TA0008]
+    mitre_techniques: [T1078, T1110.003]
+    playbook:         identity
+
+  - id: DISTRIBUTED_BRUTE_FORCE_SUCCESS
+    engine: cep
+    match_field: alert_type
+    title: "Distributed brute-force attempts across sources followed by success"
+    severity: 5
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0001, TA0006]
+    mitre_techniques: [T1110.003, T1110.004]
+    playbook:         identity
+
+  - id: LATERAL_SERVER_TO_SERVER_HOP
+    engine: cep
+    match_field: alert_type
+    title: "Server-to-server lateral authentication hop"
+    severity: 5
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0008]
+    mitre_techniques: [T1021]
+    playbook:         network
+
+  - id: INDIRECT_SERVICE_OR_TASK_EXECUTION
+    engine: cep
+    match_field: alert_type
+    title: "Indirect execution via service creation, scheduled task, or WMI"
+    severity: 5
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0002, TA0003]
+    mitre_techniques: [T1053.005, T1543.003, T1047]
+    playbook:         endpoint
+
+  - id: CREDENTIAL_ACCESS_THEN_LATERAL
+    engine: cep
+    match_field: alert_type
+    title: "Credential access followed by lateral movement"
+    severity: 5
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0006, TA0008]
+    mitre_techniques: [T1003, T1021]
+    playbook:         identity
+
+  - id: MFA_FATIGUE_THEN_SUCCESS
+    engine: cep
+    match_field: alert_type
+    title: "Repeated MFA push denials followed by successful approval/login"
+    severity: 5
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0001, TA0006]
+    mitre_techniques: [T1621, T1078]
+    playbook:         identity
+
+  - id: DEFENSE_EVASION_THEN_EXECUTION
+    engine: cep
+    match_field: alert_type
+    title: "Defense evasion or log tampering followed by execution"
+    severity: 5
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0005, TA0002]
+    mitre_techniques: [T1070, T1562, T1059]
+    playbook:         endpoint
+
+  - id: CLOUD_CALLS_REFUSED_BURST
+    engine: cep
+    match_field: alert_type
+    title: "One caller refused 15 or more different cloud API calls within 15 minutes"
+    severity: 4
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0007]
+    mitre_techniques: [T1580]
+    playbook:         cloud
+
+  - id: CLOUD_VAULTS_REFUSED_SWEEP
+    engine: cep
+    match_field: alert_type
+    title: "One principal refused on 3 or more key vaults within 30 minutes"
+    severity: 4
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0006]
+    mitre_techniques: [T1555.006]
+    playbook:         cloud
+
+  - id: CLOUD_REMOTE_COMMAND_BURST
+    engine: cep
+    match_field: alert_type
+    title: "One principal ran 5 or more commands on machines through the cloud control plane within 10 minutes"
+    severity: 4
+    status: stable
+    source: flink-jobs/src/main/resources/cep-rules.yaml
+    mitre_tactics:    [TA0002]
+    mitre_techniques: [T1651]
+    playbook:         cloud
+
+  - id: UEBA_ANOMALY
+    engine: ueba
+    match_field: alert_type
+    title: "Behavioural deviation (rate spike / new login hour / new source IP)"
+    severity: 3
+    status: stable
+    source: flink-jobs/src/main/java/io/aletheia/soc/BehaviorProfileJob.java
+    mitre_tactics:    [TA0006]
+    mitre_techniques: [T1078]
+    playbook:         generic
+    playbook_by_entity_kind: {user: identity, host: endpoint, src_ip: network}
+
+  - id: THREAT_SCORE_CROSSED
+    engine: threat_score
+    match_field: alert_type
+    title: "Composite decaying threat score crossed the auto-case threshold"
+    severity: 4
+    status: stable
+    source: flink-jobs/src/main/java/io/aletheia/soc/ThreatScoreJob.java
+    mitre_tactics:    [TA0004, TA0006]
+    mitre_techniques: []
+    playbook:         generic
+    playbook_by_entity_kind: {src_ip: network, user: identity, host: endpoint}
+
+  - id: SIGMA_REALTIME_ANTI_RECOVERY
+    engine: sigma_realtime
+    match_field: alert_type
+    title: "Shadow copies, backups or boot recovery destroyed — raised as it happens"
+    severity: 5
+    status: stable
+    source: sigma/rules/proc_creation_win_ransomware_anti_recovery.yml
+    sigma_rule: 1a3bd4d7-394f-4356-be7d-ae44780b41a0
+    mitre_tactics:    [TA0040]
+    mitre_techniques: [T1490]
+    playbook:         endpoint
+  - id: SIGMA_REALTIME_CONTAINER_NSENTER_ESCAPE
+    engine: sigma_realtime
+    match_field: alert_type
+    title: "Container namespace escape via nsenter targeting host PID 1 — raised as it happens"
+    severity: 5
+    status: stable
+    source: sigma/rules/proc_creation_lnx_container_nsenter_escape.yml
+    sigma_rule: 8c4e2b91-5d1a-4f73-9b2e-61a8d40e3c11
+    mitre_tactics:    [TA0004]
+    mitre_techniques: [T1611]
+    playbook:         container
+  - id: SIGMA_REALTIME_CONTAINER_CRYPTO_MINER
+    engine: sigma_realtime
+    match_field: alert_type
+    title: "Crypto miner execution or Stratum pool argument on Linux — raised as it happens"
+    severity: 5
+    status: stable
+    source: sigma/rules/proc_creation_lnx_crypto_miner_stratum.yml
+    sigma_rule: 4f9a7c32-8e6b-41d0-a5c4-92b7e10f8d22
+    mitre_tactics:    [TA0040]
+    mitre_techniques: [T1496]
+    playbook:         container
+  - id: SIGMA_REALTIME_CONTAINER_BIN_DROP
+    engine: sigma_realtime
+    match_field: alert_type
+    title: "Linux file made executable in, or installed from, a world-writable directory — raised as it happens"
+    severity: 5
+    status: stable
+    source: sigma/rules/proc_creation_lnx_container_writable_bin_drop.yml
+    sigma_rule: 5e8a1d74-6c3b-42f9-a4d2-81c9f05b3e77
+    mitre_tactics:    [TA0003, TA0011]
+    mitre_techniques: [T1543, T1105]
+    playbook:         container
+  - id: SIGMA_REALTIME_DATABASE_SPAWNS_SHELL_WINDOWS
+    engine: sigma_realtime
+    match_field: alert_type
+    title: "Database server started a command interpreter or system tool (Windows) — raised as it happens"
+    severity: 5
+    status: stable
+    source: sigma/rules/proc_creation_win_database_spawns_shell.yml
+    sigma_rule: 7b0e6f0c-3d52-4c1e-9a86-2f7d5c94e1b3
+    mitre_tactics:    [TA0002, TA0003]
+    mitre_techniques: [T1505.001, T1059]
+    playbook:         endpoint
+  - id: SIGMA_REALTIME_DATABASE_SPAWNS_SHELL_LINUX
+    engine: sigma_realtime
+    match_field: alert_type
+    title: "Database server started a shell or script interpreter (Linux) — raised as it happens"
+    severity: 5
+    status: stable
+    source: sigma/rules/proc_creation_lnx_database_spawns_shell.yml
+    sigma_rule: c41d9a27-85be-4f60-b3a8-6e1f20d7954c
+    mitre_tactics:    [TA0002, TA0003]
+    mitre_techniques: [T1505.001, T1059.004]
+    playbook:         endpoint
+  - id: SIGMA_REALTIME_OFFICE_SPAWNS_SHELL
+    engine: sigma_realtime
+    match_field: alert_type
+    title: "Office program or document reader started a command interpreter — raised as it happens"
+    severity: 5
+    status: stable
+    source: sigma/rules/proc_creation_win_office_spawns_shell.yml
+    sigma_rule: 00b65fcf-c27d-4244-b6c9-8bfbc3a63c1c
+    mitre_tactics:    [TA0002]
+    mitre_techniques: [T1059, T1204.002]
+    playbook:         endpoint

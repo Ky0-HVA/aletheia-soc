@@ -1,0 +1,132 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tls-cert-generator
+  namespace: aletheia
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: tls-cert-generator, namespace: aletheia }
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["aletheia-internal-tls", "aletheia-internal-ca"]
+  verbs:     ["get", "update", "patch"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["aletheia-ca-bundle"]
+  verbs:     ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: tls-cert-generator, namespace: aletheia }
+subjects: [{ kind: ServiceAccount, name: tls-cert-generator, namespace: aletheia }]
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tls-cert-generator
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: tls-internal-cert-generator
+  namespace: aletheia
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      serviceAccountName: tls-cert-generator
+      containers:
+      - name: gen
+        image: aletheia-soc/tls-toolbox:1.34.13
+        imagePullPolicy: IfNotPresent
+        volumeMounts:
+        - name: tls-ca
+          mountPath: /etc/tls-ca
+          readOnly: true
+        command: ["bash","-c"]
+        args:
+        - |
+          set -e
+          NS=aletheia
+          CA_SECRET=aletheia-internal-ca
+          SECRET=aletheia-internal-tls
+          CONFIGMAP=aletheia-ca-bundle
+
+          # Skip if cert exists, has > 30 days left, and already carries the newest SAN (Iceberg REST).
+          if kubectl -n $NS get secret $SECRET >/dev/null 2>&1; then
+            kubectl -n $NS get secret $SECRET -o jsonpath='{.data.tls\.crt}' \
+              | base64 -d > /tmp/existing.crt 2>/dev/null || true
+            if [ -s /tmp/existing.crt ] \
+               && openssl x509 -in /tmp/existing.crt -noout -checkend 2592000 >/dev/null 2>&1 \
+               && openssl x509 -in /tmp/existing.crt -noout -ext subjectAltName 2>/dev/null \
+                  | grep -q "DNS:iceberg-rest-catalog\.aletheia\.svc\.cluster\.local"; then
+              echo "[tls] existing cert valid > 30d with the Iceberg REST SAN — skipping regen"
+              exit 0
+            fi
+          fi
+
+          cd /tmp
+          # ── CA (preserve existing cluster CA across leaf SAN renewals; mint only when empty) ──
+          if [ -s /etc/tls-ca/ca.crt ] && [ -s /etc/tls-ca/ca.key ]; then
+            echo "[tls] reusing existing internal CA from /etc/tls-ca (Secret/$CA_SECRET)"
+            cp /etc/tls-ca/ca.crt ca.crt
+            cp /etc/tls-ca/ca.key ca.key
+          else
+            echo "[tls] minting fresh internal CA into Secret/$CA_SECRET"
+            openssl genrsa -out ca.key 4096
+            openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
+              -subj "/CN=Aletheia SOC Internal CA" -out ca.crt
+            kubectl -n $NS create secret generic $CA_SECRET \
+              --from-file=ca.crt=ca.crt \
+              --from-file=ca.key=ca.key \
+              --dry-run=client -o yaml \
+              | kubectl apply --server-side --force-conflicts --field-manager=tls-internal-cert-generator -f -
+          fi
+
+          # ── Leaf cert with SANs for in-cluster services (Redpanda, Iceberg REST) ──
+          cat > san.cnf <<EOF
+          [req]
+          distinguished_name = req
+          [v3_req]
+          basicConstraints = CA:FALSE
+          keyUsage = digitalSignature, keyEncipherment
+          subjectAltName = @alt_names
+          extendedKeyUsage = serverAuth, clientAuth
+          [alt_names]
+          DNS.1 = localhost
+          DNS.2 = redpanda
+          DNS.3 = redpanda.aletheia.svc.cluster.local
+          DNS.4 = redpanda-0.redpanda.aletheia.svc.cluster.local
+          DNS.5 = *.redpanda.aletheia.svc.cluster.local
+          DNS.6 = iceberg-rest-catalog.aletheia.svc.cluster.local
+          IP.1  = 127.0.0.1
+          EOF
+          openssl genrsa -out tls-tmp.key 4096
+          openssl pkcs8 -inform PEM -outform PEM -in tls-tmp.key -topk8 -nocrypt -out tls.key
+          rm -f tls-tmp.key
+          openssl req -new -key tls.key -subj "/CN=aletheia-internal" -out tls.csr
+          openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+            -out tls.crt -days 825 -sha256 -extensions v3_req -extfile san.cnf
+
+          # ── Push to k8s (server-side apply on pre-created fixed objects; no create verb needed) ──
+          kubectl -n $NS create secret generic $SECRET \
+            --from-file=tls.crt=tls.crt \
+            --from-file=tls.key=tls.key \
+            --from-file=ca.crt=ca.crt \
+            --dry-run=client -o yaml \
+            | kubectl apply --server-side --force-conflicts --field-manager=tls-internal-cert-generator -f -
+
+          kubectl -n $NS create configmap $CONFIGMAP \
+            --from-file=ca.crt=ca.crt \
+            --dry-run=client -o yaml \
+            | kubectl apply --server-side --force-conflicts --field-manager=tls-internal-cert-generator -f -
+
+          echo "[tls] DONE — Secret/$CA_SECRET + Secret/$SECRET + ConfigMap/$CONFIGMAP applied."
+      volumes:
+      - name: tls-ca
+        secret:
+          secretName: aletheia-internal-ca
+          optional: true

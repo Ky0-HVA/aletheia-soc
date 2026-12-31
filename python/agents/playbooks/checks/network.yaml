@@ -1,0 +1,250 @@
+domain: network
+
+checks:
+  - id: network.flow_profile
+    question: Which directions, services and outcomes do this machine's connections have around the alert?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    sql: |
+      SELECT direction, dst_port, app_name, outcome, uniqExact(src_ip) AS sources,
+             uniqExact(dst_ip) AS destinations, count() AS connections, sum(bytes_out) AS sent,
+             sum(bytes_in) AS received, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE ({entity.src} OR {entity.dst})
+        AND class_uid = 4001
+        AND {window}
+      GROUP BY direction, dst_port, app_name, outcome
+      ORDER BY connections DESC
+      LIMIT 100
+    reads:
+      - {fact: directions, take: values, column: direction}
+      - {fact: ports, take: values, column: dst_port}
+      - {fact: connections, take: sum, column: connections}
+      - {fact: sent, take: sum, column: sent}
+    supports: "A direction or service this machine's role does not explain — a workstation serving, a server reaching out — or a volume sent out of proportion."
+    refutes: "The profile of the machine's role. Only sources that write connection records are read."
+    scope_exempt: true
+
+  - id: network.exploit_targets
+    question: Which inside machines did this machine attack — a network control's own verdict (IDS or EDR) naming it the source and another inside machine the target?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    sql: |
+      SELECT dst_ip, groupUniqArray(rule_description) AS signatures, count() AS verdicts,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.src}
+        AND class_uid = 2004
+        AND direction = 'internal'
+        AND severity_id >= 4
+        AND {window}
+      GROUP BY dst_ip
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: targets, take: values, column: dst_ip}
+    supports: "The machine exploited other inside machines — the spread of an outbreak; each target is the next machine to examine, detected or not."
+    refutes: "No verdict names it attacking another inside machine: what it did stayed on itself."
+    stage: TA0008
+    mechanism: lateral.internal_exploit
+    proof_role: precondition
+  - id: network.fan_out
+    question: In any one hour, how many internal hosts and ports did this machine try to reach?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    sql: |
+      SELECT toStartOfHour(time) AS hour, uniqExact(dst_ip) AS hosts, uniqExact(dst_port) AS ports,
+             uniqExact(dst_ip, dst_port) AS pairs, count() AS connections
+      FROM {events}
+      WHERE {entity.src}
+        AND class_uid = 4001
+        AND direction IN ('internal', 'inbound')
+        AND ifNull(dst_port, 0) < 49152
+        AND {window}
+      GROUP BY hour
+      ORDER BY pairs DESC
+      LIMIT 100
+    reads:
+      - {fact: peak_hosts, take: max, column: hosts}
+      - {fact: peak_ports, take: max, column: ports}
+      - {fact: peak_pairs, take: max, column: pairs}
+    supports: "One source touching many hosts or ports within an hour: a scan (discovery_scan says how precise)."
+    refutes: "A handful of peers — the domain controller, the file server, the proxy. Dynamic RPC ports (49152 and up) are left out: every Windows client reaches them."
+    stage: TA0007
+    mechanism: discovery.network_scan
+    proof_role: precondition
+
+  - id: network.admin_out
+    question: Did this machine open admin-protocol sessions (RDP, SSH, SMB, WinRM, RPC, VNC, Telnet) to internal peers it never reached before?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    baseline: true
+    sql: |
+      SELECT dst_ip, dst_hostname, dst_port, app_name, outcome, count() AS connections,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.src}
+        AND class_uid = 4001
+        AND direction = 'internal'
+        AND (dst_port IN {list:admin_protocols.ports} OR app_name ILIKE {list:admin_protocols.app_id})
+        AND ifNull(outcome, '') NOT IN ('blocked', 'failure')
+        AND ifNull(bytes_in, 1) > 0
+        AND ifNull(app_name, '') != 'incomplete'
+        AND ({baseline} OR {window})
+      GROUP BY dst_ip, dst_hostname, dst_port, app_name, outcome
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_peers, take: new, column: first_seen}
+      - {fact: peers, take: values, column: dst_ip}
+      - {fact: connections, take: sum, column: connections}
+    supports: "Movement out of this machine: admin-protocol sessions to peers it never used in its baseline. A try that formed no session is not one — refused or blocked (`outcome`), unanswered (`bytes_in` 0; a Suricata flow with no reply is `failure`), or a handshake the firewall saw never complete (PAN-OS App-ID `incomplete`): a sweep is network.fan_out's."
+    refutes: "Only peers with a history — the file server, the domain controller, the jump host. SMB to the file server is every Windows client's day."
+    stage: TA0008
+    mechanism: lateral.admin_session
+    proof_role: precondition
+    bears: {reading: malicious, fact: new_peers, weight_tier: E2, mechanism: new_outbound_admin_session}
+
+  - id: network.admin_in
+    question: Which peers reached this machine over an admin protocol, a remote-access tool's port or a VPN, and which are new in its baseline?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    baseline: true
+    sql: |
+      SELECT src_ip, src_hostname, dst_port, app_name, outcome, count() AS connections,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.dst}
+        AND class_uid = 4001
+        AND direction IN ('internal', 'inbound')
+        AND (dst_port IN {list:admin_protocols.ports} OR dst_port IN {list:remote_tools.ports}
+          OR dst_port IN {list:vpn_overlay.ports} OR app_name ILIKE {list:admin_protocols.app_id})
+        AND ({baseline} OR {window})
+      GROUP BY src_ip, src_hostname, dst_port, app_name, outcome
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_sources, take: new, column: first_seen}
+      - {fact: sources, take: values, column: src_ip}
+      - {fact: new_source_ips, take: values, column: src_ip, since: first_seen}
+      - {fact: channels, take: values, column: dst_port}
+    supports: "A channel or a peer the machine's baseline never had — the way in, or the next hop of a movement."
+    refutes: "The machine's usual administrators and jump hosts. A host's own sensor records both directions, so its own address can appear here."
+    stage: TA0008
+    mechanism: lateral.admin_session
+    proof_role: precondition
+    bears: {reading: malicious, fact: new_sources, weight_tier: E2, mechanism: new_inbound_admin_session}
+
+  - id: network.remote_channels
+    question: Did this machine talk to a remote-access tool or a VPN/overlay — by its port, its firewall App-ID or its vendor's name — and since when?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    baseline: true
+    sql: |
+      SELECT direction, dst_ip, dst_port, app_name, coalesce(dst_hostname, dns_query) AS name,
+             (raw IS NOT NULL AND raw ILIKE {list:quick_tunnels.domain}) AS both_sides,
+             count() AS connections, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE ({entity.src} OR {entity.dst})
+        AND ({baseline} OR {window})
+        AND (class_uid IS NULL OR class_uid != 6003)
+        AND ((class_uid = 4001 AND (dst_port IN {list:remote_tools.ports} OR dst_port IN {list:vpn_overlay.ports}
+            OR app_name ILIKE {list:remote_tools.app_id} OR app_name ILIKE {list:vpn_overlay.app_id}))
+          OR raw ILIKE {list:remote_tools.domain} OR raw ILIKE {list:vpn_overlay.domain})
+      GROUP BY direction, dst_ip, dst_port, app_name, name, both_sides
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: hits, take: sum, column: connections}
+      - {fact: new_channels, take: new, column: first_seen}
+      - {fact: shared_ways, take: new, column: first_seen, where: {both_sides: ['1', 'True', 'true']}}
+      - {fact: plain_channels, take: new, column: first_seen, where: {both_sides: ['0', 'False', 'false']}}
+      - {fact: apps, take: values, column: app_name}
+      - {fact: names, take: values, column: name}
+    supports: "A remote tool or an overlay the machine never used before the window — a way in that bypasses the perimeter. A port or an App-ID counts on a connection record (class 4001) only: an IDS alert's ports are one packet's, and a STUN reply's destination is the machine's own overlay port."
+    refutes: "A channel with a long history under IT's account — and only once IT declares it."
+    stage: TA0011
+    mechanism: c2.remote_access_overlay
+    proof_role: precondition
+    bears:
+      - {reading: malicious, fact: shared_ways, weight_tier: E2, mechanism: new_remote_overlay_channel}
+      - {reading: malicious, fact: plain_channels, weight_tier: E1, mechanism: new_remote_overlay_channel}
+
+  - id: network.new_external
+    question: Which external destinations did this machine reach for the first time in the incident window?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    baseline: true
+    sql: |
+      SELECT dst_ip, dst_port, app_name, count() AS connections, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.src}
+        AND class_uid = 4001
+        AND direction = 'outbound'
+        AND ({baseline} OR {window})
+      GROUP BY dst_ip, dst_port, app_name
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_destinations, take: new, column: first_seen}
+    supports: "A destination with no history for this machine, especially on a cadence or right after the alert."
+    refutes: "Only destinations with a long history here. A firewall that names the machine only by address answers for the address, not the name."
+    stage: TA0011
+    mechanism: c2.external_channel
+    proof_role: precondition
+
+  - id: network.steady_destinations
+    question: Which outbound destinations does this machine reach across many separate hours — the shape of a beacon?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    sql: |
+      SELECT dst_ip, dst_port, dst_hostname, count() AS connections, uniqExact(toStartOfHour(time)) AS hours,
+             sum(bytes_out) AS sent, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.src}
+        AND class_uid = 4001
+        AND direction = 'outbound'
+        AND {window}
+      GROUP BY dst_ip, dst_port, dst_hostname
+      HAVING hours >= 6
+      ORDER BY hours DESC
+      LIMIT 100
+    reads:
+      - {fact: destinations, take: values, column: dst_ip}
+      - {fact: steady, take: rows}
+    supports: "One destination contacted in many separate hours with small, even volumes — a beacon, if it is not a known service."
+    refutes: "Update, telemetry and SaaS endpoints the whole estate reaches. Hours are a cadence's shadow, not its interval."
+    stage: TA0011
+    mechanism: c2.external_channel
+    proof_role: effect
+
+  - id: network.web_inbound
+    question: Does this server answer web connections (80, 443, 8080, 8443) from outside the estate?
+    applies_to: [host, ip]
+    role: server
+    needs: [network]
+    sql: |
+      SELECT dst_port, app_name, uniqExact(src_ip) AS sources, count() AS connections,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.dst}
+        AND direction = 'inbound'
+        AND dst_port IN {list:web_services.ports}
+        AND {window}
+      GROUP BY dst_port, app_name
+      ORDER BY connections DESC
+      LIMIT 20
+    reads:
+      - {fact: connections, take: sum, column: connections}
+      - {fact: sources, take: sum, column: sources}
+    supports: "A public web service: the public_service playbook's questions apply."
+    refutes: "No inbound web connection — only sources that write connection or access records count."
+    scope_exempt: true

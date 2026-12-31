@@ -1,0 +1,54 @@
+name: smb_admin_share_lateral
+title: "Administrative-share access across multiple hosts (pass-the-ticket footprint)"
+hypothesis: |
+  One source reached administrative or hidden shares (ADMIN$, C$, IPC$, other
+  drive$ shares, SYSVOL, NETLOGON) on several distinct hosts in the window. This
+  is the footprint a golden or silver ticket leaves that IS observable from the
+  logs we actually have: we cannot see the forged ticket, but we can see the
+  access it grants. It is the honest level of detail SMB gives — WHERE the
+  credential went, not how it was forged.
+
+  Complements LATERAL_SMB (real-time, any SMB breadth) with specificity: which
+  shares, which hosts. Legitimate admin tooling also touches admin shares, so the
+  source's network baseline (see the case's Source-Network section) and Kira's
+  review decide it — breadth across hosts is the signal, not a verdict.
+mitre_tactics:    ["TA0008"]
+mitre_techniques: ["T1021.002", "T1550.003"]
+playbook:         network
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    src_ip,
+    -- The account of the newest row that names a person, and that person: one row's three values.
+    argMax(user_name, (keyed, time))                 AS actor,
+    argMax(user_key, (keyed, time))                  AS user_key,
+    argMax(user_key_basis, (keyed, time))            AS user_key_basis,
+    uniqExact(hostname)                              AS distinct_target_hosts,
+    -- ShareName is read in both places it lands: the direct Windows shipper keeps it at the top of
+    -- `raw`, while Wazuh nests it under data.win.eventdata as shareName, and the gateway snapshots
+    -- `raw` before it copies any name back up.
+    groupUniqArray(10)(coalesce(nullIf(JSONExtractString(raw, 'ShareName'), ''),
+                                JSONExtractString(raw, 'data', 'win', 'eventdata', 'shareName'))) AS shares,
+    -- `shares` keeps 10 names; this says how many there were, so the rest are counted, not lost.
+    uniqExact(coalesce(nullIf(JSONExtractString(raw, 'ShareName'), ''),
+                       JSONExtractString(raw, 'data', 'win', 'eventdata', 'shareName'))) AS distinct_shares,
+    count()                                          AS accesses,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM (SELECT *, user_key IS NOT NULL AS keyed FROM soc.events_all)
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id = 'smb-session'
+    AND src_ip != ''
+    AND match(lower(coalesce(nullIf(JSONExtractString(raw, 'ShareName'), ''),
+                             JSONExtractString(raw, 'data', 'win', 'eventdata', 'shareName'))),
+              '(\\$$|sysvol|netlogon)')
+  GROUP BY src_ip
+  HAVING distinct_target_hosts >= 3
+severity_expr: "4 if distinct_target_hosts >= 5 else 3"
+iris:
+  case_title: "Admin-share sweep — {{ src_ip }} → {{ distinct_target_hosts }} hosts ({{ tenant_id }})"
+  classification: "Lateral movement"

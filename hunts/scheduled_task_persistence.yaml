@@ -1,0 +1,64 @@
+name: scheduled_task_persistence
+title: "Scheduled-task / cron persistence"
+hypothesis: |
+  Attackers establish persistence via scheduled tasks (Windows) or cron
+  (Linux). Registration events outside change windows, or by non-admin
+  users, are persistence-stage candidates.
+mitre_tactics:    ["TA0003"]
+mitre_techniques: ["T1053"]
+playbook:         endpoint
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    rule_description,
+    any(coalesce(nullIf(cmd_line, ''), rule_description)) AS command,
+    count()   AS events,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    -- Registration only. Bare `schtasks` matched `/query` and `/fo LIST` too, which admins and
+    -- monitoring agents run constantly: measured at 579 of 580 tier-A findings over a day of
+    -- ordinary activity. Persistence is CREATED or CHANGED, never listed.
+    -- crontab needs its edit/replace flags for the same reason (`crontab -l` is a read).
+    -- The arguments are in `cmd_line`: auditd and falco put only the exe path or the rule text in
+    -- rule_description. A process record that carries no command line is matched on its
+    -- description; only a process record, since the `sys` tenant's query audit holds the agents' own
+    -- checks there, and they name these commands.
+    AND class_uid = 1007
+    AND match(lower(coalesce(nullIf(cmd_line, ''), rule_description)),
+        '(schtasks[^|]*/(create|change)|register-scheduledtask|new-scheduledtask|crontab +-(e|[^l ]*r)|/etc/cron|/var/spool/cron|systemd.*timer)')
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), rule_description
+  HAVING events >= 1
+severity_expr: "4"
+iris:
+  case_title: "Scheduled-task persistence — {{ hostname }}/{{ actor }} ({{ tenant_id }})"
+  classification: "Persistence"
+fixtures:
+  positive:
+    why: "a scheduled task created to survive reboot"
+    event:
+      process_name: schtasks.exe
+      rule_description: "schtasks.exe /create /tn Updater /tr C:\\Users\\Public\\u.exe /sc onlogon"
+  negative:
+    - why: "enumerating tasks is triage, not persistence"
+      event:
+        process_name: schtasks.exe
+        rule_description: "schtasks.exe /query /fo LIST /v"
+    - why: "crontab -l LISTS the table; only -e and -r change it"
+      event:
+        process_name: crontab
+        rule_description: "crontab -l"
+    - why: "the platform's own query naming the command is no process record"
+      event:
+        class_uid: 6003
+        rule_id: ch-query-select
+        rule_description: "SELECT rule_id FROM soc.events_all WHERE raw ILIKE '%schtasks%/create%'"

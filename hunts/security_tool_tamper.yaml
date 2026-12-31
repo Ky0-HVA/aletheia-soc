@@ -1,0 +1,67 @@
+name: security_tool_tamper
+title: "Security tooling tamper / disable"
+hypothesis: |
+  Stopping or uninstalling the EDR/AV/audit agent (Defender, Wazuh, Falcon,
+  auditd) is a defense-evasion precursor to hands-on activity. Any such event
+  is high-fidelity — these agents are meant to run continuously.
+mitre_tactics:    ["TA0005"]
+mitre_techniques: ["T1562.001"]
+playbook:         endpoint
+schedule:         "0 */2 * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    rule_description,
+    any(coalesce(nullIf(cmd_line, ''), rule_description)) AS command,
+    count()   AS events,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    -- Read in `cmd_line` alone: every mapper of a process record fills it. `rule_description` also holds
+    -- the `sys` tenant's pod logs, query audit and LLM ledger, where the agents name these commands.
+    AND match(lower(cmd_line),
+        '(stop-service.*(defender|wazuh|falcon|crowdstrike|sentinel)|set-mppreference -disable|systemctl stop (auditd|wazuh|falcon-sensor)|uninstall.*(agent|sensor)|disable.*(realtime|defender|firewall))')
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), rule_description
+  HAVING events >= 1
+severity_expr: "5"
+iris:
+  case_title: "Security tool tamper — {{ hostname }}/{{ actor }} ({{ tenant_id }})"
+  classification: "Defense evasion"
+fixtures:
+  positive:
+    why: "the endpoint agent stopped — blinding the sensor before the next step"
+    event:
+      class_uid: 1007
+      process_name: powershell.exe
+      cmd_line: "Stop-Service -Name wazuh -Force"
+  negative:
+    - why: "reading service state is monitoring, not tampering"
+      event:
+        class_uid: 1007
+        process_name: powershell.exe
+        cmd_line: "Get-Service wazuh | Select-Object Status"
+    - why: "restart-service contains start-service, not stop-service — a routine agent bounce"
+      event:
+        class_uid: 1007
+        process_name: powershell.exe
+        cmd_line: "Restart-Service -Name wazuh"
+    - why: "VERA's pod log naming the command it searched for is the agent's words, not an execution"
+      event:
+        class_uid: 0
+        rule_id: k8s-pod-vera
+        hostname: vera-agent-c9764495f-xsw8b
+        rule_description: "INFO:aletheia.vera:[vera] act ch_sql → 3 row(s) — SELECT hostname, cmd_line FROM {events} WHERE (cmd_line ILIKE '%DisableRealtimeMonitoring%' OR cmd_line ILIKE '%wevtutil cl Security%') LIMIT 50"
+    - why: "the same query as the LLM ledger records it, under the agent's own name"
+      event:
+        class_uid: 6003
+        rule_id: audit-llm-query
+        user_name: vera
+        rule_description: "SELECT hostname, cmd_line FROM {events} WHERE cmd_line ILIKE '%Set-MpPreference -DisableRealtimeMonitoring%'"

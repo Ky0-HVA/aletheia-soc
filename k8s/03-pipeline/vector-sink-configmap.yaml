@@ -1,0 +1,315 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vector-sink-config
+  namespace: aletheia
+data:
+  vector.yaml: |
+    data_dir: /var/lib/vector
+
+    api:
+      enabled: true
+      address: 0.0.0.0:8686
+
+    sources:
+      kafka_in:
+        type: kafka
+        bootstrap_servers: "redpanda.aletheia.svc.cluster.local:9092"
+        topics: [soc-events, soc-old-events]
+        group_id: vector-sink-clickhouse
+        auto_offset_reset: smallest
+        decoding: { codec: json }
+        topic_key: __kafka_topic
+        partition_key: __kafka_partition
+        offset_key: __kafka_offset
+        tls:
+          enabled: true
+          ca_file: /etc/ssl/aletheia-ca/ca.crt
+          verify_hostname: true
+        sasl:
+          enabled: true
+          mechanism: SCRAM-SHA-256
+          username: "${KAFKA_USER}"
+          password: "${KAFKA_PASS}"
+
+      vector_metrics:
+        type: internal_metrics
+        scrape_interval_secs: 15
+
+      vector_internal_logs:
+        type: internal_logs
+
+    transforms:
+      hot_row:
+        type: remap
+        inputs: [kafka_in]
+        drop_on_error: true
+        drop_on_abort: true
+        reroute_dropped: true
+        source: |
+          # GENERATED events_recent kinds: begin (scripts/gen-lake-schema.py, do not hand-edit)
+          kinds = {
+            "tenant_id": "string",
+            "org_id": "string",
+            "event_id": "string",
+            "time": "timestamp",
+            "category_uid": "long",
+            "class_uid": "long",
+            "activity_id": "long",
+            "severity_id": "long",
+            "src_ip": "string",
+            "dst_ip": "string",
+            "hostname": "string",
+            "user_name": "string",
+            "rule_id": "string",
+            "rule_description": "string",
+            "raw": "string",
+            "ingest_ts": "timestamp",
+            "process_name": "string",
+            "process_pid": "string",
+            "parent_process_name": "string",
+            "parent_pid": "string",
+            "cmd_line": "string",
+            "session_id": "string",
+            "http_method": "string",
+            "url_path": "string",
+            "url_query": "string",
+            "http_referer": "string",
+            "http_user_agent": "string",
+            "reg_key": "string",
+            "reg_value": "string",
+            "file_path": "string",
+            "image_loaded": "string",
+            "dns_query": "string",
+            "wmi_target": "string",
+            "dst_port": "long",
+            "src_port": "long",
+            "protocol": "string",
+            "indicators": "string",
+            "fqdn": "string",
+            "actor_user": "string",
+            "actor_domain": "string",
+            "actor_uid": "string",
+            "target_user": "string",
+            "target_domain": "string",
+            "target_uid": "string",
+            "logon_type": "string",
+            "auth_protocol": "string",
+            "src_hostname": "string",
+            "dst_hostname": "string",
+            "direction": "string",
+            "device_vendor": "string",
+            "device_product": "string",
+            "device_name": "string",
+            "outcome": "string",
+            "http_status": "long",
+            "process_hash": "string",
+            "file_hash": "string",
+            "process_path": "string",
+            "original_file_name": "string",
+            "parent_cmd_line": "string",
+            "app_name": "string",
+            "bytes_in": "long",
+            "bytes_out": "long",
+            "user_key": "string",
+            "user_key_basis": "string",
+            "session_issuer": "string",
+            "obs_ip": "string",
+            "obs_hostname": "string",
+            "obs_url": "string",
+            "obs_hash": "string",
+            "obs_email": "string",
+            "device_ip": "string",
+            "correlation_uid": "string",
+            "duration": "long",
+            "target_process": "string",
+            "src_uid": "string",
+          }
+          # GENERATED events_recent kinds: end
+          src = .
+          # Stable for retries/reconsumption within this broker generation, even when vendor
+          # event_id repeats. Rotate SINK_SOURCE_EPOCH if topics are recreated while the table's rows survive.
+          row = {"sink_id": sha2(encode_json(["${SINK_SOURCE_EPOCH}", .tenant_id, .__kafka_topic, .__kafka_partition, .__kafka_offset]), variant: "SHA-256")}
+          bad = []
+          for_each(kinds) -> |col, kind| {
+            v = get(src, [col]) ?? null
+            if v != null {
+              if kind == "timestamp" {
+                at = null
+                if is_timestamp(v) { at = v }
+                if is_string(v) { at = parse_timestamp(v, "%+") ?? null }
+                if at == null {
+                  bad = push(bad, col)
+                } else {
+                  row = set!(row, [col], format_timestamp!(at, "%Y-%m-%d %H:%M:%S%.6f"))
+                }
+              } else if kind == "long" {
+                n, err = to_int(v)
+                if err != null { bad = push(bad, col) } else { row = set!(row, [col], n) }
+              } else if is_string(v) {
+                row = set!(row, [col], v)
+              } else if is_array(v) {
+                row = set!(row, [col], join!(map_values(array!(v)) -> |x| { if is_string(x) { x } else { encode_json(x) } }, " "))
+              } else {
+                row = set!(row, [col], encode_json(v))
+              }
+            }
+          }
+          # The day a row is kept under is the day it ARRIVED (its `ingest_ts`), the sink's clock only when the
+          # record has none or one that is not a time: a year of history costs one day's partition. The gateway
+          # stamps every record it writes, so the fallback (which a replay would not merge on) is for another writer.
+          bad = filter(bad) -> |_i, col| { col != "ingest_ts" }
+          if !exists(row.ingest_ts) { row.ingest_ts = format_timestamp!(now(), "%Y-%m-%d %H:%M:%S%.6f") }
+          if !is_string(row.tenant_id) || row.tenant_id == "" { bad = push(bad, "tenant_id") }
+          if !is_string(row.event_id) || row.event_id == "" { bad = push(bad, "event_id") }
+          if !exists(row.time) && !includes(bad, "time") { bad = push(bad, "time") }
+          if length(bad) > 0 {
+            abort "hot_row_uncoercible: " + join!(unique(bad), ",")
+          }
+          . = row
+
+      format_row_dlq:
+        type: remap
+        inputs: [hot_row.dropped]
+        source: |
+          dropped = object(.metadata.dropped) ?? {}
+          .dlq_ts = now()
+          .dlq_source = "vector-sink"
+          .dlq_reason = "hot_row_uncoercible"
+          .dlq_component = string(dropped.component_id) ?? "hot_row"
+          .dlq_kind = "transform"
+          .dlq_detail = string(dropped.message) ?? ""
+          .dlq_vendor = string(.aletheia.vendor) ?? "vector-sink"
+          if !is_string(.tenant_id) || .tenant_id == "" { .tenant_id = "_sink" }
+
+      filter_store_rejected:
+        type: filter
+        inputs: [vector_internal_logs]
+        condition: |
+          comp = string(.vector.component_id) ?? (string(.component_id) ?? "")
+          lvl = upcase(string(.metadata.level) ?? (string(.level) ?? ""))
+          joined = (string(.message) ?? "") + " " + (string(.reason) ?? "") + " " + (string(.error_code) ?? "") +
+            " " + (string(.response) ?? "") + " " + (string(.error) ?? "")
+          is_config_fault = match(joined, r'(?:http_response_|"status"\s*:\s*|\bstatus[:=]\s*)40[134]\b') ||
+            match(joined, r'\bCode: (?:60|81|192|497|516)\b')
+          is_non_429_4xx = match(joined, r'http_response_4(?:0[025-9]|1\d|2[0-8]|[3-9]\d)\b') ||
+            match(joined, r'"status"\s*:\s*4(?:0[025-9]|1\d|2[0-8]|[3-9]\d)\b') ||
+            match(joined, r'\bstatus[:=]\s*4(?:0[025-9]|1\d|2[0-8]|[3-9]\d)\b') ||
+            match(joined, r'\bCode: (?:117|53)\b') ||
+            contains(joined, "incorrect data") ||
+            contains(joined, "type mismatch")
+          is_429_only = (contains(upcase(joined), "TOO_MANY_REQUESTS") ||
+            contains(upcase(joined), "TOO_MANY_SIMULTANEOUS_QUERIES") ||
+            contains(upcase(joined), "TOO_MANY_PARTS") ||
+            contains(joined, "http_response_429") ||
+            match(joined, r'"status"\s*:\s*429\b') ||
+            match(joined, r'\bstatus[:=]\s*429\b')) && !is_non_429_4xx
+          is_rejected = is_config_fault || is_non_429_4xx || (contains(joined, "Not retriable") && !is_429_only)
+          comp == "hot_store" && lvl == "ERROR" && is_rejected
+
+      format_store_dlq:
+        type: remap
+        inputs: [filter_store_rejected]
+        source: |
+          comp = string(.vector.component_id) ?? (string(.component_id) ?? "hot_store")
+          joined = (string(.message) ?? "") + " " + (string(.reason) ?? "") + " " + (string(.error_code) ?? "") +
+            " " + (string(.response) ?? "") + " " + (string(.error) ?? "")
+          config_fault = match(joined, r'(?:http_response_|"status"\s*:\s*|\bstatus[:=]\s*)40[134]\b') ||
+            match(joined, r'\bCode: (?:60|81|192|497|516)\b')
+          reason = "hot_store_rejected"
+          if config_fault { reason = "hot_store_config_fault" }
+          . = {
+            "dlq_source": "vector-sink",
+            "dlq_vendor": "vector-sink",
+            "dlq_reason": reason,
+            "sink_id": comp,
+            # The store's refusal names no tenant: a batch holds every tenant's rows.
+            "tenant_id": "_sink",
+            "table": "soc.events_recent",
+            # A record of the refusal, not of the rows: those are in the lake.
+            "rows_kept": false,
+            "error_code": string(.error_code) ?? "",
+            "error_message": string(.message) ?? "",
+            "reason": string(.reason) ?? "",
+            "error": string(.error) ?? "",
+            "response": string(.response) ?? "",
+            "ts": format_timestamp!(now(), "%+"),
+          }
+
+    sinks:
+      hot_store:
+        type: clickhouse
+        inputs: [hot_row]
+        endpoint: "http://clickhouse.aletheia.svc.cluster.local:8123"
+        database: soc
+        table: events_recent
+        format: json_each_row
+        skip_unknown_fields: true
+        auth:
+          strategy: basic
+          user: hot_writer
+          password: "${CLICKHOUSE_HOT_PASSWORD}"
+        buffer:
+          type: memory
+          max_events: 20000
+          when_full: block
+        acknowledgements:
+          enabled: true
+        batch:
+          max_events: 5000
+          max_bytes: 33554432
+          timeout_secs: 5
+        request:
+          concurrency: 2
+
+      redpanda_dlq:
+        type: kafka
+        inputs: [format_row_dlq]
+        bootstrap_servers: "redpanda.aletheia.svc.cluster.local:9092"
+        topic: soc-dlq
+        compression: snappy
+        encoding: { codec: json }
+        key_field: tenant_id
+        acknowledgements:
+          enabled: true
+        message_timeout_ms: 120000
+        tls:
+          enabled: true
+          ca_file: /etc/ssl/aletheia-ca/ca.crt
+          verify_hostname: true
+        sasl:
+          enabled: true
+          mechanism: SCRAM-SHA-256
+          username: "${KAFKA_USER}"
+          password: "${KAFKA_PASS}"
+        librdkafka_options:
+          acks: "all"
+          enable.idempotence: "true"
+          message.max.bytes: "8388608"
+
+      redpanda_dlq_store:
+        type: kafka
+        inputs: [format_store_dlq]
+        bootstrap_servers: "redpanda.aletheia.svc.cluster.local:9092"
+        topic: soc-dlq
+        compression: snappy
+        encoding: { codec: json }
+        key_field: tenant_id
+        acknowledgements:
+          enabled: false
+        message_timeout_ms: 120000
+        tls:
+          enabled: true
+          ca_file: /etc/ssl/aletheia-ca/ca.crt
+          verify_hostname: true
+        sasl:
+          enabled: true
+          mechanism: SCRAM-SHA-256
+          username: "${KAFKA_USER}"
+          password: "${KAFKA_PASS}"
+
+      vector_exporter:
+        type: prometheus_exporter
+        inputs: [vector_metrics]
+        address: 127.0.0.1:9598
+        flush_period_secs: 0

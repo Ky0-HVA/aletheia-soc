@@ -1,0 +1,74 @@
+name: kube_exec_into_host_workload
+title: "K8s exec into a pod that holds the node — privileged, host namespaces or the node's root"
+hypothesis: |
+  An exec or attach into a pod whose spec asks for the host is a shell on the
+  node one command away. The pod is known from its own write in the 30 days
+  before: a Pod, or a workload template, written privileged, sharing the node's
+  PID or IPC namespace, or mounting the node's root or a container-runtime
+  socket. A Pod made from a template carries the workload's name as a prefix,
+  so the exec target is matched as `<name>-…` or `<generateName>…`; a sibling
+  workload whose name starts with the same word matches too, and is the first
+  thing to read when this is noisy. The host-asking write must come at or
+  before the exec: a write made after an exec does not classify it.
+
+  kube-system is NOT left out: exec into a privileged system pod is the same
+  path, and controllers do not exec. An operator debugging a node agent will
+  match; that is the tuning this hunt expects after the range run. The command
+  is in each request URI. A policy that keeps pod writes at Metadata has no
+  body to learn the host-asking pods from, and this hunt then matches nothing.
+mitre_tactics:    ["TA0002", "TA0004"]
+mitre_techniques: ["T1609", "T1611"]
+playbook:         container
+schedule:         "30 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    argMax(user_name, time)                              AS actor,
+    user_key,
+    min(user_key_basis)                                  AS user_key_basis,
+    JSONExtractString(raw, 'objectRef', 'namespace')     AS namespace,
+    JSONExtractString(raw, 'objectRef', 'name')          AS pod,
+    groupUniqArray(JSONExtractString(raw, 'requestURI')) AS requests,
+    count()                                              AS execs,
+    max(startsWith(user_name, 'system:serviceaccount:')) AS from_serviceaccount,
+    {{ provenance }},
+    min(time)                                            AS first_seen,
+    max(time)                                            AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id IN ('create:pods/exec', 'get:pods/exec', 'create:pods/attach', 'get:pods/attach')
+    AND outcome = 'success'
+    -- The pods that asked for the host: '<namespace>/<name>-' or '<namespace>/<generateName>', each with the
+    -- first time it was written so; an exec counts only at or after that write.
+    AND arrayExists(k -> startsWith(concat(JSONExtractString(raw, 'objectRef', 'namespace'), '/',
+                                           JSONExtractString(raw, 'objectRef', 'name'), '-'), k.1)
+                         AND k.2 <= time, (
+      SELECT groupArray((prefix, written)) FROM (
+      SELECT concat(JSONExtractString(raw, 'objectRef', 'namespace'), '/',
+               if(JSONExtractString(raw, 'objectRef', 'name') != '',
+                  concat(JSONExtractString(raw, 'objectRef', 'name'), '-'),
+                  JSONExtractString(raw, 'requestObject', 'metadata', 'generateName'))) AS prefix,
+             min(time) AS written
+      FROM soc.events_all
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND time >= now() - INTERVAL 30 DAY
+        AND match(rule_id, '^(create|update|patch):(pods|deployments|daemonsets|statefulsets|replicasets|jobs|cronjobs)$')
+        AND outcome = 'success'
+        AND ( JSONExtractString(raw, 'objectRef', 'name') != ''
+           OR JSONExtractString(raw, 'requestObject', 'metadata', 'generateName') != '' )
+        AND ( positionCaseInsensitive(raw, '"privileged":true') > 0
+           OR positionCaseInsensitive(raw, '"hostPID":true') > 0
+           OR positionCaseInsensitive(raw, '"hostIPC":true') > 0
+           OR positionCaseInsensitive(raw, '"hostPath":{"path":"/"') > 0
+           OR positionCaseInsensitive(raw, 'containerd.sock') > 0
+           OR positionCaseInsensitive(raw, 'docker.sock') > 0
+           OR positionCaseInsensitive(raw, 'crio.sock') > 0 )
+      GROUP BY prefix)))
+  GROUP BY user_key, ifNull(user_key, user_name), namespace, pod
+  HAVING execs >= 1
+severity_expr: "5 if from_serviceaccount else 4"
+iris:
+  case_title: "K8s exec into a host-level pod — {{ namespace }}/{{ pod }} by {{ actor }} ({{ tenant_id }})"
+  classification: "Privilege escalation"

@@ -1,0 +1,111 @@
+name: cloud_identity_reach
+title: "One cloud identity reached many secrets, roles or machines within an hour"
+hypothesis: |
+  Whoever holds a stolen cloud credential finds out what it opens: every secret by name, every parameter with its
+  value decrypted, the start-up script and console of each machine, every role that lets it in, and then commands
+  on the machines through the provider's own agent. Each of those calls is ordinary and accepted. What is not is
+  how many different ones a single identity makes in an hour, so this counts objects, never calls.
+
+  The counts are per clock hour and start where published vendor rules do: 3 secrets, 5 parameters read decrypted,
+  3 machines whose user data, console or password was read, 3 roles assumed, 20 vault secrets. Remote commands
+  count one by one from 5, as the stream rule CLOUD_REMOTE_COMMAND_BURST counts them, so a burst is still found
+  when that rule was down, or when its events arrived too late for it. A list or a batch that names several objects
+  in one call counts each name; one that names none (a filter, a path of parameters) counts as one.
+
+  Who does this by right: a service that loads its settings when it starts, an operator that copies secrets into a
+  cluster, an infrastructure tool refreshing its state, a pipeline that assumes a role in each account. When every
+  object of the hour was read by the same identity from the same address on an earlier day of the two weeks before,
+  it is that, and the row is kept as a lead (severity 2) instead of raised. A new service raises on its first day,
+  and one whose address changes with every start raises each time: neither is told from a theft by this log alone.
+
+  An identity that read the same objects a few at a time the day before is taken for that service: its sweep the
+  day after is kept as a lead.
+
+  A role is one identity whatever its sessions are called, except the roles of Identity Center, whose session is
+  the person. A burst over the turn of an hour is counted in two halves. A CloudTrail record with no address is a
+  call an AWS service made, and does not count.
+mitre_tactics:    ["TA0006"]
+mitre_techniques: ["T1651", "T1555.006", "T1552", "T1078.004"]
+playbook:         cloud
+schedule:         "*/30 * * * *"
+lookback_days:    1
+tenants:          ["all"]
+sql: |
+  SELECT
+    argMin(user_name, time)                                          AS actor,
+    argMin(user_key, time)                                           AS user_key,
+    min(user_key_basis)                                              AS user_key_basis,
+    -- The first address it called from: a row that grows between two runs keeps it, and with it its case. `addresses` lists them all.
+    argMin(src_ip, time)                                             AS client_ip,
+    uniqExact(src_ip)                                                AS distinct_addresses,
+    groupUniqArray(20)(src_ip)                                       AS addresses,
+    caller,
+    uniqExact(user_name)                                             AS distinct_sessions,
+    groupUniqArray(20)(user_name)                                    AS sessions,
+    hour,
+    uniqExactArrayIf(splitByChar(',', target), kind = 'secret')       AS secrets,
+    uniqExactArrayIf(splitByChar(',', target), kind = 'parameter')    AS parameters,
+    uniqExactArrayIf(splitByChar(',', target), kind = 'machine')      AS machines,
+    uniqExactArrayIf(splitByChar(',', target), kind = 'role')         AS roles,
+    uniqExactArrayIf(splitByChar(',', target), kind = 'vault secret') AS vault_secrets,
+    countIf(kind = 'command')                                        AS commands,
+    countIf(kind != 'command' AND first_day = toDate(time))          AS new_reads,
+    uniqExact(rule_id)                                               AS distinct_apis,
+    groupUniqArray(20)(rule_id)                                      AS apis,
+    uniqExact(target)                                                AS distinct_objects,
+    groupUniqArray(20)(target)                                       AS objects,
+    {{ provenance }},
+    min(time)                                                        AS first_seen,
+    max(time)                                                        AS last_seen
+  FROM (
+    SELECT
+      *,
+      -- The first day the same identity read the same object from the same address, in the two weeks scanned.
+      min(toDate(time)) OVER (PARTITION BY caller, src_ip, rule_id, target) AS first_day
+    FROM (
+      SELECT
+        user_name, user_key, user_key_basis, src_ip, rule_id, time, raw, event_id,
+        toStartOfHour(time) AS hour,
+        ({{ window }}) AS in_window,
+        coalesce(nullIf(url_path, ''), rule_id, '') AS target,
+        if(positionCaseInsensitive(coalesce(user_key, user_name, ''), ':assumed-role/awsreservedsso_') > 0,
+           coalesce(user_key, user_name, ''),
+           replaceRegexpOne(coalesce(user_key, user_name, ''),
+                            '(?i)^(arn:[^:]+:sts::[0-9]+:assumed-role/[^/]+)/.*$', '\\1')) AS caller,
+        multiIf(
+          rule_id IN ('GetSecretValue', 'BatchGetSecretValue'), 'secret',
+          rule_id IN ('GetParameter', 'GetParameters', 'GetParametersByPath')
+            AND JSONExtractBool(raw, 'requestParameters', 'withDecryption'), 'parameter',
+          rule_id IN ('GetConsoleOutput', 'GetConsoleScreenshot', 'GetPasswordData')
+            OR (rule_id = 'DescribeInstanceAttribute'
+                AND JSONExtractString(raw, 'requestParameters', 'attribute') = 'userData'), 'machine',
+          rule_id = 'AssumeRole', 'role',
+          rule_id = 'azure-keyvault-secretget', 'vault secret',
+          rule_id IN ('SendCommand', 'ExecuteCommand')
+            OR (rule_id = 'StartSession' AND JSONExtractString(raw, 'eventSource') = 'ssm.amazonaws.com')
+            OR match(rule_id, '^azure-microsoft\\.[a-z]+/.*/runcommands?/(action|write)$'), 'command',
+          '') AS kind
+      FROM soc.events_all
+      WHERE tenant_id = '{{ tenant_id }}'
+        -- History and window in one scan.
+        AND (time > now() - INTERVAL 15 DAY OR ({{ window }}))
+        AND class_uid = 6003
+        AND device_product IN ('cloudtrail', 'azure_activity', 'azure_key_vault')
+        AND outcome = 'success'
+        AND (rule_id IN ('GetSecretValue', 'BatchGetSecretValue', 'GetParameter', 'GetParameters',
+                         'GetParametersByPath', 'GetConsoleOutput', 'GetConsoleScreenshot', 'GetPasswordData',
+                         'DescribeInstanceAttribute', 'AssumeRole', 'azure-keyvault-secretget',
+                         'SendCommand', 'ExecuteCommand', 'StartSession')
+             OR match(rule_id, '^azure-microsoft\\.[a-z]+/.*/runcommands?/(action|write)$'))
+        AND (src_ip != '' OR device_product != 'cloudtrail')
+    )
+    WHERE kind != ''
+      AND caller != ''
+  )
+  WHERE in_window
+  GROUP BY caller, hour
+  HAVING secrets >= 3 OR parameters >= 5 OR machines >= 3 OR roles >= 3 OR vault_secrets >= 20 OR commands >= 5
+severity_expr: "4 if commands >= 5 else (3 if new_reads > 0 else 2)"
+iris:
+  case_title: "Cloud identity reach — {{ actor }} reached {{ distinct_objects }} objects in an hour ({{ tenant_id }})"
+  classification: "Credential access — cloud secrets, roles and machines"

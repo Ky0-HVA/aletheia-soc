@@ -1,0 +1,98 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vector-intake
+  namespace: aletheia
+  labels: { app: vector-intake, role: ingest-intake }
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector: { matchLabels: { app: vector-intake } }
+  template:
+    metadata:
+      labels: { app: vector-intake, role: ingest-intake }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector: { matchLabels: { app: vector-intake } }
+      terminationGracePeriodSeconds: 75
+      containers:
+      - name: vector
+        image: timberio/vector:0.58.0-distroless-libc
+        args: ["--config", "/etc/vector/vector.yaml", "--watch-config", "--watch-config-method", "poll", "--watch-config-poll-interval-seconds", "15"]
+        env:
+        - name: VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION
+          value: "true"
+        - { name: POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+        - { name: KAFKA_USER, valueFrom: { secretKeyRef: { name: vector-intake-kafka-credentials, key: username } } }
+        - { name: KAFKA_PASS, valueFrom: { secretKeyRef: { name: vector-intake-kafka-credentials, key: password } } }
+        - { name: TENANT_REGISTRY_SIGNING_KEY, valueFrom: { secretKeyRef: { name: tenant-registry-credentials, key: signing-key } } }
+        - { name: TENANT_REGISTRY_SIGNING_KEY_NEXT, valueFrom: { secretKeyRef: { name: tenant-registry-credentials, key: signing-key-next } } }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: false
+          capabilities: { drop: ["ALL"] }
+        ports:
+        - { containerPort: 8443, name: webhook }
+        - { containerPort: 8444, name: collector }
+        - { containerPort: 6514, name: syslog-tls }
+        - { containerPort: 5514, name: syslog }
+        - { containerPort: 5514, name: syslog-udp, protocol: UDP }
+        - { containerPort: 8686, name: api }
+        volumeMounts:
+        - { name: config, mountPath: /etc/vector }
+        - { name: data,   mountPath: /var/lib/vector }
+        - { name: aletheia-ca, mountPath: /etc/ssl/aletheia-ca, readOnly: true }
+        - { name: intake-tls, mountPath: /etc/vector-tls, readOnly: true }
+        readinessProbe:
+          httpGet: { path: /health, port: 8686 }
+          initialDelaySeconds: 130
+          periodSeconds: 10
+        livenessProbe:
+          httpGet: { path: /health, port: 8686 }
+          initialDelaySeconds: 30
+        resources:
+          requests: { memory: 128Mi, cpu: 100m }
+          limits:   { memory: 512Mi, cpu: 1000m }
+      volumes:
+      - { name: config, configMap: { name: vector-intake-config } }
+      - { name: data,   emptyDir: {} }
+      - { name: aletheia-ca, configMap: { name: aletheia-ca-bundle } }
+      - { name: intake-tls, secret: { secretName: vector-intake-tls, defaultMode: 0440 } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: vector-intake, namespace: aletheia }
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector: { app: vector-intake }
+  ports:
+  - { name: webhook,    port: 443,  targetPort: 8443, nodePort: 30443, protocol: TCP }
+  - { name: syslog-tls, port: 6514, targetPort: 6514, nodePort: 30614, protocol: TCP }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: vector-intake-collector, namespace: aletheia }
+spec:
+  type: ClusterIP
+  selector: { app: vector-intake }
+  ports:
+  - { name: collector, port: 8444, targetPort: 8444, protocol: TCP }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: vector-intake, namespace: aletheia }
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: vector-intake } }

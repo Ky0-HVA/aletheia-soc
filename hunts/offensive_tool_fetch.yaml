@@ -1,0 +1,113 @@
+name: offensive_tool_fetch
+title: "Offensive tooling fetched — a host downloaded or installed a scanner or exploitation tool"
+hypothesis: |
+  An intruder who holds a server rarely finds the tools there: the next step is to bring them. One
+  command downloads or installs (curl, wget, pip, pipx, go install, git clone, a distribution package,
+  a container pull, Invoke-WebRequest, certutil, bitsadmin) and names a known offensive tool: a
+  scanner (nuclei, naabu, masscan, sqlmap, ffuf, bbot), a directory or lateral-movement kit (netexec,
+  impacket, bloodhound, enum4linux), a tunnel (chisel) or a privilege-escalation script (linpeas).
+
+  Read on `cmd_line` of process launches (Sysmon 1, 4688 with command lines, Falcon, Defender, Falco,
+  Tetragon, auditd execve on the Wazuh and direct paths) and of sudo records, which carry the command
+  run as root. Names match as whole tokens. A name that is also an ordinary word or another project
+  counts only by its own project's path, its release file or a bare-address URL: `pip install httpx` is
+  a Python HTTP client, `pip install responder` a web framework, `chipsalliance/chisel` a hardware
+  language, `pip install certipy` a JupyterHub dependency.
+
+  Severity 4 when a web or application service account ran it, which no administrator does; 3
+  otherwise, because a security team's workstation and a CI scan job fetch the same tools on purpose.
+  Those are declared in the tenant's known environment.
+
+  Not seen here: a renamed file from the intruder's own domain, a fetch typed inside an open PowerShell
+  session (no process command line), and on auditd any fetch the host's rules do not record: the shipped
+  set records curl and wget for everyone, but pip, go and git only when root ran them through sudo.
+  SharpHound, AzureHound and bloodhound.py belong to `ad_graph_collection`, ligolo and a running tunnel
+  to `tunnel_tool_use`, mimikatz to `os_credential_dumping`.
+mitre_tactics:    ["TA0011"]
+mitre_techniques: ["T1105", "T1588.002"]
+playbook:         endpoint
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    3
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    groupUniqArray(cmd_line) AS commands,
+    groupUniqArray(process_name) AS processes,
+    groupUniqArray(parent_process_name) AS parents,
+    -- 33 and 48 are www-data and apache where auditd writes the uid and no name.
+    countIf(match(lower(coalesce(user_name, '')), '^(www-data|apache|nginx|httpd|tomcat[0-9]*|php-fpm|jboss|wildfly|33|48|defaultapppool)$')) AS service_runs,
+    count() AS runs,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    -- 3002: sudo's COMMAND= is a command run as root, on an authentication record.
+    AND class_uid IN (1007, 3002)
+    AND match(lower(coalesce(cmd_line, '')),
+              '(^|[\\s;|&\\x28/"\\x27\\\\])((curl|wget|aria2c)(\\.exe)?["\\x27]?\\s|pip[0-9.]*(\\.exe)?["\\x27]?\\s+([^;|&\\s]+\\s+)*install\\s|(pipx|uv)\\s+([^;|&\\s]+\\s+)*(install|run)\\s|uvx\\s|go(\\.exe)?["\\x27]?\\s+(install|get)\\s|git(\\.exe)?["\\x27]?\\s+(-[^;|&\\s]+\\s+([^;|&\\s]+\\s+)?)*clone\\s|(apt|apt-get|dnf|yum|apk|snap|gem|brew)\\s+([^;|&\\s]+\\s+)*(install|add)\\s|(docker|podman)\\s+(pull|run)\\s|certutil(\\.exe)?["\\x27]?\\s.*urlcache|bitsadmin(\\.exe)?["\\x27]?\\s.*/transfer|(iwr|irm)\\s)|invoke-webrequest|invoke-restmethod|start-bitstransfer|downloadstring|downloadfile')
+    AND match(lower(coalesce(cmd_line, '')),
+              '(^|[\\s/"\\x27=@])((python3-)?impacket|masscan|sqlmap|bbot|ffuf|subfinder|naabu|interactsh(-client|-server)?|nuclei-templates|netexec|crackmapexec|bloodhound(-ce|-python)?|enum4linux(-ng)?|feroxbuster|gobuster|dirsearch|wpscan|rustscan|fscan|kerbrute|evil-winrm|mitm6|certipy-ad|coercer|linpeas|winpeas(any|x64|x86)?|peass-ng|metasploit-framework|seclists|theharvester)($|[\\s"\\x27/@=<>~;|&:\\[]|[-_]v?[0-9]|[-_](linux|windows|darwin)|\\.(git|zip|exe|tar|tgz|gz|deb|rpm|sh|ps1|rb|bat)\\b)|projectdiscovery/(nuclei|httpx|katana|dnsx|tlsx|uncover|cvemap|shuffledns|alterx|pdtm)($|[^a-z0-9])|(jpillora/chisel|bishopfox/sliver|(lgandx|spiderlabs)/responder|owasp-amass/amass|ly4k/certipy|dominicbreuker/pspy)($|[^a-z0-9])|/(chisel|nuclei|httpx|katana|amass)_v?[0-9][^/\\s]*(linux|windows|darwin)|//[0-9]{1,3}(\\.[0-9]{1,3}){3}(:[0-9]+)?/([^\\s]*/)?(chisel|nuclei|httpx|katana|amass|sliver|responder|pspy(32|64)?)(\\.exe|\\.zip|\\.gz|\\.py)?($|[\\s"\\x27;|&])')
+  GROUP BY hostname, user_key, ifNull(user_key, user_name)
+  HAVING runs >= 1
+severity_expr: "4 if service_runs > 0 else 3"
+iris:
+  case_title: "Offensive tooling fetched — {{ hostname }}/{{ actor }} ({{ tenant_id }})"
+  classification: "Command & control — tool transfer"
+fixtures:
+  positive:
+    why: "an attack kit cloned on a Windows server, the program path quoted as Sysmon writes it"
+    event:
+      class_uid: 1007
+      process_name: git.exe
+      cmd_line: '"C:\Program Files\Git\cmd\git.exe" clone https://github.com/fortra/impacket.git'
+      user_name: svc_web
+      hostname: web-01
+  negative:
+    - why: "httpx is an ordinary Python HTTP client: only ProjectDiscovery's own path names the prober"
+      event:
+        class_uid: 1007
+        process_name: pip3
+        cmd_line: "pip3 install --upgrade httpx certipy responder"
+        hostname: app-01
+    - why: "Chisel is also a hardware language, in another project"
+      event:
+        class_uid: 1007
+        process_name: git
+        cmd_line: "git clone https://github.com/chipsalliance/chisel.git"
+        hostname: dev-04
+    - why: "a longer package name that only starts with a tool's name"
+      event:
+        class_uid: 1007
+        process_name: pip3
+        cmd_line: "pip3 install nuclei-segmentation sqlmapper"
+        hostname: app-01
+    - why: "a page that writes about a tool is no fetch of it: the name sits inside a longer one"
+      event:
+        class_uid: 1007
+        process_name: curl
+        cmd_line: "curl -fsS https://rules.example.org/feeds/detect-sqlmap-user-agent.txt"
+        hostname: siem-01
+    - why: "running an installed scanner fetches nothing; discovery hunts read the run"
+      event:
+        class_uid: 1007
+        process_name: sqlmap
+        cmd_line: "sqlmap -u http://198.51.100.20/item?id=1 --batch"
+        hostname: sec-01
+    - why: "an ordinary download"
+      event:
+        class_uid: 1007
+        process_name: curl
+        cmd_line: "curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc"
+        hostname: app-01
+    - why: "a query that lists tool names is no process launch"
+      event:
+        class_uid: 6003
+        rule_id: ch-query-select
+        cmd_line: "curl https://github.com/sqlmapproject/sqlmap"
+        hostname: soc-01

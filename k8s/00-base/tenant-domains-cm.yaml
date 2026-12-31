@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aletheia-tenant-domains
+  namespace: aletheia
+data:
+  domains: "lab:lab,lab.local,corp"

@@ -1,0 +1,97 @@
+name: discovery_from_user_folder
+title: "A program in a folder any user can write to asked who, what and where it is"
+hypothesis: |
+  A loader's first minutes are a survey: the program that arrived by mail or download starts Windows' own tools one
+  after another, to learn the machine, the account, the domain and the network, and sends the answers home. The program
+  lies where a user can write without rights (AppData, Downloads, ProgramData, a temp directory), and the file, the
+  folder and the address it calls are new each time. The questions are not: they are commands of the operating system.
+  One such program that starts 3 different ones of them within ten minutes, twenty at most, is what this reads, whatever
+  it is called.
+
+  `internal_recon_burst` counts 5 tools for a person on a host and does not ask what started them. A connection to a
+  listed address (`TI_IOC_MATCH`) is the same loader seen from the network, as long as the address is on the list.
+
+  Severity 3. What it cannot tell from ordinary work: software that installs itself per user and reports the machine
+  to its maker, a support tool run from Downloads, a developer's program or editor in AppData that calls these tools.
+  `uname` and `hostname` are not counted, because every installer asks them. Left out: the endpoint security service that
+  Windows itself keeps under ProgramData.
+
+  BLIND where launches carry no parent pid or no path, and for a program that asks through the system's functions, by
+  PowerShell or with its own renamed copy of a tool.
+mitre_tactics:    ["TA0007", "TA0002"]
+mitre_techniques: ["T1082", "T1033", "T1016", "T1069.002", "T1204.002"]
+playbook:         endpoint
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    hostname,
+    image,
+    argMax(actor, last_at)                AS actor,
+    argMax(who_key, last_at)              AS user_key,
+    min(who_basis)                        AS user_key_basis,
+    max(questions)                        AS distinct_questions,
+    groupUniqArrayArray(20)(asked)        AS commands,
+    groupUniqArrayArray(sim_run_id)       AS sim_run_id,
+    groupUniqArrayArray(sim_scenario)     AS sim_scenario,
+    groupUniqArrayArray(102)(event_ids)   AS event_ids,
+    min(first_at)                         AS first_seen,
+    max(last_at)                          AS last_seen
+  FROM (
+    SELECT
+      hostname,
+      image,
+      argMax(user_name, time)             AS actor,
+      argMax(user_key, time)              AS who_key,
+      min(user_key_basis)                 AS who_basis,
+      uniqExactArray(question)            AS questions,
+      groupUniqArray(20)(cmd_line)        AS asked,
+      {{ provenance }},
+      min(time)                           AS first_at,
+      max(time)                           AS last_at
+    FROM (
+      SELECT
+        c.hostname AS hostname, c.user_name AS user_name, c.user_key AS user_key, c.user_key_basis AS user_key_basis,
+        c.cmd_line AS cmd_line, c.question AS question, c.time AS time, c.raw AS raw, c.event_id AS event_id,
+        p.image AS image,
+        -- Each launch counts in two windows of 20 minutes, ten minutes apart, so any ten minutes lie whole inside one.
+        arrayJoin([0, 600])               AS shift
+      FROM (
+        SELECT
+          assumeNotNull(hostname) AS hostname, user_name, user_key, user_key_basis, cmd_line, time, raw, event_id,
+          assumeNotNull(parent_pid) AS starter, lowerUTF8(coalesce(parent_process_name, '')) AS starter_name,
+          -- Every question of the line, where a command can stand: at its start, after `/c` or `-c`, after `;`, `|` or `&`.
+          extractAll(replaceRegexpAll(lower(cmd_line), '([;|&])', ' \\1 '), '(?:^|\\s[-/]\\w*c\\s+|[;|&]\\s*)["\\x27]?(?:[^\\s";|&]*[/\\\\])?(systeminfo|whoami|quser|qwinsta|query\\s+(?:user|session)|tasklist|ipconfig|netstat|nbtstat|arp|route|nltest|dsquery|net1?(?:\\.exe)?"?\\s+(?:user|group|localgroup|view|accounts|share|session)|id|who|w|last|ss|ifconfig|ip\\s+(?:a|addr|address|n|neigh|r|route)|(?:cat|getent)\\s+(?:/etc/)?(?:passwd|shadow|group))(?:\\.exe)?(?:["\\x27\\s]|$)') AS question
+        FROM soc.events_all
+        WHERE tenant_id = '{{ tenant_id }}'
+          AND {{ window }}
+          AND class_uid = 1007
+          AND coalesce(hostname, '') != ''
+          AND coalesce(parent_pid, '') != ''
+          AND match(lower(coalesce(cmd_line, '')), '(^|\\s[-/]\\w*c\\s+|[;|&]\\s*)["\\x27]?([^\\s";|&]*[/\\\\])?(systeminfo|whoami|quser|qwinsta|query\\s+(user|session)|tasklist|ipconfig|netstat|nbtstat|arp|route|nltest|dsquery|net1?(\\.exe)?"?\\s+(user|group|localgroup|view|accounts|share|session)|id|who|w|last|ss|ifconfig|ip\\s+(a|addr|address|n|neigh|r|route)|(cat|getent)\\s+(/etc/)?(passwd|shadow|group))(\\.exe)?(["\\x27\\s;|&]|$)')
+      ) AS c
+      -- The program that started it: the latest launch under that pid before the command, as a pid is used again.
+      ASOF INNER JOIN (
+        SELECT assumeNotNull(hostname) AS host, assumeNotNull(process_pid) AS pid, time AS began,
+               lowerUTF8(coalesce(process_name, '')) AS name, assumeNotNull(process_path) AS image
+        FROM soc.events_all
+        WHERE tenant_id = '{{ tenant_id }}'
+          AND (time > now() - INTERVAL 15 DAY OR ({{ window }}))
+          AND class_uid = 1007
+          AND coalesce(hostname, '') != ''
+          AND coalesce(process_pid, '') != ''
+          -- In a lambda, or the offline row model reads the path as what this hunt looks for.
+          AND arrayExists(x -> match(x, '^([a-z]:|\\\\device\\\\harddiskvolume[0-9]+)\\\\(users\\\\[^\\\\]+\\\\(appdata|downloads|desktop|documents)|users\\\\public|programdata|windows\\\\temp|temp)\\\\|^(/tmp/|/var/tmp/|/dev/shm/)'), [lower(coalesce(process_path, ''))])
+      ) AS p ON p.host = c.hostname AND p.pid = c.starter AND c.time >= p.began
+      WHERE c.starter_name IN ('', p.name)
+        AND positionCaseInsensitive(p.image, '\\programdata\\microsoft\\windows defender\\') = 0
+    )
+    GROUP BY hostname, image, shift, intDiv(toUnixTimestamp(time) + shift, 1200)
+    HAVING questions >= 3
+  )
+  GROUP BY hostname, image
+severity_expr: "3"
+iris:
+  case_title: "Survey by a program in a user's folder — {{ distinct_questions }} questions on {{ hostname }}/{{ actor }} ({{ tenant_id }})"
+  classification: "Discovery — first survey of a new program"

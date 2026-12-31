@@ -1,0 +1,48 @@
+title: Windows Program Made to Fetch or Run a Remote Script
+id: 672b5eef-4235-4ec7-9f99-555c18d1f3e0
+status: test
+description: |
+  mshta, regsvr32, rundll32 or certutil given a web address or an inline script. The programs are Windows' own, so
+  nothing about the file is new; what they are told to do is. It adds score and raises nothing by itself: what runs
+  next decides.
+author: Aletheia SOC
+date: 2026-12-30
+tags:
+  - attack.defense-evasion
+  - attack.command-and-control
+  - attack.t1218
+  - attack.t1105
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  mshta_img:
+    - Image|endswith: '\mshta.exe'
+    - OriginalFileName: 'mshta.exe'
+  mshta_cli:
+    CommandLine|contains:
+      - 'http:'
+      - 'https:'
+      - 'javascript:'
+      - 'vbscript:'
+  regsvr32_img:
+    - Image|endswith: '\regsvr32.exe'
+    - OriginalFileName: 'regsvr32.exe'
+  regsvr32_cli:
+    CommandLine|re|i: '[-/]i:["'']?https?:'
+  rundll32_img:
+    - Image|endswith: '\rundll32.exe'
+    - OriginalFileName: 'rundll32.exe'
+  rundll32_cli:
+    CommandLine|contains:
+      - 'javascript:'
+      - 'vbscript:'
+  certutil_img:
+    - Image|endswith: '\certutil.exe'
+    - OriginalFileName: 'certutil.exe'
+  certutil_cli:
+    CommandLine|re|i: '[-/](urlcache|verifyctl)\b.*https?:'
+  condition: (mshta_img and mshta_cli) or (regsvr32_img and regsvr32_cli) or (rundll32_img and rundll32_cli) or (certutil_img and certutil_cli)
+falsepositives:
+  - A certificate administrator who fetches a revocation list with certutil, or an old in-house HTA served from an intranet site
+level: high

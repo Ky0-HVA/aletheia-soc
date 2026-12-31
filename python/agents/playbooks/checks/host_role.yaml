@@ -1,0 +1,139 @@
+domain: host_role
+context: true
+
+hostname_convention:
+  default:
+    server: '^(srv|svr|dc|ad|sql|db|web|app|fs|file|esx|vc|exch|mail|proxy|backup|bk|nas|k8s|node)'
+    endpoint: '^(pc|ws|wks|lt|nb|lap|laptop|desktop|dt)'
+
+baseline_days: {endpoint: 7, server: 30, dual: 30, unknown: 30}
+
+behaviour:
+  inbound_peers: 3
+  many_accounts: 5
+  round_the_clock_hours: 18
+  network_logons: 20
+  interactive_days: 3
+
+checks:
+  - id: host_role.service_processes
+    question: Which server software runs on this host — a web, database, directory or DNS service, or a worker it starts?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT process_name, parent_process_name, count() AS launches, uniqExact(user_name) AS accounts,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND ({baseline} OR {window})
+        AND (process_name IN ('w3wp.exe', 'httpd', 'httpd.exe', 'apache2', 'nginx', 'nginx.exe', 'tomcat8.exe', 'tomcat9.exe', 'tomcat10.exe', 'tomcat11.exe', 'java', 'java.exe', 'sqlservr.exe', 'mysqld', 'mysqld.exe', 'postgres', 'postgres.exe', 'dns.exe', 'named', 'slapd', 'ntds.exe')
+          OR parent_process_name IN ('w3wp.exe', 'httpd', 'httpd.exe', 'apache2', 'nginx', 'nginx.exe', 'tomcat8.exe', 'tomcat9.exe', 'tomcat10.exe', 'tomcat11.exe', 'java', 'java.exe', 'sqlservr.exe', 'mysqld', 'mysqld.exe', 'postgres', 'postgres.exe', 'dns.exe', 'named', 'slapd', 'ntds.exe'))
+      GROUP BY process_name, parent_process_name
+      ORDER BY launches DESC
+      LIMIT 100
+    reads:
+      - fact: services
+        take: values
+        column: [process_name, parent_process_name]
+        in: [w3wp.exe, httpd, httpd.exe, apache2, nginx, nginx.exe, tomcat8.exe, tomcat9.exe, tomcat10.exe, tomcat11.exe, java, java.exe, sqlservr.exe, mysqld, mysqld.exe, postgres, postgres.exe, dns.exe, named, slapd, ntds.exe]
+    supports: "A server: it runs a service other machines use. On a host named as a workstation it is a dual role."
+    refutes: "No service process in the history — only for the sources that record process starts on this host."
+    scope_exempt: true
+
+  - id: host_role.dc_kerberos
+    question: Does this host issue Kerberos tickets — is it a domain controller?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT rule_id, count() AS tickets, uniqExact(target_user) AS accounts, min(time) AS first_seen,
+             max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND rule_id IN ('win_eid_4768', 'win_eid_4769')
+        AND ({baseline} OR {window})
+      GROUP BY rule_id
+      LIMIT 10
+    reads:
+      - {fact: tickets, take: sum, column: tickets}
+    supports: "A domain controller: the most sensitive server there is."
+    refutes: "No ticket event — the host is no DC, or its Security log is not shipped."
+    scope_exempt: true
+
+  - id: host_role.logon_mechanism
+    question: How do accounts log on to this host — at the console, over remote desktop, or over the network?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT logon_type, count() AS logons, uniqExact(target_user) AS accounts,
+             uniqExact(toDate(time)) AS days, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND rule_id IN ('win_eid_4624', 'auth-success-windows', 'auth-success-windows-network')
+        AND ({baseline} OR {window})
+        AND ifNull(target_user, '') NOT LIKE '%$'
+      GROUP BY logon_type
+      ORDER BY logons DESC
+      LIMIT 20
+    reads:
+      - {fact: interactive_days, take: max, column: days, where: {logon_type: ['2', '11']}}
+      - {fact: remote_days, take: max, column: days, where: {logon_type: ['10']}}
+      - {fact: network_logons, take: sum, column: logons, where: {logon_type: ['3']}}
+    supports: "Console logons on many days: a person's machine. Network logons from many accounts: a server."
+    refutes: "No logon recorded — Windows only; Linux sign-ins carry no logon type."
+    scope_exempt: true
+
+  - id: host_role.accounts_and_hours
+    question: How many accounts log on to this host, and across how many hours of the day?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT coalesce(target_user, user_name) AS account, count() AS logons,
+             uniqExact(toDate(time)) AS days, groupUniqArray(24)(toHour(time)) AS hours,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND ({baseline} OR {window})
+        AND (rule_id IN ('win_eid_4624', 'linux_auth_success') OR rule_id LIKE 'auth-success%')
+        AND ifNull(target_user, '') NOT LIKE '%$'
+      GROUP BY account
+      ORDER BY logons DESC
+      LIMIT 100
+    reads:
+      - {fact: accounts, take: rows}
+      - {fact: hours, take: union, column: hours}
+    supports: "Many accounts around the clock: a server. One or two accounts in working hours: a person's machine."
+    refutes: "No logon recorded on this host in the history."
+    scope_exempt: true
+
+  - id: host_role.inbound_services
+    question: Which service ports on this host do other machines connect to, and from how many peers?
+    applies_to: [host]
+    role: any
+    needs: [network]
+    baseline: true
+    sql: |
+      SELECT dst_port, app_name, uniqExact(src_ip) AS peers, count() AS connections,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE dst_hostname = {entity}
+        AND class_uid = 4001
+        AND ({baseline} OR {window})
+        AND ifNull(outcome, '') != 'blocked'
+      GROUP BY dst_port, app_name
+      ORDER BY peers DESC
+      LIMIT 50
+    reads:
+      - {fact: max_peers, take: max, column: peers}
+      - {fact: service_ports, take: values, column: dst_port}
+    supports: "Many peers on one port: the host serves them. On a host named as a workstation it is a dual role."
+    refutes: "No inbound connection names the host — only sources that write the destination's NAME count (a firewall naming it by address does not)."
+    scope_exempt: true

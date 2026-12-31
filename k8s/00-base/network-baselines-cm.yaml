@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aletheia-network-baselines
+  namespace: aletheia
+data:
+  accounts.txt: |
+    # e.g.  svc_ad_admin : 10.10.30.0/24,10.10.31.0/24   # 10.10.30.0/24=412/28d
+  assets.txt: |
+    # e.g.  saa-prod-01  : 10.10.50.0/24                 # SWIFT operator VLAN
+  account_roles.txt: |
+    # <account-or-glob> : <role>
+    # e.g.  adm_*        : domain_admin
+    # e.g.  svc_backup*  : domain_admin
+  roles.txt: |
+    # <role> : <cidr>[,<cidr>...]   — where accounts in this role should log in from
+    # e.g.  domain_admin : 10.10.99.0/24      # privileged access workstation / PAW VLAN

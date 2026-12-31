@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: s3-collector
+  namespace: aletheia
+  labels: { app: s3-collector }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: s3-collector } }
+  template:
+    metadata:
+      labels: { app: s3-collector }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup:   1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+      - name: collector
+        image: aletheia-soc/python-tools:v0.1.0
+        imagePullPolicy: IfNotPresent
+        command: ["python","-m","s3_collector.collector"]
+        env:
+        - { name: TENANT_REGISTRY_SIGNING_KEY, valueFrom: { secretKeyRef: { name: tenant-registry-credentials, key: signing-key } } }
+        - { name: TENANT_REGISTRY_SIGNING_KEY_NEXT, valueFrom: { secretKeyRef: { name: tenant-registry-credentials, key: signing-key-next } } }
+        - { name: TENANT_REGISTRY_COLLECTOR_KEY, valueFrom: { secretKeyRef: { name: tenant-registry-credentials, key: collector-key } } }
+        - { name: KAFKA_BROKERS, value: "redpanda.aletheia.svc.cluster.local:9092" }
+        - { name: KAFKA_SECURITY_PROTOCOL, value: "SASL_SSL" }
+        - { name: KAFKA_USER,     valueFrom: { secretKeyRef: { name: s3-collector-kafka-credentials, key: username } } }
+        - { name: KAFKA_PASSWORD, valueFrom: { secretKeyRef: { name: s3-collector-kafka-credentials, key: password } } }
+        - { name: KAFKA_CA,       value: "/etc/ssl/aletheia-ca/ca.crt" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities: { drop: ["ALL"] }
+        ports: [ { containerPort: 8080, name: http } ]
+        volumeMounts:
+        - { name: aletheia-ca, mountPath: /etc/ssl/aletheia-ca, readOnly: true }
+        - { name: intake-ca, mountPath: /etc/vector-intake-ca, readOnly: true }
+        - { name: source-keys, mountPath: /etc/s3-source-credentials, readOnly: true }
+        - { name: state, mountPath: /var/lib/s3-collector }
+        readinessProbe: { httpGet: { path: /ready,  port: 8080 }, initialDelaySeconds: 5, periodSeconds: 10 }
+        livenessProbe:  { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 60, periodSeconds: 30 }
+        resources:
+          requests: { memory: 128Mi, cpu: 100m }
+          limits:   { memory: 1Gi,   cpu: 1000m }
+      volumes:
+      - { name: aletheia-ca, configMap: { name: aletheia-ca-bundle } }
+      - name: intake-ca
+        secret: { secretName: vector-intake-tls, items: [ { key: ca.crt, path: ca.crt } ] }
+      - name: source-keys
+        secret: { secretName: s3-source-credentials }
+      - { name: state, persistentVolumeClaim: { claimName: s3-collector-state } }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: s3-collector-state, namespace: aletheia }
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources: { requests: { storage: 5Gi } }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: s3-collector-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: s3-collector } }
+  policyTypes: [Ingress, Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } } }]
+    ports: [{ protocol: TCP, port: 9092 }]
+  - to: [{ podSelector: { matchLabels: { app: vector-intake } } }]
+    ports: [{ protocol: TCP, port: 8444 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redpanda-allow-s3-collector
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } }
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{ podSelector: { matchLabels: { app: s3-collector } } }]
+    ports: [{ protocol: TCP, port: 9092 }]

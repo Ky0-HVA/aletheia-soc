@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Service
+metadata: { name: vector-intake-syslog-plain, namespace: aletheia }
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector: { app: vector-intake }
+  ports:
+  - { name: syslog,     port: 514, targetPort: 5514, nodePort: 30514, protocol: TCP }
+  - { name: syslog-udp, port: 514, targetPort: 5514, nodePort: 30514, protocol: UDP }

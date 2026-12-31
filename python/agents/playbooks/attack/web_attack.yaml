@@ -1,0 +1,240 @@
+category: web_attack
+description: Web attack — execution under the web worker, the page or module it left, the escalation from the service account, the secrets and the database it reached, what it staged to leave, and how it moved on.
+stages: [TA0001]
+checks:
+  - web_attack.worker_children
+  - endpoint.socket_shell_line
+  - web_attack.webroot_writes
+  - web_attack.server_modules
+  - endpoint.command_timeline
+  - endpoint.discovery_burst
+  - web_attack.privilege_escalation
+  - endpoint.process_tree
+  - endpoint.credential_access
+  - endpoint.credential_dump_line
+  - web_attack.config_secrets
+  - persistence.local_accounts
+  - endpoint.persistence
+  - endpoint.remote_tools
+  - web_attack.database_abuse
+  - web_attack.staging
+  - network.new_external
+  - tool.downloads
+  - discovery_scan.scan_tool
+  - network.admin_out
+  - identity.accounts_from_source
+  - lateral_movement.service_logons
+  - endpoint.defence_evasion
+investigation_phases:
+  - id: 1
+    name: "Worker Execution & Payload"
+    todo: "Verify code execution proof under web worker (`worker_children`), webroot writes (`webroot_writes`), and loaded modules (`server_modules` for fileless shells)"
+    checks: ["web_attack.worker_children", "endpoint.socket_shell_line", "web_attack.webroot_writes", "web_attack.server_modules"]
+    evidence: "Child shells/interpreters under w3wp/httpd/nginx/tomcat/php-fpm/node, dropped files in webroot/plugins, and newly loaded IIS modules/Tomcat valves."
+    if_found: "Confirm active web shell/exploitation; capture webroot + volatile state, arrange failover, and open `persistence` on webshell writes."
+    if_empty: "If `worker_children` ran non-BLIND with `0` hits and no modules/writes appeared, exploit did not achieve worker code execution."
+  - id: 2
+    name: "Orientation & Privilege Escalation"
+    todo: "Trace post-foothold orientation burst (`whoami`/`ipconfig`/`net`), process tree escalations, and Potato/SUID elevation to SYSTEM or root"
+    checks: ["endpoint.command_timeline", "endpoint.discovery_burst", "web_attack.privilege_escalation", "endpoint.process_tree"]
+    evidence: "Hands-on recon commands, elevated token ancestry (SYSTEM/root under service parent), and SeImpersonate/Potato/sudo artifacts."
+    if_found: "Mandatory FULL REBUILD scope (`recover-rebuild-known-good`); treat entire OS and secrets on the server as compromised."
+    if_empty: "If EDR + process telemetry are healthy (`0` escalations and `0` recon commands), execution remained isolated/limited."
+  - id: 3
+    name: "Credentials, Secrets & Backdoors"
+    todo: "Check LSASS/OS creds, application secrets (`web.config`, `.env`, signing `machineKey`), local accounts, host persistence, and RMM tools"
+    checks: ["endpoint.credential_access", "endpoint.credential_dump_line", "web_attack.config_secrets", "persistence.local_accounts", "endpoint.persistence", "endpoint.remote_tools"]
+    evidence: "LSASS dumps, config/secret reads, new accounts/SSH keys, scheduled tasks/services, and AnyDesk/Atera/ScreenConnect/ngrok presence."
+    if_found: "Open `credential_access`, `persistence`, and `remote_access` branches; add signing/machine keys + DB connection strings to urgent rotation."
+    if_empty: "If file-read monitoring on `web.config`/`.env` is absent (`BLIND`), mandate preventive secret & machineKey rotation before relaunch."
+  - id: 4
+    name: "Database & Adjacent Abuse"
+    todo: "Check whether compromised web app pivoted into backend databases (`database_abuse`, `service_logons`) or launched `xp_cmdshell`/`COPY FROM PROGRAM`"
+    checks: ["web_attack.database_abuse", "lateral_movement.service_logons", "identity.accounts_from_source"]
+    evidence: "DB login brute failures then success (`accounts_from_source`), DB config edits, and database service spawning OS shells."
+    if_found: "Expand incident scope urgently onto reached database host(s) (`credential_access` + `lateral_movement`) and rotate all DB credentials."
+    if_empty: "If DB auth/process checks ran cleanly (`0` DB shells/failures), lateral tier blast radius did not cross into database servers."
+  - id: 5
+    name: "Staging, Exfil & Lateral Follow-On"
+    todo: "Inspect staged archives/dumps (`staging`), downloaded tools (`tool.downloads`), outbound new destinations, scanners (`scan_tool`), and internal admin movement"
+    checks: ["web_attack.staging", "tool.downloads", "network.new_external", "discovery_scan.scan_tool", "network.admin_out"]
+    evidence: "Staged dumps/archives, downloaded offensive tools, unfamiliar egress IPs, subnet scans, and internal SSH/SMB/WinRM hops from DMZ."
+    if_found: "Open `data_exfiltration` on staging/new egress, `discovery_scan` / `lateral_movement` on internal moves, and notify DLP/legal if sensitive."
+    if_empty: "If network/egress and staging checks ran healthy with 0 hits, post-exploit impact stayed local to web host."
+  - id: 6
+    name: "Defence Evasion & Synthesis"
+    todo: "Check log clearing, AV tamper, and shadow-copy deletion (`defence_evasion`), then synthesize verdict, rebuild vs clean decision, key rotations, and BLIND map"
+    checks: ["endpoint.defence_evasion", "web_attack.worker_children", "web_attack.config_secrets", "network.admin_out"]
+    evidence: "Anti-forensics events (`ransomware` precursor check), complete compromise chain from exploit -> secrets -> lateral/exfil, and non-BLIND coverage."
+    if_found: "Open `ransomware` immediately on recovery/defense tampering; isolate host after disk capture, rotate keys/creds, and rebuild clean."
+    if_empty: "Only declare host uncompromised when worker execution, file/module checks, and egress checks all returned clean non-BLIND."
+checklist:
+  - "Execution proof: a child of the web worker (w3wp, httpd, nginx, tomcat, php-fpm, node) — an attempt in the access log is not success"
+  - "Payload: a page under the web root or upload path, or a module loaded new into the worker — no file event does NOT clear a fileless shell"
+  - "Orientation in time order after the foothold (whoami, ipconfig, net, tasklist): a person on the box, not a scanner"
+  - "Escalation from the service account (Potato family, token tools, SUID): once SYSTEM or root, rebuild"
+  - "Secrets read: LSASS and hives, and the application's own — web.config, machine key, connection strings; a stolen key outlives patching"
+  - "Every way back in: local accounts and keys, services, tasks, autostart keys, remote tools"
+  - "The database behind it: a shell under the database service, xp_cmdshell or COPY FROM PROGRAM"
+  - "Staging and exit: archives and dumps, then destinations new for the host"
+  - "Discovery and movement out of a web tier that has no business initiating admin sessions"
+  - "Defence evasion: logs cleared, protection disabled, shadow copies deleted"
+tora_hints:
+  - "Did the web worker (`w3wp`/`httpd`/`nginx`/`tomcat`/`php-fpm`/`node`) spawn child processes (`web_attack.worker_children`), drop files (`web_attack.webroot_writes`), or load new modules (`web_attack.server_modules`)?"
+  - "Did post-exploit commands escalate privilege (`web_attack.privilege_escalation`, `endpoint.process_tree`) or dump credentials/application config secrets (`web_attack.config_secrets`)?"
+  - "Did the web tier abuse adjacent databases (`web_attack.database_abuse`, `lateral_movement.service_logons`), plant RMM/persistence, or initiate internal `network.admin_out`?"
+  - "Were files staged (`web_attack.staging`), tools downloaded, defenses cleared (`endpoint.defence_evasion`), or new external destinations contacted?"
+decision_logic: |
+  IF web_attack.worker_children or webroot_writes / server_modules confirms execution AND (privilege_escalation reached SYSTEM/root OR secrets/DB/lateral movement occurred):
+    VERDICT = CONFIRMED_WEB_SERVER_TAKEOVER · capture disk/webroot, isolate host, rotate machine/signing & config keys, FULL REBUILD if SYSTEM/root
+  ELSE IF worker execution or webshell occurred without SYSTEM escalation or external lateral spread (all downstream checks non-BLIND):
+    VERDICT = CONFIRMED_WEB_SHELL_CONTAINED · isolate, rotate app/config secrets, patch & eradicate all secondary persistence
+  ELSE IF only failed HTTP probes occurred with 0 worker_children, 0 webroot writes, 0 server modules (non-BLIND):
+    VERDICT = BENIGN_BLOCKED_ATTEMPT
+  ELSE:
+    VERDICT = HOLD_FOR_REVIEW · verify missing webroot/config-read/EDR telemetry on the box directly before declaring clean
+expected_outcomes:
+  benign:
+    - "Legitimate developer deploy/CMS plugin update authorized under change ticket matching known file paths with 0 shell spawns"
+    - "Blocked web exploit probe producing no worker child processes, no webshells, and no anomalous outbound traffic"
+  malicious:
+    - "`w3wp`/`tomcat`/`nginx` spawns `cmd`/`powershell`/`bash` running `whoami`, installing ScreenConnect/webshell, dumping `web.config`, and probing AD/DB"
+    - "Fileless IIS/Tomcat filter backdoor stealing machineKeys so attacker re-enters even after CVE patching"
+  ambiguous_needs_context:
+    - "Interpreter child process (Python/Node CLI script) launched by an automated CMS/app maintenance plugin lacking baseline documentation"
+common_mistakes:
+  - "Patching the CVE and deleting the `.aspx`/`.jsp` webshell while forgetting the stolen `machineKey`/JWT signing secret or `.env` DB password"
+  - "Trying to disinfect in place after attacker escalated from IIS AppPool/tomcat user to SYSTEM or root — rebuild from known-good"
+  - "Clearing a host because webroot file-create events are empty when a fileless IIS module / servlet filter is loaded in memory"
+escalate_if:
+  - "Worker process spawned interactive commands or elevated to SYSTEM/root (`privilege_escalation` / `process_tree`)"
+  - "Configuration/signing secrets, LSASS, or backend databases (`database_abuse`) were touched or RMM/webshell persistence landed"
+  - "Web server reached internal peers (`network.admin_out`), staged archives (`staging`), or triggered `defence_evasion`"
+time_budget:
+  total_minutes: 45
+  per_check:
+    web_attack.worker_children: 6
+    web_attack.webroot_writes: 5
+    web_attack.server_modules: 5
+    web_attack.privilege_escalation: 5
+    web_attack.config_secrets: 6
+    web_attack.database_abuse: 6
+    web_attack.staging: 6
+    network.admin_out: 6
+branches:
+  - when: {check: endpoint.credential_access, fact: hits, above: 0}
+    open: credential_access
+    why: "Credentials were read on the server: where else were they used?"
+  - when: {check: web_attack.config_secrets, fact: hits, above: 0}
+    open: credential_access
+    why: "The application's own secrets were read: every account and key they hold is in scope."
+  - when: {check: persistence.local_accounts, fact: changes, above: 0}
+    open: persistence
+    why: "An account or a key was planted on the server."
+  - when: {check: endpoint.persistence, fact: hits, above: 0}
+    open: persistence
+    why: "A service, task, autostart key or startup file was written: operators plant several."
+  - when: {check: web_attack.webroot_writes, fact: files, above: 0}
+    open: persistence
+    why: "A server page written under the web root is a web shell (ATT&CK T1505.003): it answers the attacker after every patch, and operators plant more than one."
+  - when: {check: endpoint.remote_tools, fact: tools, above: 0}
+    open: remote_access
+    why: "A remote-access tool runs on the server — the most common backdoor, the one that looks most like IT."
+  - when: {check: network.admin_out, fact: new_peers, above: 0}
+    open: lateral_movement
+    why: "The web tier opened admin-protocol sessions to internal peers new in its baseline."
+  - when: {check: discovery_scan.scan_tool, fact: runs, above: 0}
+    open: discovery_scan
+    why: "A scanner ran on the server, by name or by the shape of its command."
+  - when: {check: web_attack.staging, fact: runs, above: 0}
+    open: data_exfiltration
+    why: "Data was gathered to leave the host — an archive, a dump or a bulk copy after the compromise."
+  - when: {check: web_attack.database_abuse, fact: hits, above: 0}
+    open: credential_access
+    why: "The database ran commands or a shell — its stored credentials and the accounts it holds are next."
+  - when: {check: web_attack.privilege_escalation, fact: commands, above: 0}
+    open: credential_access
+    why: "A command went for SYSTEM or root from a service account — from there the machine's secrets and every logged-on credential are readable."
+  - when: {check: endpoint.process_tree, fact: escalations, above: 0}
+    open: credential_access
+    why: "A process ran as SYSTEM or root under a parent of another account: the account changed, whatever the tool was called."
+  - when: {check: identity.accounts_from_source, fact: most_failures, above: 2, strong: 5}
+    open: credential_access
+    entries: {fact: accounts_failed, kind: user}
+    why: "The web tier's address failed repeatedly as one account, more than five times at high confidence: a guess at the next hop's login. Each account it guessed gets the credential checks."
+  - when: {check: lateral_movement.service_logons, fact: new_targets, above: 0}
+    open: lateral_movement
+    entries: {fact: new_targets, kind: host}
+    why: "The web tier logged on to a database, or opened a database port on a peer, it never used: the hop no admin protocol shows. Each target gets the move's checks."
+  - when: {check: endpoint.defence_evasion, fact: hits, above: 0}
+    open: ransomware
+    why: "Recovery data or a security tool was touched on a compromised server — the step before encryption."
+response_tasks:
+  - id: preserve-web_attack-evidence
+    action: "capture disk/memory image, webroot diff, worker loaded modules, IIS/Tomcat/app logs, and config secrets access history before patching or isolating"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation of forensic disk/module/log evidence"
+    auto_execute: false
+  - id: contain-isolate-block-revoke
+    action: "isolate the host, block the source, revoke the sessions and keys the secrets checks named"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: service
+    service_impact: "the web service is offline while the host is isolated"
+    precautions:
+      - "Arrange a maintenance page or failover first"
+      - "Capture the webroot and the service's logs first"
+    auto_execute: false
+  - id: notify-web_attack-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify service owners, DB/IAM teams (for machine/DB secret rotation), NetOps/WAF, and privacy/legal if staging or DB dumps occurred"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "coordination notice only; aligns failover, secret rotation, and rebuild sign-off"
+    precautions:
+      - "Schedule key/machineKey invalidation notice with active user/session owners before rotation"
+    auto_execute: false
+  - id: eradicate-patch-remove-rotate
+    action: "patch the entry point, remove every persistence found, rotate the signing and machine keys and every credential read"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: service
+    service_impact: "rotating the machine key signs every user out and invalidates every token it issued"
+    precautions:
+      - "Schedule the rotation with the service owner"
+      - "Patch a snapshot first"
+    auto_execute: false
+  - id: verify-web_attack-clean-state
+    action: "verify 0 worker child shells, 0 unauthorized modules/webshells/RMM tools, rotated signing/DB secrets, and clean 48h telemetry"
+    requires_approval: false
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only verification of rebuilt/patched service and secrets"
+    auto_execute: false
+  - id: recover-rebuild-known-good
+    action: "rebuild from known-good rather than clean in place once SYSTEM or root was reached"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: service
+    service_impact: "the service runs from a rebuilt host"
+    precautions:
+      - "Keep a disk image of the compromised host before rebuilding"
+    auto_execute: false
+  - id: lessons-close-exposure
+    action: "close exposure + visibility gap from blind checks, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: service
+    service_impact: "closing an exposure can cut a legitimate integration"
+    precautions:
+      - "Confirm who reaches the service from outside before closing it"
+    auto_execute: false

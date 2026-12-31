@@ -1,0 +1,68 @@
+name: waf_coraza_crowdsec_block_burst
+title: "Repeated OWASP Coraza WAF or CrowdSec IPS blocks from one source IP"
+hypothesis: |
+  A single client triggering repeated Coraza WAF blocks or CrowdSec bouncer
+  decisions is actively probing or attacking exposed web routes before or alongside
+  any deception diversion. Isolating blocked perimeter traffic on a dedicated hunt
+  distinguishes noisy exploit probing from allowed origin requests and lets Blue
+  Team correlate WAF attrition with downstream deception-trap engagement.
+mitre_tactics:    ["TA0001", "TA0043"]
+mitre_techniques: ["T1190", "T1595.002"]
+playbook:         public_service
+schedule:         "*/15 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    coalesce(nullIf(src_uid, ''), src_ip)                      AS client,
+    any(src_uid)                                               AS client_uid,
+    any(src_ip)                                                AS client_ip,
+    groupUniqArray(8)(device_product)                          AS controls,
+    uniqExact(rule_id)                                         AS distinct_triggered_rules,
+    groupUniqArray(12)(rule_id)                                AS triggered_rules,
+    uniqExact(url_path)                                        AS distinct_paths,
+    groupUniqArray(12)(url_path)                               AS paths,
+    count()                                                    AS blocks,
+    {{ provenance }},
+    min(time)                                                  AS first_seen,
+    max(time)                                                  AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND device_product IN ('coraza', 'crowdsec')
+    AND outcome = 'blocked'
+    AND coalesce(nullIf(src_uid, ''), src_ip) IS NOT NULL
+  GROUP BY client
+  HAVING blocks >= 5
+severity_expr: "4 if blocks >= 20 else 3"
+iris:
+  case_title: "Coraza/CrowdSec block burst from {{ client_ip or client }} ({{ blocks }} blocks, {{ tenant_id }})"
+  classification: "Initial Access — repeated perimeter WAF/IPS blocks"
+fixtures:
+  positive:
+    why: "five Coraza WAF blocks from the same source IP within one window"
+    repeat: 5
+    event:
+      class_uid: 4002
+      device_product: "coraza"
+      outcome: "blocked"
+      src_ip: "203.0.113.55"
+      rule_id: "coraza_942100"
+      url_path: "/api/items"
+  negative:
+    - why: "ordinary Nginx web traffic with HTTP 200 is neither Coraza nor CrowdSec"
+      event:
+        class_uid: 4002
+        device_product: "http_access"
+        outcome: "allowed"
+        src_ip: "198.51.100.20"
+        rule_id: "/index.html"
+        url_path: "/index.html"
+    - why: "Coraza request with allowed outcome rather than a block"
+      event:
+        class_uid: 4002
+        device_product: "coraza"
+        outcome: "allowed"
+        src_ip: "198.51.100.21"
+        rule_id: "coraza_http_200"
+        url_path: "/healthz"

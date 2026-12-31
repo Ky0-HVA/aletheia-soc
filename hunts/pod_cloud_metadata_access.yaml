@@ -1,0 +1,85 @@
+name: pod_cloud_metadata_access
+title: "Pod reaching for the cloud-metadata endpoint"
+hypothesis: |
+  A pod resolving or naming the cloud instance-metadata service is how an SSRF
+  or a foothold turns into the node's cloud credentials. Two rows say it: a
+  CoreDNS query line (`k8s-pod-coredns`) for the metadata name or its reverse
+  record, whose origin is the client pod IP inside the line, and an
+  application's own log line naming the metadata address, the shape an SSRF
+  leaves in a proxy's access log, whose origin is that pod's IP. The finding
+  pivots on that IP (`src_ip`); `pods` names the pods for an application line. The
+  literal 169.254.169.254 is never resolved, so a request to the bare IP shows
+  only in the second shape or in a network sensor.
+
+  Cloud SDKs and telemetry resource detectors probe `metadata.google.internal`
+  at start-up, and cloud node agents live in kube-system, so kube-system
+  application lines are left out and an IP already seen doing this in the two
+  weeks before the window is left out. Alibaba's metadata address sits in the
+  100.64/10 range the repo refuses in tracked files (a Tailscale guard), so it
+  is not read here. A pod IP is reused after the pod dies, so that history is
+  only as good as the IP's lifetime. The SOC's own agent and MCP tool pods
+  (kira, vera, tora, ollama, and every pod labelled ai-agent or mcp-tool, the
+  only pods whose stdout the SOC cluster collects) quote what they investigate,
+  so their lines are not read. On the SOC cluster itself a request is read by
+  the Falco rule `Cloud metadata endpoint requested from a container`.
+mitre_tactics:    ["TA0006", "TA0007"]
+mitre_techniques: ["T1552.005"]
+playbook:         container
+schedule:         "40 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    if(rule_id = 'k8s-pod-coredns',
+       extract(rule_description, '\\] \\[?([0-9A-Fa-f.:]+?)\\]?:[0-9]+ '),
+       JSONExtractString(raw, 'kubernetes', 'pod_ip'))  AS src_ip,
+    arrayFilter(p -> p != '/', groupUniqArray(if(rule_id = 'k8s-pod-coredns', '/',
+      concat(JSONExtractString(raw, 'kubernetes', 'pod_namespace'), '/', JSONExtractString(raw, 'kubernetes', 'pod_name'))))) AS pods,
+    anyIf(hostname, rule_id != 'k8s-pod-coredns')        AS hostname,
+    groupUniqArray(if(rule_id = 'k8s-pod-coredns',
+                      extract(rule_description, ' IN ([^ ]+) '),
+                      rule_description))                 AS evidence,
+    count()                                              AS lines,
+    max(rule_id != 'k8s-pod-coredns')                    AS from_application,
+    {{ provenance }},
+    min(time)                                            AS first_seen,
+    max(time)                                            AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND startsWith(rule_id, 'k8s-pod-')
+    -- The SOC's own agent and MCP tool pods quote what they investigate; their lines are words, not
+    -- traffic. Named by container for the agents and by the label the collector selects them on, and only
+    -- in the SOC's own namespace of its own tenant: a container name and a pod label are the workload's to
+    -- choose, so anywhere else a pod named `vera` or labelled `mcp-tool` passed (review 2026-11-12 A6).
+    AND NOT (tenant_id = 'sys' AND JSONExtractString(raw, 'kubernetes', 'pod_namespace') = 'aletheia'
+             AND (rule_id IN ('k8s-pod-kira', 'k8s-pod-vera', 'k8s-pod-tora', 'k8s-pod-ollama')
+                  OR JSONExtractString(raw, 'kubernetes', 'pod_labels', 'component') IN ('ai-agent', 'mcp-tool')))
+    AND (rule_id = 'k8s-pod-coredns' OR JSONExtractString(raw, 'kubernetes', 'pod_namespace') != 'kube-system')
+    AND ( positionCaseInsensitive(rule_description, '169.254.169.254') > 0
+       OR positionCaseInsensitive(rule_description, '254.169.254.169.in-addr.arpa') > 0
+       OR positionCaseInsensitive(rule_description, 'fd00:ec2::254') > 0
+       OR positionCaseInsensitive(rule_description, 'metadata.google.internal') > 0
+       OR positionCaseInsensitive(rule_description, 'instance-data.ec2.internal') > 0 )
+    -- History: the same origin already did this before the window.
+    AND if(rule_id = 'k8s-pod-coredns',
+           extract(rule_description, '\\] \\[?([0-9A-Fa-f.:]+?)\\]?:[0-9]+ '),
+           JSONExtractString(raw, 'kubernetes', 'pod_ip')) NOT IN (
+      SELECT DISTINCT if(rule_id = 'k8s-pod-coredns',
+                         extract(rule_description, '\\] \\[?([0-9A-Fa-f.:]+?)\\]?:[0-9]+ '),
+                         JSONExtractString(raw, 'kubernetes', 'pod_ip'))
+      FROM soc.events_all
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND time BETWEEN now() - INTERVAL 15 DAY AND now() - INTERVAL {{ lookback_days }} DAY
+        AND startsWith(rule_id, 'k8s-pod-')
+        AND ( positionCaseInsensitive(rule_description, '169.254.169.254') > 0
+           OR positionCaseInsensitive(rule_description, '254.169.254.169.in-addr.arpa') > 0
+           OR positionCaseInsensitive(rule_description, 'fd00:ec2::254') > 0
+           OR positionCaseInsensitive(rule_description, 'metadata.google.internal') > 0
+           OR positionCaseInsensitive(rule_description, 'instance-data.ec2.internal') > 0 ))
+  GROUP BY src_ip
+  HAVING lines >= 1 AND src_ip != ''
+severity_expr: "5 if from_application else 4"
+iris:
+  case_title: "Pod reaching for cloud metadata — {{ src_ip }} ({{ tenant_id }})"
+  classification: "Credential access"

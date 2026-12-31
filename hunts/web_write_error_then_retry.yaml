@@ -1,0 +1,44 @@
+name: web_write_error_then_retry
+title: "A write API call refused as invalid, corrected and accepted within a minute — an agent adapting"
+hypothesis: |
+  LLM-driven attack tooling (Unit 42, ARTEX, 2026-11-11) reads the error of a failed request and
+  sends a corrected one moments later: a POST, PUT or PATCH answered 422 (or 400) on a path, then the
+  same method and path from the same address answered 2xx within 60 seconds. A browser user who fixes
+  a form takes longer and the form already validates; an integration that sends a bad payload keeps
+  failing. Reads the web logs' `http_status`, `http_method` and `url_path`.
+mitre_tactics:    ["TA0043"]
+mitre_techniques: ["T1595"]
+playbook:         public_service
+schedule:         "*/30 * * * *"
+lookback_days:    1
+tenants:          ["all"]
+sql: |
+  SELECT
+    src_ip,
+    hostname,
+    http_method,
+    url_path,
+    argMax(http_user_agent, time)                              AS user_agent,
+    countIf(http_status IN (400, 422))                         AS refused,
+    countIf(http_status BETWEEN 200 AND 299)                   AS accepted,
+    minIf(time, http_status IN (400, 422))                     AS first_refused_at,
+    maxIf(time, http_status BETWEEN 200 AND 299)               AS last_accepted_at,
+    {{ provenance }},
+    min(time)                                                  AS first_seen,
+    max(time)                                                  AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND http_method IN ('POST', 'PUT', 'PATCH')
+    AND (http_status IN (400, 422) OR http_status BETWEEN 200 AND 299)
+    AND src_ip IS NOT NULL
+    AND coalesce(url_path, '') != ''
+  GROUP BY src_ip, hostname, http_method, url_path
+  HAVING refused > 0
+     AND accepted > 0
+     AND last_accepted_at > first_refused_at
+     AND dateDiff('second', first_refused_at, last_accepted_at) <= 60
+severity_expr: "3"
+iris:
+  case_title: "Write API corrected after a refusal — {{ src_ip }} on {{ hostname }}{{ url_path }} ({{ tenant_id }})"
+  classification: "Reconnaissance — automated API probing"

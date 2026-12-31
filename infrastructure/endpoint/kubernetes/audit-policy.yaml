@@ -1,0 +1,80 @@
+
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: ["RequestReceived"]
+rules:
+  - level: None
+    users: ["system:kube-scheduler", "system:kube-controller-manager", "system:apiserver"]
+
+  - level: None
+    userGroups: ["system:nodes"]
+    verbs: ["get", "list", "watch"]
+    resources:
+      - group: ""
+        resources: ["nodes", "nodes/status", "pods/status"]
+
+  - level: None
+    resources:
+      - group: "coordination.k8s.io"
+        resources: ["leases"]
+      - group: "discovery.k8s.io"
+        resources: ["endpointslices"]
+      - group: ""
+        resources: ["endpoints", "componentstatuses", "leases"]
+
+  - level: None
+    verbs: ["get", "list", "watch"]
+    resources:
+      - group: ""
+        resources: ["events", "nodes", "nodes/status", "pods/status"]
+      - group: "events.k8s.io"
+        resources: ["events"]
+
+  - level: None
+    nonResourceURLs: ["/healthz*", "/readyz*", "/livez*", "/version", "/metrics", "/openapi*"]
+
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: ["secrets", "configmaps", "serviceaccounts/token"]
+
+  - level: Request
+    verbs: ["create", "update", "patch", "delete"]
+    resources:
+      - group: "rbac.authorization.k8s.io"
+        resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+
+  - level: Request
+    verbs: ["create", "update", "patch"]
+    resources:
+      - group: "admissionregistration.k8s.io"
+        resources:
+          - "mutatingwebhookconfigurations"
+          - "validatingwebhookconfigurations"
+          - "validatingadmissionpolicies"
+          - "validatingadmissionpolicybindings"
+      - group: "certificates.k8s.io"
+        resources: ["certificatesigningrequests", "certificatesigningrequests/approval"]
+      - group: ""
+        resources:
+          - "pods"
+          - "pods/ephemeralcontainers"
+          - "pods/exec"
+          - "pods/attach"
+          - "pods/portforward"
+          - "replicationcontrollers"
+          - "persistentvolumes"
+          - "serviceaccounts"
+      - group: "apps"
+        resources:
+          - "deployments"
+          - "daemonsets"
+          - "statefulsets"
+          - "replicasets"
+          - "deployments/scale"
+          - "statefulsets/scale"
+          - "replicasets/scale"
+      - group: "batch"
+        resources: ["jobs", "cronjobs"]
+
+  - level: Metadata

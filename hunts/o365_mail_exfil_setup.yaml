@@ -1,0 +1,59 @@
+name: o365_mail_exfil_setup
+title: "Microsoft 365 mailbox exfiltration set-up (forwarding / hidden rule)"
+hypothesis: |
+  A mailbox rule, transport rule or mailbox setting was created that forwards,
+  redirects or silently deletes mail — the persistence a business-email-compromise
+  or a Midnight-Blizzard-style tenant intrusion plants to read a victim's mail
+  after the fact. The rule outlives a password reset, so revoking the session does
+  not contain it. Read from `raw.Operation` (only o365 events carry it), and the
+  forwarding / delete indicator from `raw`, since a rule is routine and the action
+  is what makes it an incident.
+mitre_tactics:    ["TA0003", "TA0009"]
+mitre_techniques: ["T1114.003", "T1137.005"]
+playbook:         identity
+schedule:         "*/30 * * * *"
+lookback_days:    7
+tenants:          ["all"]
+sql: |
+  SELECT
+    argMax(user_name, time)                          AS actor,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    JSONExtractString(raw, 'Operation')              AS operation,
+    src_ip,
+    count()                                          AS events,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND JSONExtractString(raw, 'Operation') IN
+        ('New-InboxRule', 'Set-InboxRule', 'Set-Mailbox', 'New-TransportRule',
+         'Add-MailboxPermission', 'Set-TransportRule')
+    AND ( positionCaseInsensitive(raw, 'forward')               > 0
+       OR positionCaseInsensitive(raw, 'redirectto')            > 0
+       OR positionCaseInsensitive(raw, 'forwardingsmtpaddress') > 0
+       OR positionCaseInsensitive(raw, 'deletemessage')         > 0
+       OR positionCaseInsensitive(raw, 'movetofolder')          > 0 )
+  GROUP BY user_key, ifNull(user_key, user_name), operation, src_ip
+  HAVING events >= 1
+severity_expr: "4"
+iris:
+  case_title: "M365 mailbox exfil rule — {{ operation }} by {{ actor }} ({{ tenant_id }})"
+  classification: "Persistence / collection — mailbox forwarding"
+fixtures:
+  positive:
+    why: "an inbox rule that forwards mail out"
+    event:
+      user_name: jane.doe
+      raw:
+        Operation: New-InboxRule
+        Parameters: "ForwardTo: contractor@example.net; StopProcessingRules: True"
+  negative:
+    - why: "an inbox rule that only tidies mail — same operation, no egress"
+      event:
+        user_name: jane.doe
+        raw:
+          Operation: New-InboxRule
+          Parameters: "MarkAsRead: True; ApplyCategory: Newsletters"

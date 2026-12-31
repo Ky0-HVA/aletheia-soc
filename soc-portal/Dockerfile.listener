@@ -1,0 +1,7 @@
+# Build from the repo root using the agents image built from the same revision.
+ARG AGENTS_IMAGE
+FROM ${AGENTS_IMAGE}
+COPY scripts/portal_wire.py scripts/portal_case_contract.py scripts/portal_review_contract.py scripts/portal_case_view.py /app/
+WORKDIR /app
+USER 1000
+ENTRYPOINT ["python", "-m", "iris_mcp.portal_listener"]

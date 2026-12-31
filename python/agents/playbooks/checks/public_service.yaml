@@ -1,0 +1,220 @@
+domain: public_service
+
+checks:
+  - id: public_service.exposure
+    question: Which ports of this machine answered connections from outside the estate, from how many sources, and were they allowed?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    sql: |
+      SELECT dst_port, app_name, outcome, uniqExact(src_ip) AS sources, count() AS connections,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.dst}
+        AND direction = 'inbound'
+        AND class_uid IN (4001, 4002)
+        AND {window}
+      GROUP BY dst_port, app_name, outcome
+      ORDER BY connections DESC
+      LIMIT 50
+    reads:
+      - {fact: ports, take: values, column: dst_port}
+      - {fact: sources, take: sum, column: sources}
+      - {fact: allowed, take: sum, column: connections, where: {outcome: [allowed, success]}}
+    supports: "A service the internet reaches — web, VPN portal, mail, remote desktop — and how wide that door is."
+    refutes: "No inbound connection from outside in the window. Only sources that record connections or requests count."
+    scope_exempt: true
+
+  - id: public_service.service_requests
+    question: Which requests did this service answer around the alert — by status, method and path — and from how many clients?
+    applies_to: [host, ip]
+    role: any
+    needs: [web]
+    sql: |
+      SELECT http_status, http_method, url_path, uniqExact(src_ip) AS clients, count() AS requests,
+             max(bytes_in) AS largest_response, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.dst}
+        AND class_uid IN (2004, 4001, 4002)
+        AND url_path IS NOT NULL
+        AND {window}
+      GROUP BY http_status, http_method, url_path
+      ORDER BY first_seen
+      LIMIT 200
+    reads:
+      - {fact: requests, take: sum, column: requests}
+      - {fact: paths, take: values, column: url_path}
+      - {fact: server_errors, take: sum, column: requests, where: {http_status: [500, 501, 502, 503, 504]}}
+    supports: "A path answered with a 200 or a 500 and an odd response size inside a burst of 4xx — the request that worked after enumeration."
+    refutes: "The service's ordinary traffic. Status and size exist only where the access log records them."
+    stage: TA0001
+    mechanism: initial_access.web_exploit
+    proof_role: precondition
+
+  - id: public_service.source_requests
+    question: What did this client ask the estate's services — by status, method and path — and did a run of refusals end in an answer?
+    applies_to: [ip]
+    role: any
+    needs: [web]
+    sql: |
+      SELECT hostname, http_status, http_method, url_path, count() AS requests, max(bytes_in) AS largest_response,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE src_ip = {entity}
+        AND class_uid IN (2004, 4001, 4002)
+        AND url_path IS NOT NULL
+        AND {window}
+      GROUP BY hostname, http_status, http_method, url_path
+      ORDER BY first_seen
+      LIMIT 200
+    reads:
+      - {fact: refused, take: sum, column: requests, where: {http_status: [400, 401, 403, 404, 405, 406, 409, 410, 414, 429]}}
+      - {fact: answered, take: sum, column: requests, where: {http_status: [200, 201, 202, 204, 206, 301, 302]}}
+      - {fact: server_errors, take: sum, column: requests, where: {http_status: [500, 501, 502, 503, 504]}}
+      - {fact: services, take: values, column: hostname}
+      - {fact: paths, take: values, column: url_path}
+    supports: "Many 4xx across many paths — enumeration — then a 200 or 500 on one of them: exploitation after discovery."
+    refutes: "A handful of ordinary pages. A client behind a shared proxy or CDN edge is many people."
+    stage: TA0001
+    mechanism: initial_access.web_exploit
+    proof_role: precondition
+
+  - id: public_service.injection_requests
+    question: Which requests to or from this machine carried an attack — SQL, path traversal, script, command or template injection, a known exploit path — and which were answered?
+    applies_to: [host, ip]
+    role: any
+    needs: [web]
+    sql: |
+      SELECT src_ip, hostname, http_status, http_method, url_path, any(url_query) AS query, count() AS requests,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE ({entity.src} OR {entity.dst})
+        AND class_uid IN (2004, 4001, 4002)
+        AND url_path IS NOT NULL
+        AND {window}
+        AND (url_path ILIKE {list:web_injection.marker} OR url_query ILIKE {list:web_injection.marker}
+          OR raw ILIKE {list:web_injection.marker})
+      GROUP BY src_ip, hostname, http_status, http_method, url_path
+      ORDER BY first_seen
+      LIMIT 200
+    reads:
+      - {fact: hits, take: sum, column: requests}
+      - {fact: answered, take: sum, column: requests, where: {http_status: [200, 201, 202, 204, 206, 500]}}
+      - {fact: sources, take: values, column: src_ip}
+    supports: "An attack request the server answered with a 200 or a 500 — the attempt may have worked; the host's own records say whether code ran (web_attack)."
+    refutes: "Every attempt refused or blocked. A 4xx burst alone is the internet's background noise."
+    stage: TA0001
+    mechanism: initial_access.web_exploit
+    proof_role: precondition
+    bears: {reading: malicious, fact: answered, weight_tier: E2, mechanism: answered_web_injection}
+
+  - id: public_service.scanner_agents
+    question: Did this client announce a scanner or a script in its User-Agent, and how many requests did it send?
+    applies_to: [ip]
+    role: any
+    needs: [web]
+    sql: |
+      SELECT http_user_agent, uniqExact(url_path) AS paths, count() AS requests,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE src_ip = {entity}
+        AND class_uid IN (2004, 4001, 4002)
+        AND url_path IS NOT NULL
+        AND {window}
+        AND http_user_agent ILIKE {list:web_scanners.marker}
+      GROUP BY http_user_agent
+      ORDER BY requests DESC
+      LIMIT 50
+    reads:
+      - {fact: agents, take: values, column: http_user_agent}
+      - {fact: requests, take: sum, column: requests}
+    supports: "A named scanner or a scripted client walking the site — reconnaissance, or the exploit's own tool."
+    refutes: "Ordinary browsers. A User-Agent is the client's claim: its absence proves nothing."
+    stage: TA0043
+    mechanism: recon.web_scanner
+    proof_role: precondition
+
+  - id: public_service.waf_verdicts
+    question: What did the WAF or edge decide on this client's or this service's requests — blocked or allowed, under which signature?
+    applies_to: [host, ip]
+    role: any
+    needs: [web]
+    sql: |
+      SELECT outcome, rule_id, any(rule_description) AS signature, http_status, count() AS requests,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE ({entity.src} OR {entity.dst})
+        AND class_uid IN (2004, 4001, 4002)
+        AND url_path IS NOT NULL
+        AND outcome IN ('blocked', 'allowed')
+        AND {window}
+      GROUP BY outcome, rule_id, http_status
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: blocked, take: sum, column: requests, where: {outcome: [blocked]}}
+      - {fact: allowed, take: sum, column: requests, where: {outcome: [allowed]}}
+      - {fact: signatures, take: values, column: signature}
+    supports: "The same client blocked on one signature and allowed on a neighbouring request — the bypass that reached the origin."
+    refutes: "Everything blocked at the edge, and no origin record of the same request."
+    stage: TA0001
+    mechanism: initial_access.web_exploit
+    proof_role: precondition
+
+  - id: public_service.appliance_admin
+    question: Was an internet-facing appliance's configuration or account list changed by this account, from this address, or on this appliance — and from where?
+    applies_to: [user, ip, host]
+    role: any
+    needs: [vpn]
+    sql: |
+      SELECT hostname, rule_id, src_ip, outcome, any(rule_description) AS what, count() AS changes,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND (rule_id LIKE 'edge-%config%' OR rule_id LIKE 'edge-%account%')
+        AND {window}
+      GROUP BY hostname, rule_id, src_ip, outcome
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: changes, take: sum, column: changes}
+      - {fact: kinds, take: values, column: rule_id}
+      - {fact: sources, take: values, column: src_ip}
+      - {fact: appliances, take: values, column: hostname}
+    supports: "A listener, a policy or an administrator added on the appliance from an address outside the estate — a pre-auth exploit being operated."
+    refutes: "A change from the estate's own management network inside a change window. Only appliances that log their management plane count."
+    stage: TA0001
+    mechanism: initial_access.appliance_admin
+    proof_role: precondition
+
+  - id: public_service.application_errors
+    question: Did the web application on this server log errors or unexpected exceptions in the window — in which process and component, with which messages, under which request correlation ids?
+    applies_to: [host]
+    role: any
+    needs: [app_log]
+    sql: |
+      SELECT correlation_uid, process_name, app_name, groupUniqArray(rule_id) AS levels,
+             groupUniqArray(rule_description) AS messages, any(raw) AS record, count() AS entries,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND rule_id LIKE 'uls-%'
+        AND severity_id >= 3
+        AND {window}
+      GROUP BY correlation_uid, process_name, app_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: errors, take: sum, column: entries}
+      - {fact: requests, take: values, column: correlation_uid}
+      - {fact: processes, take: values, column: process_name}
+      - {fact: components, take: values, column: app_name}
+      - {fact: worker_errors, take: sum, column: entries, where: {process_name: [w3wp.exe]}}
+      - {fact: tags, take: json, column: record, path: [EventID]}
+      - {fact: categories, take: json, column: record, path: [Category]}
+    supports: "The web worker failing on a request at the time of the attack — a deserialisation, view-state or type-loading exception is the exploit reaching code, which the access log shows only as a 500; its correlation id is every ULS line of that request."
+    refutes: "No error from the application in the window. A farm logs Unexpected entries every day (timer jobs, search, sessions): weigh a message against the server's other days."
+    stage: TA0001
+    mechanism: initial_access.web_exploit
+    proof_role: effect
+    bears: {reading: malicious, fact: worker_errors, weight_tier: E2, mechanism: web_worker_exploit_exception}

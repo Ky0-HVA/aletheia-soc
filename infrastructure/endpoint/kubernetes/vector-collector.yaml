@@ -1,0 +1,182 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aletheia-telemetry
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vector
+  namespace: aletheia-telemetry
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: aletheia-telemetry-vector
+rules:
+  - apiGroups: [""]
+    resources: [pods, namespaces, nodes]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: aletheia-telemetry-vector
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: aletheia-telemetry-vector
+subjects:
+  - kind: ServiceAccount
+    name: vector
+    namespace: aletheia-telemetry
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vector-config
+  namespace: aletheia-telemetry
+data:
+  vector.yaml: |
+    data_dir: /var/lib/vector
+    sources:
+      audit:
+        type: file
+        include:
+          - /var/log/kubernetes/audit/audit.log
+          - /var/log/kubernetes/audit/audit-*.log
+          - /var/log/k3s/audit.log
+          - /var/log/k3s/audit-*.log
+        read_from: beginning
+        fingerprint: { strategy: device_and_inode }
+        max_line_bytes: 1048576
+      pods:
+        type: kubernetes_logs
+        self_node_name: ${VECTOR_SELF_NODE_NAME}
+        extra_label_selector: app!=aletheia-vector
+        glob_minimum_cooldown_ms: 2000
+        max_line_bytes: 1048576
+      node:
+        type: file
+        include:
+          - /var/log/auth.log
+          - /var/log/secure
+          - /var/log/kern.log
+        read_from: beginning
+        fingerprint: { strategy: device_and_inode }
+    transforms:
+      audit_json:
+        type: remap
+        inputs: [audit]
+        drop_on_error: true
+        reroute_dropped: true
+        source: |
+          . = object!(parse_json!(string!(.message), max_depth: 24))
+          del(.vendor)
+          ."X-Aletheia-Vendor" = "k8s_audit"
+      pod_json:
+        type: remap
+        inputs: [pods]
+        source: |
+          original = .
+          parsed, err = parse_json(string(.message) ?? "", max_depth: 24)
+          if err == null && is_object(parsed) && exists(parsed.rule) && exists(parsed.priority) && exists(parsed.output_fields) {
+            . = object!(parsed)
+            .kubernetes = original.kubernetes
+            del(.vendor)
+            ."X-Aletheia-Vendor" = "falco"
+          } else {
+            ."X-Aletheia-Vendor" = "k8s_pod"
+            .hostname = .kubernetes.pod_node_name
+            .namespace = .kubernetes.pod_namespace
+            .container = .kubernetes.container_name
+          }
+      node_json:
+        type: remap
+        inputs: [node]
+        source: |
+          parsed, err = parse_syslog(string(.message) ?? "")
+          if err == null {
+            .timestamp = parsed.timestamp
+            .hostname = parsed.hostname
+            .appname = parsed.appname
+            .message = parsed.message
+          }
+          ."X-Aletheia-Vendor" = "os_linux"
+    sinks:
+      intake:
+        type: http
+        inputs: [audit_json, pod_json, node_json]
+        uri: https://${INTAKE_HOST}:30443/ingest
+        method: post
+        encoding: { codec: json }
+        framing: { method: newline_delimited }
+        compression: none
+        auth:
+          strategy: bearer
+          token: "${INTAKE_TOKEN}"
+        tls:
+          ca_file: /tls/ca.crt
+          verify_certificate: true
+          verify_hostname: true
+        request: { timeout_secs: 180 }
+        retry_strategy: { type: all }
+        buffer: { type: disk, max_size: 1073741824, when_full: block }
+        batch: { max_events: 100, timeout_secs: 1 }
+      malformed:
+        type: file
+        inputs: [audit_json.dropped]
+        path: /var/lib/vector/malformed-%Y-%m-%d.ndjson
+        encoding: { codec: json }
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vector
+  namespace: aletheia-telemetry
+spec:
+  selector:
+    matchLabels: { app: aletheia-vector }
+  template:
+    metadata:
+      labels:
+        app: aletheia-vector
+        vector.dev/exclude: "true"
+    spec:
+      serviceAccountName: vector
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: vector
+          image: timberio/vector:0.58.0-debian
+          args: [--config, /etc/vector/vector.yaml]
+          env:
+            - name: VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION
+              value: "true"
+            - name: VECTOR_SELF_NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            - name: INTAKE_HOST
+              valueFrom: { secretKeyRef: { name: aletheia-intake, key: intake-host } }
+            - name: INTAKE_TOKEN
+              valueFrom: { secretKeyRef: { name: aletheia-intake, key: token } }
+          securityContext:
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 150m, memory: 256Mi }
+            limits:   { cpu: "1",  memory: 512Mi }
+          volumeMounts:
+            - { name: config, mountPath: /etc/vector, readOnly: true }
+            - { name: logs,   mountPath: /var/log,    readOnly: true }
+            - { name: data,   mountPath: /var/lib/vector }
+            - { name: tls,    mountPath: /tls,        readOnly: true }
+      volumes:
+        - { name: config, configMap: { name: vector-config } }
+        - { name: logs,   hostPath: { path: /var/log, type: Directory } }
+        - { name: data,   hostPath: { path: /var/lib/aletheia-vector, type: DirectoryOrCreate } }
+        - name: tls
+          secret:
+            secretName: aletheia-intake
+            defaultMode: 256
+            items:
+              - { key: ca.crt, path: ca.crt }

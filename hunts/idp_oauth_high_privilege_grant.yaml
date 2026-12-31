@@ -1,0 +1,63 @@
+name: idp_oauth_high_privilege_grant
+title: "OAuth application granted high-privilege access (illicit consent)"
+hypothesis: |
+  An OAuth application was granted a high-privilege scope — mailbox read, full
+  directory read, offline access, application-level mail access. Consenting a
+  rogue or attacker-controlled app to read mail is how Midnight Blizzard and the
+  Storm-0558-adjacent intrusions persisted in cloud tenants WITHOUT a password:
+  the token outlives any credential reset, so revoking a session does not contain
+  it. The grant itself is a routine event; the sensitive scope is what makes it an
+  incident, so the scope is the filter.
+mitre_tactics:    ["TA0003", "TA0006"]
+mitre_techniques: ["T1098.003", "T1528"]
+playbook:         identity
+schedule:         "*/30 * * * *"
+lookback_days:    7
+tenants:          ["all"]
+sql: |
+  SELECT
+    argMax(user_name, time)                          AS actor,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    JSONExtractString(raw, 'eventType')              AS event_type,
+    JSONExtractString(arrayElement(JSONExtractArrayRaw(coalesce(raw, ''), 'target'), 1), 'displayName') AS app_name,
+    src_ip,
+    count()                                          AS grants,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 3002
+    AND JSONExtractString(raw, 'eventType') IN
+        ('app.oauth2.token.grant', 'app.oauth2.client.credentials.grant',
+         'app.oauth2.as.consent.grant', 'application.user_membership.add')
+    AND ( positionCaseInsensitive(raw, 'mail.read')        > 0
+       OR positionCaseInsensitive(raw, 'mail.readwrite')   > 0
+       OR positionCaseInsensitive(raw, 'ews.accessasuser') > 0
+       OR positionCaseInsensitive(raw, 'full_access_as_app') > 0
+       OR positionCaseInsensitive(raw, 'files.read.all')   > 0
+       OR positionCaseInsensitive(raw, 'directory.read.all') > 0
+       OR positionCaseInsensitive(raw, 'offline_access')   > 0 )
+  GROUP BY user_key, ifNull(user_key, user_name), event_type, app_name, src_ip
+  HAVING grants >= 1
+severity_expr: "5"
+iris:
+  case_title: "OAuth high-privilege grant — {{ app_name }} ({{ tenant_id }})"
+  classification: "Persistence — illicit OAuth consent"
+fixtures:
+  positive:
+    why: "consent granted to an app asking for mailbox read plus a refresh token"
+    event:
+      user_name: jane.doe
+      raw:
+        eventType: app.oauth2.as.consent.grant
+        scopes: "openid profile mail.read offline_access"
+  negative:
+    - why: "sign-in scopes only — the consent every benign app asks for"
+      event:
+        user_name: jane.doe
+        raw:
+          eventType: app.oauth2.as.consent.grant
+          scopes: "openid profile email"

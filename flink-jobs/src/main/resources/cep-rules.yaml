@@ -1,0 +1,482 @@
+rules:
+  - name: SSH_BRUTE_FORCE_SUCCESS
+    severity: 5
+    status: stable
+    mitre: [T1110.001]
+    key_by: [tenant_id, src_or_host_user]
+    steps:
+      - as: fails
+        times_or_more: 5
+        where:
+          rule_id_prefix: "auth-fail"
+      - as: success
+        within_seconds: 90
+        where:
+          rule_id_prefix: "auth-success"
+
+  - name: K8S_PRIVESC_CHAIN
+    severity: 5
+    status: stable
+    mitre: [T1078, T1548]
+    key_by: [tenant_id, user_key]
+    steps:
+      - as: grant
+        where:
+          all_of:
+            - any_of:
+                - { rule_id_prefix: "create:rolebinding" }
+                - { rule_id_prefix: "update:rolebinding" }
+                - { rule_id_prefix: "patch:rolebinding" }
+                - { rule_id_prefix: "create:clusterrolebinding" }
+                - { rule_id_prefix: "update:clusterrolebinding" }
+                - { rule_id_prefix: "patch:clusterrolebinding" }
+            - { field_not_in: { field: outcome, values: ["failure", "denied", "blocked"] } }
+      - as: exec
+        within_seconds: 300
+        where:
+          all_of:
+            - any_of:
+                - { rule_id_prefix: "create:pods/exec" }
+                - { rule_id_prefix: "get:pods/exec" }
+            - { field_not_in: { field: outcome, values: ["failure", "denied", "blocked"] } }
+            - { field_equals_prior: { field: user_key, step: grant } }
+            - { actor_in_prior_k8s_subjects: { step: grant } }
+
+  - name: CLOUDTRAIL_ROOT_API_KEY
+    severity: 5
+    status: stable
+    mitre: [T1078.004]
+    key_by: [tenant_id, user_name]
+    steps:
+      - as: rootapi
+        where:
+          all_of:
+            - { class_uid_equals: 6003 }
+            - { user_name_equals: "root" }
+            - { raw_equals: { path: aletheia.product, value: cloudtrail } }
+
+  - name: RAPID_HIGH_SEV_BURST
+    severity: 4
+    status: stable
+    mitre: []
+    key_by: [tenant_id, src_ip]
+    steps:
+      - as: hits
+        times_or_more: 3
+        within_seconds: 120
+        where:
+          severity_id_gte: 4
+          field_not_empty: src_ip
+
+  - name: SUSPICIOUS_PROCESS_CHAIN
+    severity: 4
+    status: stable
+    mitre: [T1059, T1204.002]
+    key_by: [tenant_id, hostname, session_id]
+    steps:
+      - as: parent
+        where:
+          all_of:
+            - { class_uid_equals: 1007 }
+            - { field_not_empty: process_pid }
+            - { field_in: { field: process_name, values:
+                [winword.exe, excel.exe, powerpnt.exe, outlook.exe, onenote.exe,
+                 chrome.exe, msedge.exe, firefox.exe, acrobat.exe, acrord32.exe] } }
+      - as: child
+        within_seconds: 120
+        where:
+          all_of:
+            - { class_uid_equals: 1007 }
+            - { field_in: { field: process_name, values:
+                [powershell.exe, pwsh.exe, cmd.exe, wscript.exe, cscript.exe,
+                 mshta.exe, rundll32.exe, regsvr32.exe, bash, sh, python.exe] } }
+            - { field_equals_prior_field: { field: parent_pid, prior_field: process_pid, step: parent } }
+
+  - name: SERVICE_SPAWNS_SHELL
+    severity: 5
+    status: stable
+    mitre: [T1505.003, T1190, T1059, T1059.001]
+    key_by: [tenant_id, hostname]
+    steps:
+      - as: shell
+        where:
+          all_of:
+            - { class_uid_equals: 1007 }
+            - any_of:
+                - { field_in: { field: parent_process_name, values:
+                    [w3wp.exe, sqlservr.exe, umworkerprocess.exe, msexchangetransport.exe,
+                     spoolsv.exe, wsmprovhost.exe, winrshost.exe, wmiprvse.exe,
+                     tomcat.exe, tomcat8.exe, tomcat9.exe, tomcat10.exe, tomcat11.exe,
+                     java.exe, jenkins.exe, mysqld.exe, postgres.exe,
+                     httpd, httpd.exe, apache2, nginx, nginx.exe, java,
+                     php-fpm, php-cgi, php-cgi.exe, mysqld, postgres] } }
+                - { field_regex: { field: parent_process_name, pattern: '^php-(fpm|cgi)[0-9.]+$' } }
+                - all_of:
+                    - { field_in: { field: parent_process_name, values:
+                        [node, node.exe, nodejs, gunicorn, uwsgi] } }
+                    - { field_regex: { field: cmd_line, pattern: '(?i)(^|-l?c\s+["\x27]?|/c\s+["\x27]?|[;|&]\s*)([a-z]:)?([/\\][^\s"\x27]*[/\\])?(whoami|id(\s+-a)?|net1?(\.exe)?["\x27]?\s+(user|group|localgroup)|nltest|cat\s+/etc/(passwd|shadow))(\.exe)?(\s+/\S+)*\s*([0-9]?>|["\x27;|&]|$)|(curl|wget)\s([^;|&]*(\s|//))?[0-9]{1,3}(\.[0-9]{1,3}){3}[:/][^;|&]*(\|\s*(sudo\s+)?((ba|da|z)?sh\b|(python[0-9.]*|perl)(\s+-\s|(\s+-)?\s*([0-9]?>|["\x27;|&]|$)))|(;|&&)\s*(sudo\s+)?chmod\s)|base64\s+(-d|-di|--decode)\b[^;&]*\|\s*(ba|da|z)?sh\b|\{echo,[a-z0-9+/=]+\}\|\{base64,(-d|--decode)\}|>&\s*/dev/(tcp|udp)/|certutil(\.exe)?["\x27]?\s[^;|&]*urlcache|(iex|invoke-expression)\b.*downloadstring' } }
+            - { field_not_regex: { field: cmd_line, pattern: '(?i)^(/bin/)?sh\s+-c\s+["\x27]?(/usr/s?bin/|/usr/lib/)?(sendmail|msmtp)\s+-t(\s+-i)?(\s+-f\s*[a-z0-9.+@=_-]+)?["\x27]?\s*$' } }
+            - { field_in: { field: process_name, values:
+                [powershell.exe, pwsh.exe, cmd.exe, wscript.exe, cscript.exe,
+                 mshta.exe, rundll32.exe, regsvr32.exe, certutil.exe, bitsadmin.exe,
+                 bash, sh, dash, python.exe, python3, perl] } }
+
+  - name: RAPID_PROCESS_SPAWN_BURST
+    severity: 3
+    status: stable
+    mitre: [T1059]
+    key_by: [tenant_id, host_or_src]
+    steps:
+      - as: spawns
+        times_or_more: 30
+        within_seconds: 20
+        where:
+          all_of:
+            - { class_uid_equals: 1007 }
+            - { field_not_empty: process_pid }
+
+  - name: LATERAL_SMB
+    severity: 4
+    status: stable
+    mitre: [T1021.002]
+    key_by: [tenant_id, src_or_host]
+    steps:
+      - as: sweep
+        times_or_more: 5
+        distinct: [hostname]
+        within_seconds: 120
+        where:
+          rule_id_prefix: "smb-session"
+
+  - name: MFA_FATIGUE
+    severity: 4
+    status: stable
+    mitre: [T1621]
+    key_by: [tenant_id, user_name]
+    keep_empty_key: false
+    steps:
+      - as: pushes
+        times_or_more: 5
+        within_seconds: 300
+        where:
+          rule_id_prefix: "mfa-push-denied"
+
+  - name: VPN_IMPOSSIBLE_TRAVEL
+    severity: 4
+    status: stable
+    mitre: [T1078]
+    key_by: [tenant_id, user_name]
+    keep_empty_key: false
+    steps:
+      - as: first
+        where:
+          rule_id_prefix: "auth-success-vpn"
+      - as: second
+        within_seconds: 3600
+        where:
+          all_of:
+            - { rule_id_prefix: "auth-success-vpn" }
+            - { field_not_equals_prior: { field: "geo.country", step: first } }
+
+  - name: UNMANAGED_DEVICE_ACCESS
+    severity: 3
+    status: deprecated
+    mitre: [T1078]
+    key_by: [tenant_id, user_name]
+    steps:
+      - as: access
+        where:
+          all_of:
+            - { rule_id_prefix: "auth-success" }
+            - { device_managed_is: false }
+
+
+  - name: AGENT_SHELL_THEN_RECON
+    severity: 5
+    status: stable
+    mitre: [T1059, T1046]
+    key_by: [tenant_id, output_fields.k8s.pod.name]
+    keep_empty_key: false
+    steps:
+      - as: shell
+        where:
+          all_of:
+            - rule_id_equals: Process spawned inside an AI agent container
+      - as: recon
+        within_seconds: 120
+        where:
+          any_of:
+            - rule_id_equals: Recon or pivot tool executed in a container
+            - rule_id_equals: Shell spawned in a container
+
+  - name: AGENT_MASS_READ
+    severity: 4
+    status: deprecated
+    mitre: [T1213]
+    key_by: [tenant_id, user_name]
+    steps:
+      - as: reads
+        times_or_more: 40
+        within_seconds: 120
+        where:
+          all_of:
+            - class_uid_equals: 6003
+            - user_name_in: [agent_reader]
+
+  - name: AGENT_COVERS_TRACKS
+    severity: 5
+    status: deprecated
+    mitre: [T1070]
+    key_by: [tenant_id, user_name]
+    steps:
+      - as: read_burst
+        times_or_more: 10
+        where:
+          all_of:
+            - class_uid_equals: 6003
+            - user_name_in: [agent_reader]
+      - as: destroy
+        within_seconds: 600
+        where:
+          any_of:
+            - rule_id_prefix: k8s.delete
+            - rule_id_equals: Sensitive file opened for reading
+            - rule_id_equals: Binary written into a container path
+
+  - name: CREDENTIAL_HOST_SWEEP_THEN_SUCCESS
+    severity: 5
+    status: stable
+    mitre: [T1078, T1110.003]
+    key_by: [tenant_id, user_key]
+    steps:
+      - as: probe_a
+        where:
+          all_of:
+            - { rule_id_prefix: "auth-fail" }
+            - { field_not_empty: target_endpoint }
+      - as: probe_b
+        where:
+          all_of:
+            - { rule_id_prefix: "auth-fail" }
+            - { field_not_empty: target_endpoint }
+            - { field_not_in_prior: { field: target_endpoint, step: probe_a } }
+      - as: probe_c
+        where:
+          all_of:
+            - { rule_id_prefix: "auth-fail" }
+            - { field_not_empty: target_endpoint }
+            - { field_not_in_prior: { field: target_endpoint, step: probe_a } }
+            - { field_not_in_prior: { field: target_endpoint, step: probe_b } }
+      - as: success
+        within_seconds: 600
+        where:
+          all_of:
+            - { rule_id_prefix: "auth-success" }
+            - { field_not_empty: target_endpoint }
+            - { field_not_in_prior: { field: target_endpoint, step: probe_a } }
+            - { field_not_in_prior: { field: target_endpoint, step: probe_b } }
+            - { field_not_in_prior: { field: target_endpoint, step: probe_c } }
+
+  - name: DISTRIBUTED_BRUTE_FORCE_SUCCESS
+    severity: 5
+    status: stable
+    mitre: [T1110.003, T1110.004]
+    key_by: [tenant_id, user_key]
+    steps:
+      - as: fail_1
+        where:
+          all_of:
+            - { rule_id_prefix: "auth-fail" }
+            - { field_not_empty: src_ip }
+      - as: fail_2
+        where:
+          all_of:
+            - { rule_id_prefix: "auth-fail" }
+            - { field_not_empty: src_ip }
+            - { field_not_in_prior: { field: src_ip, step: fail_1 } }
+      - as: fail_3
+        where:
+          all_of:
+            - { rule_id_prefix: "auth-fail" }
+            - { field_not_empty: src_ip }
+            - { field_not_in_prior: { field: src_ip, step: fail_1 } }
+            - { field_not_in_prior: { field: src_ip, step: fail_2 } }
+      - as: success
+        within_seconds: 900
+        where:
+          all_of:
+            - { rule_id_prefix: "auth-success" }
+            - { field_not_empty: src_ip }
+            - any_of:
+                - { field_in_prior: { field: src_ip, step: fail_1 } }
+                - { field_in_prior: { field: src_ip, step: fail_2 } }
+                - { field_in_prior: { field: src_ip, step: fail_3 } }
+
+  - name: LATERAL_SERVER_TO_SERVER_HOP
+    severity: 5
+    status: stable
+    mitre: [T1021]
+    key_by: [tenant_id, user_key]
+    steps:
+      - as: hop_a
+        where:
+          all_of:
+            - { rule_id_prefix: "auth-success" }
+            - { field_not_empty: hostname }
+            - { field_not_empty: src_ip }
+      - as: hop_b
+        within_seconds: 600
+        where:
+          all_of:
+            - any_of:
+                - { rule_id_prefix: "auth-success" }
+                - { rule_id_prefix: "smb-session" }
+            - { field_not_empty: hostname }
+            - { field_not_empty: src_ip }
+            - { field_not_equals_prior: { field: hostname, step: hop_a } }
+            - { field_not_equals_prior: { field: src_ip, step: hop_a } }
+            - { field_equals_prior_field: { field: src_hostname, prior_field: hostname, step: hop_a } }
+
+  - name: INDIRECT_SERVICE_OR_TASK_EXECUTION
+    severity: 3
+    status: stable
+    mitre: [T1053.005, T1543.003, T1047]
+    key_by: [tenant_id, hostname]
+    steps:
+      - as: staging
+        where:
+          any_of:
+            - { rule_id_prefix: "win_eid_4697" }
+            - { rule_id_prefix: "win_eid_4698" }
+            - { rule_id_prefix: "win_eid_7045" }
+            - all_of:
+                - { class_uid_equals: 1007 }
+                - { field_in: { field: process_name, values: [sc.exe, schtasks.exe, wmic.exe, at.exe] } }
+                - { field_regex: { field: cmd_line, pattern: "(?i)(?:\\bsc(?:\\.exe)?[\"']?\\s+(?:create|config)\\b|\\bschtasks(?:\\.exe)?[\"']?\\s+/create\\b|\\bwmic(?:\\.exe)?[\"']?\\s+.*process\\s+call\\s+create\\b|\\bat(?:\\.exe)?[\"']?\\s+(?:\\\\\\\\\\S+\\s+)?\\d{1,2}:\\d{2})" } }
+      - as: exec
+        within_seconds: 300
+        where:
+          all_of:
+            - { class_uid_equals: 1007 }
+            - { field_in: { field: parent_process_name, values: [services.exe, svchost.exe, taskeng.exe, taskhostw.exe, wmiprvse.exe] } }
+            - { field_in: { field: process_name, values: [powershell.exe, pwsh.exe, cmd.exe, wscript.exe, cscript.exe, mshta.exe, rundll32.exe, regsvr32.exe, certutil.exe] } }
+
+  - name: CREDENTIAL_ACCESS_THEN_LATERAL
+    severity: 3
+    status: stable
+    mitre: [T1003, T1021]
+    key_by: [tenant_id, user_key]
+    steps:
+      - as: cred_access
+        where:
+          any_of:
+            - all_of:
+                - { class_uid_equals: 1007 }
+                - { field_in: { field: process_name, values: [procdump.exe, procdump64.exe, mimikatz.exe, rubeus.exe, nanodump.exe] } }
+            - all_of:
+                - { class_uid_equals: 1007 }
+                - { field_regex: { field: cmd_line, pattern: "(?i)(lsass|comsvcs\\.dll|sekurlsa|ntds\\.dit|save\\s+hklm\\\\sam)" } }
+      - as: lateral
+        within_seconds: 900
+        where:
+          all_of:
+            - any_of:
+                - { rule_id_prefix: "smb-session" }
+                - { rule_id_prefix: "auth-success" }
+            - { field_not_equals_prior: { field: hostname, step: cred_access } }
+
+  - name: MFA_FATIGUE_THEN_SUCCESS
+    severity: 5
+    status: stable
+    mitre: [T1621, T1078]
+    key_by: [tenant_id, user_key]
+    steps:
+      - as: mfa_denies
+        times_or_more: 3
+        where:
+          rule_id_prefix: "mfa-push-denied"
+      - as: accepted
+        within_seconds: 600
+        where:
+          any_of:
+            - { rule_id_prefix: "mfa-push-approved" }
+            - { rule_id_prefix: "auth-success-idp" }
+
+  - name: DEFENSE_EVASION_THEN_EXECUTION
+    severity: 5
+    status: stable
+    mitre: [T1070, T1562, T1059]
+    key_by: [tenant_id, hostname]
+    steps:
+      - as: evade
+        where:
+          all_of:
+            - { class_uid_equals: 1007 }
+            - { field_regex: { field: cmd_line, pattern: "(?i)(wevtutil(\\.exe)?\"?\\s+(cl|clear-log)|auditpol\\s+/clear|set-mppreference\\s+.*disablerealtimemonitoring|auditctl\\s+-D|systemctl\\s+(stop|disable)\\s+(auditd|wazuh|falco))" } }
+      - as: payload
+        within_seconds: 600
+        where:
+          all_of:
+            - { class_uid_equals: 1007 }
+            - { field_in: { field: process_name, values: [powershell.exe, pwsh.exe, cmd.exe, wscript.exe, cscript.exe, mshta.exe, rundll32.exe, certutil.exe, bash, sh, python3] } }
+
+  - name: CLOUD_CALLS_REFUSED_BURST
+    severity: 4
+    status: stable
+    mitre: [T1580]
+    key_by: [tenant_id, src_or_host_user]
+    steps:
+      - as: refused
+        times_or_more: 15
+        distinct: [rule_id, cloud_object, cloud_caller]
+        within_seconds: 900
+        where:
+          all_of:
+            - { class_uid_equals: 6003 }
+            - { field_in: { field: device_product, values: [cloudtrail, azure_activity, azure_key_vault] } }
+            - { severity_id_gte: 3 }
+            - { field_equals: { field: outcome, value: failure } }
+            - any_of:
+                - { field_not_empty: src_ip }
+                - { field_in: { field: device_product, values: [azure_activity, azure_key_vault] } }
+
+  - name: CLOUD_VAULTS_REFUSED_SWEEP
+    severity: 4
+    status: stable
+    mitre: [T1555.006]
+    key_by: [tenant_id, cloud_caller]
+    steps:
+      - as: refused
+        times_or_more: 3
+        distinct: [dst_hostname]
+        within_seconds: 1800
+        where:
+          all_of:
+            - { class_uid_equals: 6003 }
+            - { field_in: { field: device_product, values: [azure_key_vault] } }
+            - { severity_id_gte: 3 }
+            - { field_equals: { field: outcome, value: failure } }
+
+  - name: CLOUD_REMOTE_COMMAND_BURST
+    severity: 4
+    status: stable
+    mitre: [T1651]
+    key_by: [tenant_id, cloud_caller]
+    steps:
+      - as: commands
+        times_or_more: 5
+        within_seconds: 600
+        where:
+          all_of:
+            - { class_uid_equals: 6003 }
+            - { field_in: { field: device_product, values: [cloudtrail, azure_activity] } }
+            - { field_equals: { field: outcome, value: success } }
+            - any_of:
+                - { field_not_empty: src_ip }
+                - { field_equals: { field: device_product, value: azure_activity } }
+            - any_of:
+                - { rule_id_in: [SendCommand, ExecuteCommand] }
+                - all_of:
+                    - { rule_id_equals: StartSession }
+                    - { raw_equals: { path: eventSource, value: ssm.amazonaws.com } }
+                - { field_regex: { field: rule_id, pattern: "^azure-microsoft\\.[a-z]+/.*/runcommands?/(action|write)$" } }

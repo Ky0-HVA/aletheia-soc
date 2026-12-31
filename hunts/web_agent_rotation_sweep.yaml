@@ -1,0 +1,108 @@
+name: web_agent_rotation_sweep
+title: "One web client changed User-Agent again and again while sweeping many paths"
+hypothesis: |
+  A scanner or an agent framework that wants to look like many visitors changes its User-Agent as it
+  walks a site. One client then shows, on one server and in one 5-minute bucket, more than 50
+  requests, more than 3 distinct User-Agents and more than 20 distinct paths. One browser keeps one
+  agent string, and a tool that keeps one is what `web_automated_recon`
+  reads, by the name it gives.
+
+  Reads every web request record (class 4002): web server and IIS logs, WAF, CDN edge, a
+  deception sensor. The client is its pseudonym (`src_uid`) when the record has one, else its
+  address. A request seen by two log sources is counted once: the busiest source gives the number. A
+  request with no User-Agent adds no agent string (the count is given beside it), and a path is
+  counted without its query string. Every bucket of one client on one server is one finding.
+
+  Known false positives: an address many people share (an office NAT, a CDN or load balancer whose
+  forwarding header the gateway did not get) shows several agents by nature, and a declared monitor
+  or a contracted scanner sweeps by design. Neither is left out, because an agent string is the
+  client's own claim. What tells them apart is the answer: a sweep asks for pages that are not
+  there. Severity 3 when at least half of the requests that have a status were refused or not found,
+  or when the server is a deception surface, which has no visitors of its own. Otherwise 2, a lead
+  in `soc.hunt_leads` that opens no case. No level says that an attack succeeded.
+
+  A web record and a deception sensor name one client by the same pseudonym only when the gateway holds the
+  pseudonym key; without it one sweep gives two findings, joined by `client_ip` alone.
+
+  Not read: a forward proxy's log (Squid, or any record marked outbound), whose requests leave the estate, and web requests that
+  Wazuh or Suricata report, which are not class 4002.
+mitre_tactics:    ["TA0043"]
+mitre_techniques: ["T1595.002", "T1595.003"]
+playbook:         public_service
+schedule:         "*/30 * * * *"
+lookback_days:    1
+tenants:          ["all"]
+sql: |
+  SELECT
+    client,
+    any(uid)                                                   AS client_uid,
+    any(ip)                                                    AS client_ip,
+    server                                                     AS hostname,
+    count()                                                    AS sweep_buckets,
+    max(requests)                                              AS peak_requests,
+    max(agents)                                                AS peak_user_agents,
+    max(paths)                                                 AS peak_paths,
+    sum(no_agent)                                              AS records_without_agent,
+    round(100 * sum(refused) / greatest(sum(answered), 1))     AS refused_pct,
+    groupUniqArrayArray(vendors)                               AS log_vendors,
+    if(refused_pct >= 50, 3, 2)                        AS top_severity,
+    groupUniqArrayArray(12)(agent_sample)                      AS user_agents,
+    groupUniqArrayArray(20)(path_sample)                       AS path_examples,
+    groupUniqArrayArray(sim_run_id)                            AS sim_run_id,
+    groupUniqArrayArray(sim_scenario)                          AS sim_scenario,
+    groupUniqArrayArray(102)(event_ids)                        AS event_ids,
+    min(bucket_first)                                          AS first_seen,
+    max(bucket_last)                                           AS last_seen
+  FROM (
+    SELECT
+      client,
+      server,
+      bucket,
+      any(client_uid)                                          AS uid,
+      any(client_ip)                                           AS ip,
+      -- The busiest log source, so a request the WAF and the web server both wrote counts once.
+      arrayMax(tupleElement(sumMap([log_source], [toUInt64(1)]), 2)) AS requests,
+      uniqExact(agent)                                         AS agents,
+      uniqExact(path)                                          AS paths,
+      countIf(agent IS NULL)                                   AS no_agent,
+      countIf(http_status >= 400)                              AS refused,
+      countIf(http_status > 0)                                 AS answered,
+      groupUniqArray(vendor)                                   AS vendors,
+      groupUniqArray(12)(agent)                                AS agent_sample,
+      groupUniqArray(20)(path)                                 AS path_sample,
+      {{ provenance }},
+      min(time)                                                AS bucket_first,
+      max(time)                                                AS bucket_last
+    FROM (
+      SELECT
+        time,
+        raw,
+        event_id,
+        http_status,
+        src_uid                                                AS client_uid,
+        src_ip                                                 AS client_ip,
+        coalesce(nullIf(src_uid, ''), nullIf(src_ip, ''))      AS client,
+        ifNull(device_product, '')                             AS log_source,
+        ifNull(device_vendor, '')                              AS vendor,
+        toStartOfFiveMinutes(time)                             AS bucket,
+        nullIf(nullIf(http_user_agent, '-'), '')               AS agent,
+        nullIf(cutQueryString(ifNull(url_path, '')), '')       AS path,
+        -- `hostname` is a short name; a WAF names the site only by its full name, in `dst_hostname`.
+        lowerUTF8(coalesce(nullIf(hostname, ''), nullIf(dst_hostname, ''), device_ip, '')) AS site,
+        if(match(site, '^[0-9.:]+$'), site, splitByChar('.', site)[1]) AS server
+      FROM soc.events_all
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND {{ window }}
+        AND class_uid = 4002
+        AND ifNull(device_vendor, '') != 'squid'
+        AND ifNull(direction, '') != 'outbound'
+        AND coalesce(nullIf(src_uid, ''), nullIf(src_ip, '')) IS NOT NULL
+    )
+    GROUP BY client, server, bucket
+    HAVING requests > 50 AND agents > 3 AND paths > 20
+  )
+  GROUP BY client, server
+severity_expr: "top_severity"
+iris:
+  case_title: "User-Agent rotation sweep — {{ client_ip or client }} → {{ hostname or 'unnamed server' }}, {{ peak_paths }} paths with {{ peak_user_agents }} agents ({{ tenant_id }})"
+  classification: "Reconnaissance"

@@ -1,0 +1,148 @@
+name: lsass_handle_access
+title: "A process opened LSASS with a right that reads its memory"
+hypothesis: |
+  A process opened the Local Security Authority process (lsass.exe) and was granted a right that
+  lets it read LSASS memory, where the credentials of every account logged on to the host are held.
+  This is the act itself, whatever tool did it and whatever it was named: the command-line hunt
+  `os_credential_dumping` sees a dump only when the tool's name or arguments give it away, and a
+  renamed dumper, a signed driver's helper or code injected into another process show none of that.
+
+  Source: Sysmon Event ID 10 ProcessAccess ("reports when a process opens another process ...
+  enables detection of hacking tools that read the memory contents of processes like Local Security
+  Authority (Lsass.exe)", learn.microsoft.com/sysinternals/downloads/sysmon). The gateway writes the
+  event as `rule_id = 'win_eid_10'` with the opening image in `process_path`, the opened image in
+  `target_process` and `<SourceImage> -> <TargetImage> access <GrantedAccess>` in `rule_description`,
+  the same on the direct Windows path and on the Wazuh eventchannel path, so both are read from that
+  one column and nothing is taken from `raw`.
+
+  Which masks count is decided from the bits, not from a list of masks seen in tools. Process
+  access rights (learn.microsoft.com/windows/win32/procthread/process-security-and-access-rights):
+  PROCESS_VM_READ is 0x0010, "required to read memory in a process using ReadProcessMemory";
+  PROCESS_DUP_HANDLE is 0x0040, and the same page warns that a handle with it "can duplicate the
+  pseudo handle" of the target, which "creates a handle that has maximum access"; PROCESS_ALL_ACCESS
+  carries both. Both bits sit in the second hex digit from the right, so a mask reads memory when
+  that digit is odd (VM_READ) and can be turned into one that does when the digit is 4-7 or c-f
+  (DUP_HANDLE). 0x1010, 0x1410, 0x1438, 0x143a, 0x1fffff and 0x1f0fff all pass; 0x1000
+  (PROCESS_QUERY_LIMITED_INFORMATION alone) and 0x1400 (the two query rights) do not. Sysmon writes
+  the mask in the case it chooses, so it is lowered before it is read.
+
+  Left out by the full path of the opening image, never by its name: the session manager's children
+  that start and supervise LSASS (csrss.exe, wininit.exe, services.exe, winlogon.exe directly in
+  Windows\System32 on any drive, the list the Sysmon baseline already leaves out of remote-thread
+  events), LSASS itself, and Microsoft Defender's engine under its versioned platform directory. A
+  copy of any of them elsewhere on disk is not left out. svchost.exe, wmiprvse.exe and taskmgr.exe
+  are kept on purpose: they are what injected code and "Create dump file" run as. A tenant's own
+  security agent that reads LSASS is a known-environment fact that supports the benign reading of
+  its finding; it is not an exclusion here.
+
+  One row per host and opening image. Severity 5 when the image that read LSASS memory runs from
+  outside the places Windows and vendors install (a file directly in C:\Windows, System32, SysWOW64
+  or their wbem; WinSxS; one vendor directory under Program Files; Defender's versioned platform
+  directory), 4 for any other memory read, 3 when only the duplicate-handle right was granted. Each
+  place is matched to its depth, so a writable directory below one of them (C:\Windows\Temp,
+  C:\Windows\Tasks, System32\spool\drivers\color) is outside and reads as 5.
+
+  One shape is a lead (severity 2: stored, no case), not a finding: an image directly in
+  C:\Windows\System32 or System32\wbem, or in a vendor directory under Program Files, whose EVERY
+  mask on LSASS was 0x1010 or 0x1410, which is PROCESS_VM_READ with one or both query rights and
+  nothing else (0x0400 PROCESS_QUERY_INFORMATION, 0x1000 PROCESS_QUERY_LIMITED_INFORMATION, same
+  page). Both are among the masks the Sysmon baseline
+  collects, and they are what routine readers ask for: the WMI provider host answering a
+  Win32_Process query, a service host, Defender where it still runs from Program Files, a guest-tools
+  or backup agent. Each such reader would otherwise raise a case per host and image every time it
+  read again. Any other mask from the same image (a write, thread, duplicate-handle or all-access
+  right: 0x1438, 0x143a, 0x1f3fff, 0x1fffff) keeps severity 4, and a read from any other directory
+  keeps 4 or 5. A tool staged in a writable System32 subdirectory (spool\drivers\color, Tasks,
+  config\systemprofile) is not a System32 image here and stays a finding at any mask. What the lead
+  gives up: code injected into a System32 image that asks for exactly 0x1010 is stored and not
+  raised. The volume of these readers is NOT yet measured on a lab host; once it is, the readers
+  measured become known-environment entries and this cut is reviewed.
+mitre_tactics:    ["TA0006"]
+mitre_techniques: ["T1003.001"]
+playbook:         endpoint
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    hostname,
+    process_path,
+    any(process_name)        AS image_name,
+    argMax(actor_user, time) AS actor,
+    -- Every mask this image was granted on LSASS, whole.
+    groupUniqArray(extract(lower(rule_description), ' access (0x[0-9a-f]+)$')) AS granted_access,
+    countIf(match(lower(rule_description), ' access 0x[0-9a-f]*[13579bdf][0-9a-f]$')) AS vm_read_opens,
+    -- Where Windows and vendors install, each anchored so a writable subdirectory below it is outside:
+    -- a file directly in Windows, System32, SysWOW64 or their wbem; WinSxS; one vendor directory under
+    -- Program Files; a file in the versioned platform directory of Defender.
+    NOT match(lower(ifNull(process_path, '')),
+              '^[a-z]:\\\\(windows\\\\((system32|syswow64)\\\\(wbem\\\\)?)?[^\\\\]+$|windows\\\\winsxs\\\\|program files( \\(x86\\))?\\\\[^\\\\]+\\\\|programdata\\\\microsoft\\\\windows defender\\\\platform\\\\[^\\\\]+\\\\[^\\\\]+$)') AS outside_system_dirs,
+    -- A file directly in System32 or its wbem, or in a vendor directory under Program Files, and
+    -- how many of its opens carried a right beyond read-and-query.
+    match(lower(ifNull(process_path, '')),
+          '^[a-z]:\\\\(windows\\\\system32\\\\(wbem\\\\)?[^\\\\]+$|program files( \\(x86\\))?\\\\[^\\\\]+\\\\)') AS system_image,
+    countIf(NOT match(lower(rule_description), ' access 0x(1010|1410)$')) AS beyond_read_opens,
+    count()   AS hits,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id = 'win_eid_10'
+    AND match(lower(rule_description),
+              '-> [a-z]:\\\\windows\\\\system32\\\\lsass\\.exe access 0x[0-9a-f]*[1345679bcdef][0-9a-f]$')
+    -- Callers left out, each by its whole path: anchored at both ends, so a copy elsewhere stays in.
+    AND NOT (match(lower(ifNull(process_path, '')),
+                   '^[a-z]:\\\\(windows\\\\system32\\\\(csrss|wininit|services|winlogon|lsass)\\.exe|programdata\\\\microsoft\\\\windows defender\\\\platform\\\\[^\\\\]+\\\\msmpeng\\.exe)$'))
+  GROUP BY hostname, process_path
+  HAVING hits >= 1
+severity_expr: "2 if system_image and beyond_read_opens == 0 else ((5 if outside_system_dirs else 4) if vm_read_opens > 0 else 3)"
+iris:
+  case_title: "LSASS memory access — {{ image_name }} on {{ hostname }} ({{ tenant_id }})"
+  classification: "Credential access"
+fixtures:
+  positive:
+    why: "a binary in a user's Temp directory granted PROCESS_ALL_ACCESS on LSASS, mask in upper case as Sysmon may write it"
+    event:
+      class_uid: 0
+      rule_id: win_eid_10
+      process_name: pd.exe
+      process_path: "C:\\Users\\bob\\AppData\\Local\\Temp\\pd.exe"
+      rule_description: "C:\\Users\\bob\\AppData\\Local\\Temp\\pd.exe -> C:\\Windows\\system32\\lsass.exe access 0x1FFFFF"
+  negative:
+    - why: "0x1000 is PROCESS_QUERY_LIMITED_INFORMATION alone: it reads no memory"
+      event:
+        class_uid: 0
+        rule_id: win_eid_10
+        process_name: taskmgr.exe
+        process_path: "C:\\Windows\\System32\\Taskmgr.exe"
+        rule_description: "C:\\Windows\\System32\\Taskmgr.exe -> C:\\Windows\\system32\\lsass.exe access 0x1000"
+    - why: "0x1400 is the two query rights: neither VM_READ nor DUP_HANDLE is set"
+      event:
+        class_uid: 0
+        rule_id: win_eid_10
+        process_name: svchost.exe
+        process_path: "C:\\Windows\\System32\\svchost.exe"
+        rule_description: "C:\\Windows\\System32\\svchost.exe -> C:\\Windows\\system32\\lsass.exe access 0x1400"
+    - why: "a full-access open of another process is not an open of LSASS"
+      event:
+        class_uid: 0
+        rule_id: win_eid_10
+        process_name: pd.exe
+        process_path: "C:\\Users\\bob\\AppData\\Local\\Temp\\pd.exe"
+        rule_description: "C:\\Users\\bob\\AppData\\Local\\Temp\\pd.exe -> C:\\Windows\\System32\\inetsrv\\w3wp.exe access 0x1FFFFF"
+    - why: "csrss.exe at its own System32 path is left out by full path"
+      event:
+        class_uid: 0
+        rule_id: win_eid_10
+        process_name: csrss.exe
+        process_path: "C:\\Windows\\System32\\csrss.exe"
+        rule_description: "C:\\Windows\\System32\\csrss.exe -> C:\\Windows\\system32\\lsass.exe access 0x1FFFFF"
+    - why: "a file named lsass.exe outside System32 is not the Local Security Authority"
+      event:
+        class_uid: 0
+        rule_id: win_eid_10
+        process_name: pd.exe
+        process_path: "C:\\Users\\bob\\AppData\\Local\\Temp\\pd.exe"
+        rule_description: "C:\\Users\\bob\\AppData\\Local\\Temp\\pd.exe -> C:\\Users\\bob\\Downloads\\lsass.exe access 0x1FFFFF"

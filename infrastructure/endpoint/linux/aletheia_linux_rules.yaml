@@ -1,0 +1,120 @@
+
+- required_engine_version: 0.31.0
+
+- macro: spawned_process
+  condition: (evt.type in (execve, execveat) and evt.dir = <)
+
+- macro: open_read
+  condition: >
+    (evt.type in (open, openat, openat2) and evt.is_open_read = true
+     and fd.typechar = 'f' and fd.num >= 0)
+
+- macro: open_write
+  condition: >
+    (evt.type in (open, openat, openat2) and evt.is_open_write = true
+     and fd.typechar = 'f' and fd.num >= 0)
+
+- macro: host_only
+  condition: (container.id = host)
+
+- list: aletheia_server_daemons
+  items: [nginx, apache2, httpd, php-fpm, postgres, mariadbd, mysqld, redis-server, haproxy, tomcat]
+
+- list: aletheia_host_shells
+  items: [bash, sh, dash, zsh, ash, ksh, python, python3, perl, ruby, nc, ncat, socat]
+
+- list: aletheia_auth_readers
+  items: [login, sshd, sudo, su, passwd, chage, unix_chkpwd, useradd, usermod, groupmod, pam_unix, wazuh-syscheckd]
+
+- list: aletheia_miner_bins
+  items: [xmrig, xmr-stak, xmr-stak-rx, minerd, cpuminer, cpuminer-multi, ccminer, t-rex, nbminer,
+          lolminer, gminer, srbminer-multi, nanominer, teamredminer, phoenixminer, ethminer]
+
+- rule: Server service spawned a shell or interpreter
+  desc: A web, proxy, or database service spawned an interactive shell or scripting tool on the host.
+  condition: >
+    spawned_process and host_only and
+    proc.pname in (aletheia_server_daemons) and
+    proc.name in (aletheia_host_shells)
+  output: >
+    Server service spawned shell (host=%evt.hostname user=%user.name parent=%proc.pname
+    proc=%proc.name cmd=%proc.cmdline exe=%proc.exepath)
+  priority: ERROR
+  tags: [host, server, mitre_initial_access, T1190, T1059]
+
+- rule: Executable launched from temporary or shared memory path
+  desc: A binary executed directly out of /tmp, /var/tmp, /dev/shm, or memfd on the host.
+  condition: >
+    spawned_process and host_only and
+    (proc.exepath startswith /dev/shm/ or
+     proc.exepath startswith /tmp/ or
+     proc.exepath startswith /var/tmp/ or
+     proc.exepath startswith memfd:)
+  output: >
+    Temp or memory-backed execution (host=%evt.hostname user=%user.name proc=%proc.name
+    exe=%proc.exepath cmd=%proc.cmdline parent=%proc.pname)
+  priority: ERROR
+  tags: [host, execution, T1059, T1620]
+
+- rule: Sensitive credential file read by untrusted process
+  desc: /etc/shadow or /etc/gshadow opened for reading outside expected auth/PAM/agent binaries.
+  condition: >
+    open_read and host_only and
+    fd.name in (/etc/shadow, /etc/gshadow) and
+    not proc.name in (aletheia_auth_readers)
+  output: >
+    Untrusted read of shadow file (host=%evt.hostname user=%user.name file=%fd.name
+    proc=%proc.name cmd=%proc.cmdline parent=%proc.pname)
+  priority: WARNING
+  tags: [host, mitre_credential_access, T1003.008]
+
+- rule: Dynamic linker preload configuration modified on host
+  desc: /etc/ld.so.preload or /etc/ld.so.conf* opened for write on the host (shared library hijack).
+  condition: >
+    open_write and host_only and
+    (fd.name = /etc/ld.so.preload or fd.name startswith /etc/ld.so.conf)
+  output: >
+    Dynamic linker preload modified (host=%evt.hostname user=%user.name file=%fd.name
+    proc=%proc.name cmd=%proc.cmdline parent=%proc.pname)
+  priority: CRITICAL
+  tags: [host, mitre_persistence, T1574.006]
+
+- rule: Interactive shell redirected over network socket
+  desc: A host shell duplicated its stdio descriptor onto an IPv4/IPv6 network socket (reverse shell pattern).
+  condition: >
+    host_only and evt.type in (dup2, dup3) and evt.dir = < and
+    proc.name in (bash, sh, dash, zsh, ksh, ash) and
+    fd.type in (ipv4, ipv6)
+  output: >
+    Shell stdio redirected to network socket (host=%evt.hostname user=%user.name proc=%proc.name
+    cmd=%proc.cmdline parent=%proc.pname fd=%fd.name)
+  priority: CRITICAL
+  tags: [host, mitre_execution, T1059.004]
+
+- rule: Crypto miner executed on Linux host
+  desc: A known crypto-miner binary or Stratum pool argument was executed on the host.
+  condition: >
+    spawned_process and host_only and
+    (proc.name in (aletheia_miner_bins) or
+     proc.cmdline contains "stratum+tcp://" or proc.cmdline contains "stratum+ssl://" or
+     proc.cmdline contains "stratum+tls://" or proc.cmdline contains "stratum2+tcp://" or
+     proc.cmdline contains "--donate-level")
+  output: >
+    Crypto miner on Linux host (host=%evt.hostname user=%user.name proc=%proc.name
+    cmd=%proc.cmdline parent=%proc.pname)
+  priority: CRITICAL
+  tags: [host, mitre_impact, T1496]
+
+- rule: Cloud metadata service requested from host process
+  desc: A host process outside cloud-init passed an instance-metadata endpoint on its command line.
+  condition: >
+    spawned_process and host_only and
+    not proc.name in (cloud-init, dhclient, systemd-networkd) and
+    (proc.cmdline contains "169.254.169.254" or proc.cmdline contains "fd00:ec2::254" or
+     proc.cmdline contains "metadata.google.internal" or
+     proc.cmdline contains "instance-data.ec2.internal")
+  output: >
+    Cloud metadata access from host (host=%evt.hostname user=%user.name proc=%proc.name
+    cmd=%proc.cmdline parent=%proc.pname)
+  priority: ERROR
+  tags: [host, mitre_credential_access, T1552.005]

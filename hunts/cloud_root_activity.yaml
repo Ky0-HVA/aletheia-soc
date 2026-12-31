@@ -1,0 +1,61 @@
+name: cloud_root_activity
+title: "Cloud root / superuser activity"
+hypothesis: |
+  Cloud root (AWS root, Azure Global Admin) and local superuser accounts
+  should almost never be used interactively — best practice is federated
+  roles. Any console login or API activity as root/Administrator is a
+  high-fidelity candidate worth a look.
+mitre_tactics:    ["TA0004"]
+mitre_techniques: ["T1078.004"]
+playbook:         cloud
+schedule:         "0 */3 * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    src_ip,
+    rule_id,
+    count()   AS events,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND user_name IN ('root', 'Administrator', 'admin')
+    -- CloudTrail, not class 6003: vCenter, the edge appliances and Check Point emit 6003 too, and
+    -- their root/admin is the appliance's own superuser, which their own hunts read.
+    AND JSONExtractString(raw, 'aletheia', 'product') = 'cloudtrail'
+  GROUP BY user_key, ifNull(user_key, user_name), src_ip, rule_id
+  HAVING events >= 1
+severity_expr: "5 if events >= 10 else 4"
+iris:
+  case_title: "Cloud root activity — {{ actor }} from {{ src_ip }} ({{ tenant_id }})"
+  classification: "Privilege escalation"
+fixtures:
+  positive:
+    why: "the root principal signing in to the console"
+    event:
+      class_uid: 6003
+      rule_id: ConsoleLogin
+      user_name: root
+      src_ip: 203.0.113.44
+      raw: {aletheia: {vendor: aws, product: cloudtrail}}
+  negative:
+    - why: "root is an exact identity, not a substring — a service account whose name merely contains it"
+      event:
+        class_uid: 6003
+        rule_id: ConsoleLogin
+        user_name: rootcause-exporter
+        src_ip: 203.0.113.44
+        raw: {aletheia: {vendor: aws, product: cloudtrail}}
+    - why: "an ESXi host's root enabling SSH — class 6003 from vCenter, not the cloud account's root"
+      event:
+        class_uid: 6003
+        rule_id: vsphere-esx.audit.ssh.enabled
+        user_name: root
+        src_ip: 10.20.30.40
+        raw: {aletheia: {vendor: vsphere, product: vmware_vsphere}}

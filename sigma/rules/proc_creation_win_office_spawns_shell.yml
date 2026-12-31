@@ -1,0 +1,65 @@
+title: Office Program or Document Reader Started a Command Interpreter
+id: 00b65fcf-c27d-4244-b6c9-8bfbc3a63c1c
+status: test
+description: |
+  An Office program, the equation editor or a PDF reader started a command shell, a script host, a
+  download tool or the support diagnostic host (msdt). Opening a document is their work; starting an interpreter is not, so one event
+  is enough: this is the macro or exploit handing over to execution. Matched on the parent/child
+  pair, which one event carries, so it does not depend on when the document was opened, and on the
+  child's original file name, so a renamed interpreter still matches. Raised as it happens; the
+  `office_spawns_shell` hunt finds the same pair on its schedule and folds into the same case.
+  A script host as the parent, and rundll32 or python as the child, are ordinary work often enough
+  that they only add score: `proc_creation_win_script_host_spawns_shell.yml`.
+author: Aletheia SOC
+date: 2026-10-04
+modified: 2026-12-29
+tags:
+  - attack.execution
+  - attack.t1059
+  - attack.t1204.002
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_parent:
+    ParentImage|endswith:
+      - '\winword.exe'
+      - '\excel.exe'
+      - '\powerpnt.exe'
+      - '\outlook.exe'
+      - '\onenote.exe'
+      - '\msaccess.exe'
+      - '\mspub.exe'
+      - '\visio.exe'
+      - '\eqnedt32.exe'
+      - '\acrord32.exe'
+      - '\acrobat.exe'
+  selection_child:
+    - Image|endswith:
+        - '\cmd.exe'
+        - '\powershell.exe'
+        - '\pwsh.exe'
+        - '\wscript.exe'
+        - '\cscript.exe'
+        - '\mshta.exe'
+        - '\regsvr32.exe'
+        - '\certutil.exe'
+        - '\bitsadmin.exe'
+        - '\curl.exe'
+        - '\msdt.exe'
+    - OriginalFileName:
+        - 'Cmd.Exe'
+        - 'PowerShell.EXE'
+        - 'pwsh.dll'
+        - 'wscript.exe'
+        - 'cscript.exe'
+        - 'MSHTA.EXE'
+        - 'REGSVR32.EXE'
+        - 'CertUtil.exe'
+        - 'bitsadmin.exe'
+        - 'curl.exe'
+        - 'msdt.exe'
+  condition: all of selection_*
+falsepositives:
+  - A business macro or add-in that starts a script by design. Declare it as a tenant fact with a check that confirms it; do not widen this rule.
+level: critical

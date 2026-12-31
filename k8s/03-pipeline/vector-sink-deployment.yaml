@@ -1,0 +1,55 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vector-sink
+  namespace: aletheia
+  labels: { app: vector-sink, role: recent-events-writer }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: vector-sink } }
+  template:
+    metadata:
+      labels: { app: vector-sink, role: recent-events-writer }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+      - name: wait-deps
+        image: busybox:1.37
+        command: ["sh","-c","until nc -z redpanda 9092; do sleep 2; done; until nc -z clickhouse 8123; do sleep 2; done"]
+      containers:
+      - name: vector
+        image: timberio/vector:0.58.0-distroless-libc
+        args: ["--config","/etc/vector/vector.yaml"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: false
+          capabilities: { drop: ["ALL"] }
+        env:
+        - name: VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION
+          value: "true"
+        - { name: VECTOR_REQUIRE_HEALTHY, value: "true" }
+        - { name: SINK_SOURCE_EPOCH, value: "redpanda-v1" }
+        - { name: KAFKA_USER,          valueFrom: { secretKeyRef: { name: aletheia-kafka-credentials, key: username } } }
+        - { name: KAFKA_PASS,          valueFrom: { secretKeyRef: { name: aletheia-kafka-credentials, key: password } } }
+        - { name: CLICKHOUSE_HOT_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: hot-writer-password } } }
+        ports:
+        - { containerPort: 8686, name: api }
+        volumeMounts:
+        - { name: config,     mountPath: /etc/vector }
+        - { name: data,       mountPath: /var/lib/vector }
+        - { name: aletheia-ca, mountPath: /etc/ssl/aletheia-ca, readOnly: true }
+        readinessProbe: { httpGet: { path: /health, port: 8686 }, initialDelaySeconds: 5 }
+        livenessProbe:  { httpGet: { path: /health, port: 8686 }, initialDelaySeconds: 30 }
+        resources:
+          requests: { memory: 256Mi, cpu: 200m }
+          limits:   { memory: 2Gi,   cpu: 1000m }
+      volumes:
+      - { name: config,     configMap: { name: vector-sink-config } }
+      - { name: data,       emptyDir: { sizeLimit: 256Mi } }
+      - { name: aletheia-ca, configMap: { name: aletheia-ca-bundle } }

@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hunt-engine
+  namespace: aletheia
+  labels: { app: hunt-engine, component: pillar-3 }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: hunt-engine } }
+  template:
+    metadata:
+      labels: { app: hunt-engine, component: pillar-3 }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup:   1000
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+      - name: wait-deps
+        image: busybox:1.37
+        command: ["sh","-c","until nc -z clickhouse 8123; do sleep 2; done; until nc -z redpanda 9092; do sleep 2; done"]
+      containers:
+      - name: scheduler
+        image: aletheia-soc/python-tools:v0.1.0
+        imagePullPolicy: IfNotPresent
+        command: ["python","-m","hunt_engine.scheduler"]
+        env:
+        - { name: HUNTS_DIR,        value: "/etc/aletheia/hunts" }
+        - { name: CLICKHOUSE_HOST,  value: "clickhouse.aletheia.svc.cluster.local" }
+        - { name: CLICKHOUSE_USER,     value: "hunt_reader" }
+        - { name: CLICKHOUSE_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: reader-password } } }
+        - { name: KAFKA_BROKERS, value: "redpanda.aletheia.svc.cluster.local:9092" }
+        - { name: KAFKA_SECURITY_PROTOCOL, value: "SASL_SSL" }
+        - { name: KAFKA_USER,     valueFrom: { secretKeyRef: { name: hunt-engine-kafka-credentials, key: username } } }
+        - { name: KAFKA_PASSWORD, valueFrom: { secretKeyRef: { name: hunt-engine-kafka-credentials, key: password } } }
+        - { name: KAFKA_CA,       value: "/etc/ssl/aletheia-ca/ca.crt" }
+        - { name: CACHE_REDIS_URL,  value: "redis://redis.aletheia.svc.cluster.local:6379/0" }
+        - { name: RETRO_HUNT_CRON,            value: "0 3 * * *" }
+        - { name: RETRO_INGEST_LOOKBACK_DAYS, value: "1" }
+        - { name: RETRO_LIVE_HORIZON_DAYS,    value: "1" }
+        ports: [ { containerPort: 8080, name: http } ]
+        volumeMounts:
+        - { name: hunts, mountPath: /etc/aletheia/hunts, readOnly: true }
+        - { name: tenant-tz, mountPath: /etc/aletheia-tenant-timezones, readOnly: true }
+        - { name: known-env, mountPath: /etc/aletheia-known-env, readOnly: true }
+        - { name: content,   mountPath: /etc/aletheia-content, readOnly: true }
+        - { name: content-key, mountPath: /etc/aletheia-content-key, readOnly: true }
+        - { name: crown-jewels, mountPath: /etc/aletheia-crown-jewels, readOnly: true }
+        - { name: infra-cm, mountPath: /etc/aletheia-infrastructure, readOnly: true }
+        - { name: aletheia-ca, mountPath: /etc/ssl/aletheia-ca, readOnly: true }
+        readinessProbe: { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 10 }
+        livenessProbe:  { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 60, periodSeconds: 30 }
+        resources:
+          requests: { memory: 256Mi, cpu: 200m }
+          limits:   { memory: 1Gi,   cpu: 1000m }
+      volumes:
+      - name: hunts
+        configMap: { name: hunt-engine-hunts }
+      - { name: tenant-tz, configMap: { name: aletheia-tenant-timezones, optional: true } }
+      - { name: known-env, configMap: { name: aletheia-known-env, optional: true } }
+      - { name: content,   secret: { secretName: aletheia-content, optional: true } }
+      - { name: content-key, secret: { secretName: aletheia-content-verify-key, optional: true } }
+      - { name: crown-jewels, configMap: { name: aletheia-crown-jewels, optional: true } }
+      - { name: infra-cm, configMap: { name: aletheia-infrastructure, optional: true } }
+      - { name: aletheia-ca, configMap: { name: aletheia-ca-bundle } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: hunt-engine, namespace: aletheia }
+spec:
+  selector: { app: hunt-engine }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]

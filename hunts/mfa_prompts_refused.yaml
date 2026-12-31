@@ -1,0 +1,70 @@
+name: mfa_prompts_refused
+title: "One person refused a run of sign-in prompts"
+hypothesis: |
+  Someone who already holds a person's password sends prompt after prompt to the phone until the owner taps "approve" to
+  make it stop. The refusals are the only trace before that tap: at least 5 different prompts refused by one person
+  within ten minutes, or twenty at most.
+
+  The stream rule MFA_FATIGUE reads the same rows as they arrive. This hunt reads the store, so it still answers when
+  that job was down or restarted without its state, and when the identity log came late or out of order. It is keyed on the
+  person's one key, where the rule is keyed on the name as written. When both see a burst they cite the same events.
+
+  Severity 3, because refused prompts let nobody in. 4 when the person approved a prompt or signed in after the first
+  refusal, within those twenty minutes: the attack worked, or the owner signed in at last. A later approval leaves it at 3.
+  What it cannot tell from ordinary work: an application left open with an old session, or a phone out of reach, can
+  send five prompts; Entra gives a prompt that timed out, and a wrong code, the same error as a refusal. Only the
+  person can say whether they started those sign-ins. One to four refusals are ordinary and are not here.
+  BLIND where the identity provider's log is not collected, or its parser does not know a refused prompt.
+mitre_tactics:    ["TA0006"]
+mitre_techniques: ["T1621"]
+playbook:         identity
+schedule:         "*/15 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    argMax(actor, last_at)                AS actor,
+    user_key,
+    min(who_basis)                        AS user_key_basis,
+    max(refusals)                         AS refused_prompts,
+    max(let_in)                           AS signed_in_after,
+    argMax(client_ip, last_at)            AS client_ip,
+    groupUniqArrayArray(20)(from_ips)     AS addresses,
+    groupUniqArrayArray(sim_run_id)       AS sim_run_id,
+    groupUniqArrayArray(sim_scenario)     AS sim_scenario,
+    groupUniqArrayArray(102)(event_ids)   AS event_ids,
+    min(first_at)                         AS first_seen,
+    max(last_at)                          AS last_seen
+  FROM (
+    SELECT
+      user_key,
+      person,
+      argMax(user_name, time)             AS actor,
+      min(user_key_basis)                 AS who_basis,
+      uniqExactIf(event_id, refused)      AS refusals,
+      maxIf(time, NOT refused) > minIf(time, refused) AS let_in,
+      argMax(src_ip, time)                AS client_ip,
+      groupUniqArray(20)(src_ip)          AS from_ips,
+      {{ provenance }},
+      min(time)                           AS first_at,
+      max(time)                           AS last_at
+    FROM (
+      SELECT
+        user_name, user_key, user_key_basis, ifNull(user_key, user_name) AS person, src_ip, time, raw, event_id,
+        rule_id LIKE 'mfa-push-denied%'   AS refused,
+        -- Each answer counts in two windows of 20 minutes, ten minutes apart, so any ten minutes lie whole inside one.
+        arrayJoin([0, 600])               AS shift
+      FROM soc.events_all
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND {{ window }}
+        AND (rule_id LIKE 'mfa-push-denied%' OR rule_id LIKE 'mfa-push-approved%' OR rule_id LIKE 'auth-success-idp%')
+        AND coalesce(user_name, '') != ''
+    )
+    GROUP BY user_key, person, shift, intDiv(toUnixTimestamp(time) + shift, 1200)
+    HAVING refusals >= 5
+  )
+  GROUP BY user_key, person
+severity_expr: "4 if signed_in_after > 0 else 3"
+iris:
+  case_title: "Sign-in prompts refused {{ refused_prompts }} times — {{ actor }} ({{ tenant_id }})"
+  classification: "Credential access — prompt bombing"

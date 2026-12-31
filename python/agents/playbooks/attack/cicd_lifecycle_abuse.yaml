@@ -1,0 +1,166 @@
+category: cicd_lifecycle_abuse
+description: Dual-use service restart, process kill or CI/CD runner lifecycle event followed by post-restart child execution, persistence tampering or unexpected outbound channels.
+stages: [TA0003, TA0004, TA0002]
+surfaces: [endpoint]
+checks:
+  - persistence.service_lifecycle_and_cicd_trigger
+  - persistence.cicd_runner_post_restart_activity
+  - endpoint.new_parent_child
+  - endpoint.suspicious_commands
+  - endpoint.socket_shell_line
+  - endpoint.masquerade_line
+  - endpoint.persistence
+  - persistence.local_accounts
+  - tool.downloads
+  - network.new_external
+  - lateral_movement.ssh_network_channels
+  - lateral_movement.ssh_daemon_children
+investigation_phases:
+  - id: 1
+    name: "Trigger Verification"
+    todo: "Identify who stopped/restarted the service or killed the hung process and retain it in the host timeline — never dismiss downstream effects on account of an approved change"
+    checks: ["persistence.service_lifecycle_and_cicd_trigger"]
+    evidence: "Service stop/restart (7036/systemd), kill command, executing user/parent process, and change-ticket window."
+    if_found: "Pin causal trigger timestamp and host into scope so post-restart execution cannot hide behind a dual-use KE/change match."
+    if_empty: "If lifecycle trigger logs are incomplete (`BLIND`), scan runner/service start timestamps and keep scope open."
+  - id: 2
+    name: "Unit & Config Diff"
+    todo: "Check service binaries, systemd unit files, runner TOML/config, webhooks, or scripts modified before or around the restart"
+    checks: ["endpoint.persistence", "persistence.local_accounts"]
+    evidence: "Edits to `/etc/systemd/system`, service binPath (7040/7045), `.gitlab-ci`/`config.toml`, runner hooks, and recent local users."
+    if_found: "Expand scope to tampered config/unit files, unauthorized pipeline/webhook commits, and every CI secret/token hosted on the runner."
+    if_empty: "If file-integrity/config checks ran non-BLIND with 0 pre-restart tampering and hashes verify signed, look closer at in-memory/env tampering."
+  - id: 3
+    name: "Post-Restart Runner Execution"
+    todo: "Compare shells, interpreters, downloads, and payload fetchers spawned after the restart against the host's prior baseline"
+    checks: ["persistence.cicd_runner_post_restart_activity", "endpoint.new_parent_child", "endpoint.suspicious_commands", "endpoint.socket_shell_line", "endpoint.masquerade_line", "tool.downloads"]
+    evidence: "Post-restart process ancestry under service/runner, unseen shells/interpreters, downloaded binaries, and baseline diff."
+    if_found: "Check the parent, event IDs and execution hash against the earlier write. Test both approved recovery and use of a changed artefact. Record any missing link and preserve the process tree."
+    if_empty: "Post-restart children that match historical runner build jobs support a normal restart only: narrow scope when `endpoint.suspicious_commands` and `tool.downloads` answered non-BLIND with 0 rows and Unit & Config Diff found no tampering."
+  - id: 4
+    name: "Outbound & Lateral Follow-On"
+    todo: "Trace any new external destinations, internal SSH/admin hops, or local accounts created right after runner activation"
+    checks: ["network.new_external", "lateral_movement.ssh_network_channels", "lateral_movement.ssh_daemon_children", "persistence.local_accounts"]
+    evidence: "First-seen external connections, SSH daemon/client anomalies, internal hops from CI runner, and post-restart account additions."
+    if_found: "Open `c2_beaconing` on new external peers, add reached production/internal hosts to lateral scope, and force emergency CI/deploy token rotation."
+    if_empty: "List the covered channels and windows. Verify existing destinations, earlier access and activity under runner credentials before bounding spread."
+  - id: 5
+    name: "Synthesis"
+    todo: "Order pre-restart changes, service interruption, restart, execution and any observed impact. Mark unseen steps BLIND and list evidence for and against a mixed cause."
+    checks: ["persistence.service_lifecycle_and_cicd_trigger", "persistence.cicd_runner_post_restart_activity", "network.new_external"]
+    evidence: "Unified timeline proving benign routine restart vs planted persistence triggered by service/runner bounce."
+    if_found: "Pause runner, rotate pipeline/deploy secrets, rebuild clean IaC config, and hunt commits/artifacts produced after trigger time."
+    if_empty: "Keep open on a blind segment. Dismiss only after verifying the restart and downstream effects, when no attack-related line remains AND (complete required logs do not confirm the triggering event OR the customer confirms this activity with no impact)."
+checklist:
+  - "Distinguish recovery by a second actor from execution of a changed file by an approved job. Verify whether data left separately in data_exfiltration."
+  - "Retain the service stop/restart or kill command as the causal trigger in the timeline even when an admin ticket or KE rule matched it"
+  - "Inspect systemd unit changes, Windows service binary swaps (7040/7045) or CI/CD runner config modifications near the restart"
+  - "Diff post-restart child processes under the service or runner (`persistence.cicd_runner_post_restart_activity`) against the host's baseline"
+  - "Check `tool.downloads`, `persistence.local_accounts`, and SSH channels (`lateral_movement.ssh_network_channels`) triggered post-restart"
+  - "Verify whether new external destinations (`network.new_external`) followed within the activation window and rotate exposed CI/deploy tokens"
+tora_hints:
+  - "Which account and parent process triggered the service restart, process kill or CI/CD runner cycle?"
+  - "Did any child shell, script host or payload downloader start under the restarted service or runner that never ran in the host's baseline?"
+  - "Were service configurations, runner hooks or local accounts modified shortly before the restart activated them?"
+  - "Did the restarted service or runner open connections to a new external destination immediately afterwards?"
+decision_logic: |
+  IF unauthorized tampering is confirmed and execution is linked by process lineage or the same modified artefact hash:
+    VERDICT = CONFIRMED_LIFECYCLE_PERSISTENCE_OR_RUNNER_ABUSE · pause runner, preserve unit/env, rotate CI deploy tokens, rebuild clean IaC
+  ELSE IF the change and post-restart behavior have been verified AND no attack-related line remains AND (complete required logs do not confirm the triggering event OR the customer confirms this activity with no impact):
+    VERDICT = BENIGN_MAINTENANCE_RESTART
+  ELSE IF post-restart telemetry or runner config diff is UNMEASURED despite a dual-use trigger:
+    VERDICT = HOLD_FOR_REVIEW · recall guard keeps case in review until post-restart scope is verified
+  ELSE:
+    VERDICT = NEEDS_HUNT · inspect pipeline logs, runner tokens, and artifact integrity
+expected_outcomes:
+  benign:
+    - "Scheduled OS patching or authorized service restart launching only the standard signed binary and usual build agents"
+  malicious:
+    - "Routine admin service bounce unwittingly activates an attacker-modified systemd unit, Windows binPath, or malicious CI/CD runner hook spawning outbound shells"
+  ambiguous_needs_context:
+    - "Authorized restart followed by an unfamiliar maintenance script or temporary build dependency missing baseline history"
+common_mistakes:
+  - "Dismissing the whole incident as a false positive because an authorized change ticket covered the initial `systemctl restart` or `kill`"
+  - "Restarting or cleaning the CI runner before dumping environment variables/tokens — leaves stolen deployment secrets unrotated"
+escalate_if:
+  - "Unbaselined shell, downloader, or C2 channel spawned immediately after a service/runner restart"
+  - "Compromised CI/CD runner holds production cloud, Kubernetes, or artifact-signing credentials"
+  - "Pre-restart unit/config tamper or downstream SSH lateral hops occurred"
+time_budget:
+  total_minutes: 35
+  per_check:
+    persistence.service_lifecycle_and_cicd_trigger: 6
+    persistence.cicd_runner_post_restart_activity: 8
+    endpoint.new_parent_child: 6
+    endpoint.persistence: 5
+    tool.downloads: 5
+    network.new_external: 5
+branches:
+  - when: {check: network.new_external, fact: new_destinations, above: 0}
+    open: c2_beaconing
+    why: "The host reached external destinations new in its baseline during or after the service/runner restart."
+response_tasks:
+  - id: preserve-cicd_lifecycle_abuse-evidence
+    action: "export tampered unit/service config, runner hooks/logs, triggering pipeline commit refs, and active process tree before pausing"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation of service unit, runner config, and volatile process state"
+    auto_execute: false
+  - id: contain-pause-runner-or-service
+    action: "pause affected CI/CD runner jobs and isolate the runner host after capturing volatile state"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: service
+    service_impact: "builds and automated deployments on this runner queue until another runner takes them"
+    precautions:
+      - "Preserve the restarted service's process tree, runner config and environment variables before stopping the runner"
+    auto_execute: false
+  - id: notify-cicd_lifecycle_abuse-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify DevOps/CI platform owners, repo maintainers, and cloud/release security if deploy tokens or signed artifacts were exposed"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "coordination notice only; drives token rotation and artifact trust audit"
+    precautions:
+      - "Include affected runner name, tampered config path, and commit/pipeline window for artifact audit"
+    auto_execute: false
+  - id: eradicate-clean-runner-persistence
+    action: "remove unauthorised service unit changes, malicious pipeline hooks and planted runner keys"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: service
+    service_impact: "the tampered service unit or runner registration must be re-provisioned from clean IaC"
+    precautions:
+      - "Export modified unit files, runner tokens and recent commit/pipeline trigger refs before deleting them"
+      - "Rotate CI/CD runner tokens and deployment credentials accessible to the host"
+    auto_execute: false
+  - id: verify-cicd_lifecycle_abuse-clean-state
+    action: "verify 0 unauthorized unit/hook edits, rotated CI deploy tokens, baseline-only post-restart children, and clean outbound egress over 24h"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only verification across CI runner and target environments"
+    auto_execute: false
+  - id: recover-restore-clean-runner
+    action: "re-deploy the service or runner from signed configuration and verify baseline-only children"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: service
+    service_impact: "service returns under verified configuration"
+    precautions:
+      - "Verify post-restart child tree shows baseline-only processes before returning runner to production queue"
+    auto_execute: false
+  - id: lessons-gate-runner-config
+    action: "alert on pre-restart unit/runner edits, keep operational restart links intact, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: false
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; this is the incident record"
+    auto_execute: false

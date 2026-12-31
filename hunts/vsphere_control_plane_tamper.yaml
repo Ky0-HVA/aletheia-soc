@@ -1,0 +1,64 @@
+name: vsphere_control_plane_tamper
+title: "vCenter / ESXi control-plane tampering (SSH enabled, permission or account added)"
+hypothesis: |
+  Remote access was enabled on an ESXi host (SSH / shell), or a permission, role
+  or local account was added on the virtualization control plane. Enabling SSH on
+  ESXi to drop an encryptor is the exact pattern Akira, ALPHV and the ESXiArgs
+  campaigns used to ransom whole clusters at the hypervisor layer, below every
+  guest OS. A permission or account added is the escalation that precedes it. Read
+  from `raw.eventTypeId`; lab-testable against a real vCenter event stream.
+mitre_tactics:    ["TA0005", "TA0003", "TA0004"]
+mitre_techniques: ["T1098", "T1543"]
+playbook:         cloud
+schedule:         "*/15 * * * *"
+lookback_days:    7
+tenants:          ["all"]
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time)                          AS actor,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    lower(coalesce(nullIf(JSONExtractString(raw, 'eventTypeId'), ''),
+                   JSONExtractString(raw, 'eventType'))) AS event_type,
+    src_ip,
+    count()                                          AS events,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND ( positionCaseInsensitive(JSONExtractString(raw, 'eventTypeId'), 'ssh.enabled')      > 0
+       OR positionCaseInsensitive(JSONExtractString(raw, 'eventTypeId'), 'shell.enabled')    > 0
+       OR positionCaseInsensitive(JSONExtractString(raw, 'eventTypeId'), 'account.create')   > 0
+       OR positionCaseInsensitive(JSONExtractString(raw, 'eventTypeId'), 'permissionadded')  > 0
+       OR positionCaseInsensitive(JSONExtractString(raw, 'eventTypeId'), 'roleadded')        > 0
+       OR positionCaseInsensitive(JSONExtractString(raw, 'eventTypeId'), 'lockdown')         > 0 )
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), event_type, src_ip
+  HAVING events >= 1
+severity_expr: "5"
+iris:
+  case_title: "vSphere control-plane change — {{ event_type }} on {{ hostname }} ({{ tenant_id }})"
+  classification: "Defense evasion / privilege escalation — hypervisor"
+fixtures:
+  positive:
+    why: "SSH turned on for an ESXi host — hands-on access to the hypervisor"
+    event:
+      hostname: esxi-03
+      user_name: root
+      raw:
+        eventTypeId: esx.audit.ssh.enabled
+  negative:
+    - why: "turning SSH off is hardening — the opposite direction"
+      event:
+        hostname: esxi-03
+        user_name: root
+        raw:
+          eventTypeId: esx.audit.ssh.disabled
+    - why: "an ordinary vCenter login"
+      event:
+        hostname: vcenter01
+        user_name: admin@vsphere.local
+        raw:
+          eventTypeId: vim.event.UserLoginSessionEvent

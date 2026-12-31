@@ -1,0 +1,158 @@
+category: persistence
+description: Persistence — accounts created or made privileged, factors and grants that outlive a password reset, federation trusts, mailbox rules, cloud keys and roles, and on machines the local accounts, services, tasks, autostart keys and remote tools.
+stages: [TA0003, TA0004]
+checks:
+  - identity.directory_changes
+  - identity.privilege_changes
+  - identity.mfa_factor_changes
+  - identity.oauth_grants
+  - identity.federation_changes
+  - identity.mailbox_rules
+  - cloud.new_credentials
+  - cloud.grant_changes
+  - persistence.local_accounts
+  - endpoint.persistence
+  - remote_access.installed
+investigation_phases:
+  - id: 1
+    name: "Account & Privilege Mechanisms"
+    todo: "Audit directory/local accounts created, re-enabled, or elevated to privileged groups, plus hidden mailbox forwarding/delegation rules"
+    checks: ["identity.directory_changes", "identity.privilege_changes", "identity.mailbox_rules", "persistence.local_accounts"]
+    evidence: "New/enabled users (4720/4722), group additions (4728/4732), `authorized_keys`/`/etc/passwd` edits, and Inbox forwarding rules."
+    if_found: "Lock every modified account, group grant, and mailbox rule into coordinated disablement scope — never assume the first item found is the only one."
+    if_empty: "If directory/mailbox/local-account telemetry ran non-BLIND with 0 hits, check authenticator/cloud/host persistence next."
+  - id: 2
+    name: "Authenticator, OAuth & Cloud Trusts"
+    todo: "Enumerate factors, OAuth app consents, federation trusts, and cloud IAM keys/roles that outlive any password reset"
+    checks: ["identity.mfa_factor_changes", "identity.oauth_grants", "identity.federation_changes", "cloud.new_credentials", "cloud.grant_changes"]
+    evidence: "Enrolled MFA devices, consented OAuth apps/scopes, SAML/federation trust modifications, new AWS/GCP/Azure IAM keys, and role trust policies."
+    if_found: "Place all rogue factors, OAuth apps, federation settings, and cloud keys into simultaneous revocation (`eradicate-remove-mechanisms`)."
+    if_empty: "If IdP + cloud audit are present (`0 rows`), persistence did not establish in IdP or cloud IAM."
+  - id: 3
+    name: "Host Persistence & Remote Tools"
+    todo: "Enumerate every host mechanism across ALL touched endpoints (Windows, Linux, macOS): services, scheduled tasks, Run/autostart keys, WMI, startup scripts, macOS LaunchAgents/LaunchDaemons/login items, and installed remote tools"
+    checks: ["endpoint.persistence", "remote_access.installed"]
+    evidence: "EID 4697/7045 services, EID 4698 scheduled tasks, Sysmon 12/13 Run keys, WMI 19-21, cron/systemd units, macOS LaunchAgents/LaunchDaemons, and installed RMM/tunnel binaries."
+    if_found: "Open `remote_access` whenever a remote tool/overlay is present (requiring KE declaration check) and map all host tasks/services for batch cleanup."
+    if_empty: "If host persistence checks are partial (`BLIND` on Linux cron/IIS modules/WMI), flag host blind spots before concluding clean."
+  - id: 4
+    name: "Synthesis"
+    todo: "Verdict, complete inventory of every planted foothold across identity/cloud/host (crediting zero unbaselined item as single), coordinated removal plan, and BLIND report"
+    checks: ["identity.privilege_changes", "identity.mfa_factor_changes", "cloud.new_credentials", "endpoint.persistence"]
+    evidence: "Full cross-plane persistence map ordered chronologically with KE declarations cross-checked."
+    if_found: "Disable all planted access simultaneously after exporting configs, then rebuild/verify no mechanism reappears."
+    if_empty: "Confirm `BENIGN_ENV` only when every mechanism matches verified IT/KE automation and identity + cloud + host telemetry are non-BLIND."
+checklist:
+  - "Accounts created, re-enabled or added to a privileged group or role in the window — and by whom"
+  - "Factors, OAuth consents and federation trusts: each outlives a password reset"
+  - "Mailbox forwarding, delete or move rules and delegations"
+  - "Cloud access keys, login profiles, identity providers, roles and bindings"
+  - "On each machine: local accounts and keys, services, scheduled tasks, autostart keys, WMI, startup and web-root files, remote tools"
+tora_hints:
+  - "Were accounts created, re-enabled, added to privileged groups (`identity.privilege_changes`), or modified locally (`persistence.local_accounts`) in the window?"
+  - "Did any MFA factor, OAuth consent, federation trust, mailbox rule, or cloud IAM key (`cloud.new_credentials`) get planted?"
+  - "What services, scheduled tasks, WMI subscriptions, autostart keys, or remote tools (`remote_access.installed`) appeared across touched hosts?"
+  - "Have IT/KE owners verified each found mechanism — operators routinely plant backups in multiple planes?"
+decision_logic: |
+  IF multiple persistence footholds or unapproved IdP/cloud/host backdoors (MFA/OAuth/federation/cloud key/service/RMM) were planted:
+    VERDICT = CONFIRMED_MULTI_PLANE_PERSISTENCE · export definitions, disable simultaneously, open remote_access if RMM found, remove all items
+  ELSE IF an account/key/task was added by a documented IT/DevOps change (`KE`) AND its `confirm` checks passed or the customer confirmed it AND the persistence and sign-in checks were read non-BLIND with nothing else planted:
+    VERDICT = BENIGN_SANCTIONED_CHANGE
+  ELSE IF host WMI/cron or IdP OAuth/federation audit telemetry is UNMEASURED:
+    VERDICT = HOLD_FOR_REVIEW · audit endpoints and cloud trusts directly before closing
+  ELSE:
+    VERDICT = NEEDS_HUNT · sweep peer hosts/accounts touched by the actor for dormant backup persistence
+expected_outcomes:
+  benign:
+    - "Documented IT onboarding creating a standard account, or DevOps IaC deploying an approved service/runner declared in KE"
+  malicious:
+    - "Attacker pairs a password change with a hidden Inbox rule, a rogue OAuth/MFA factor, and a scheduled task or RMM tool on a foothold host"
+    - "Unbaselined IAM access key or federated SAML signer minted right after initial access"
+  ambiguous_needs_context:
+    - "New local admin account or scheduled task created by an IT script without a matching ticket ID"
+common_mistakes:
+  - "Removing the first scheduled task or resetting the user password and stopping — attackers plant secondary persistence (OAuth/MFA/WMI/second user)"
+  - "Deleting a federation trust or IAM binding immediately without checking who else depends on it or exporting its config first"
+  - "Clearing the host without verifying 24h-48h later that a hidden task/service did not re-spawn the persistence"
+escalate_if:
+  - "Directory privilege escalation (`Domain Admins`), federation trust tamper, or cloud admin role creation occurred"
+  - "Attacker planted persistence in >= 2 planes (identity + endpoint, or host + cloud IAM)"
+  - "Unverified RMM tool or hidden mailbox forwarding rule appeared on an executive or admin account"
+time_budget:
+  total_minutes: 40
+  per_check:
+    identity.privilege_changes: 6
+    identity.mfa_factor_changes: 6
+    identity.oauth_grants: 6
+    cloud.new_credentials: 6
+    endpoint.persistence: 8
+    persistence.local_accounts: 8
+branches:
+  - when: {check: remote_access.installed, fact: new_installs, above: 0}
+    open: remote_access
+    why: "A remote-access tool or overlay was installed in the window: whether IT declared it is KE's answer."
+response_tasks:
+  - id: preserve-persistence-evidence
+    action: "export definitions/hashes of planted services, scheduled tasks, WMI filters, OAuth consent IDs, IAM policies, and Inbox rules before removal"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation of persistence artifacts"
+    auto_execute: false
+  - id: contain-disable-planted
+    action: "disable every account, key and session the checks found planted"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: accounts
+    service_impact: "anything using a disabled item stops"
+    precautions:
+      - "Confirm each item is not a sanctioned change (KE) before disabling it"
+    auto_execute: false
+  - id: notify-persistence-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify IT/IAM owners, affected users, and cloud/workload owners regarding disabled items and the credential rotations eradication will require"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "coordination notice only; aligns verification of legitimate vs rogue changes"
+    precautions:
+      - "Verify ownership of federation trusts and shared service accounts out-of-band before permanent deletion"
+    auto_execute: false
+  - id: eradicate-remove-mechanisms
+    action: "remove each mechanism found — accounts, group memberships, factors, grants, trusts, rules, keys, services, tasks, tools"
+    requires_approval: true
+    approver_role: [ciso]
+    reversible: false
+    blast_radius: enterprise
+    service_impact: "removing a trust or a federation setting changes sign-in for everyone who relies on it"
+    precautions:
+      - "Export each mechanism before removing it"
+      - "Confirm the owner of each trust and group change first"
+    auto_execute: false
+  - id: verify-persistence-clean-state
+    action: "verify 0 re-created tasks/services, clean privileged group/MFA/OAuth state, and 48h clean telemetry before lifting monitoring"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only estate-wide persistence re-check"
+    auto_execute: false
+  - id: recover-restore-known-state
+    action: "restore each account's and each machine's known state, and verify none returned"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: accounts
+    service_impact: "the accounts and machines are as before the incident"
+    precautions:
+      - "Verify every secondary mechanism across identity, cloud, and host was cleared and KE dependencies checked before restoration"
+    auto_execute: false
+  - id: lessons-alert-on-changes
+    action: "alert on privileged-group, factor, consent, federation edits, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: false
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; this is the incident record"
+    auto_execute: false

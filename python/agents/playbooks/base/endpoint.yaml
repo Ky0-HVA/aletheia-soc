@@ -1,0 +1,287 @@
+category: endpoint
+description: Endpoint/EDR alerts (Sysmon process, injection, persistence, malware).
+investigation_phases:
+  - id: 1
+    name: "Entity Graph"
+    todo: "Map every host this user reached, every account logged onto this host, and every internal/external IP or inbound web surface contacted."
+    checks: ["endpoint.logons", "network.new_external", "identity.accounts_from_source", "network.web_inbound"]
+    evidence: "Host `hostname`, acting `user_name`, `src_ip`/`dst_ip`, inbound web exposure (`network.web_inbound`), corroborating detections on this host in 24h, and `host_role` baseline."
+    if_found: "Add co-occurring alerts, external destinations, inbound web origins (`public_service`), and touched accounts/peers to active investigation scope."
+    if_empty: "If no sibling hosts, inbound web sources, or external IPs appear, narrow scope to local host timeline (provided network telemetry is non-BLIND)."
+  - id: 2
+    name: "Process ancestry"
+    todo: "Trace parent -> child process chain (`parent_process_name` -> `process_name` + `cmd_line`, `flagged_pair_history`/`flagged_fleet_prevalence`); note Linux logs lack parent names, elevation (`IntegrityLevel`/`euid`) sits in `raw`, and watch ClickFix `Win+R` `RunMRU` cradles as well as macOS `osascript`/JXA/quarantine xattrs."
+    checks: ["endpoint.process_launches", "endpoint.new_parent_child", "endpoint.process_tree", "tool.binaries", "web_attack.worker_children", "web_attack.privilege_escalation"]
+    evidence: "Sysmon/EDR/auditd/macOS ULS process lines, companion pair/fleet prevalence (`endpoint.flagged_pair_history`, `endpoint.flagged_fleet_prevalence`), web-worker children, token escalation, `file_path`, and hash/signer in `raw`."
+    if_found: "Expand into `c2_beaconing` (suspicious commands), `web_attack` (worker child/escalation), or `credential_access` (privilege/account hop)."
+    if_empty: "If host process logging returned 0 rows, mark endpoint execution BLIND rather than assuming the alert was benign."
+  - id: 3
+    name: "Session reconstruction"
+    todo: "Reconstruct chronological commands, downloads, discovery/AD graph bursts, hidden scanners, DB abuse, LOTL (`ntdsutil`/`netsh portproxy`), K8s node logins/AppArmor containment denials, and defence tampering in the 2h window."
+    checks: ["endpoint.suspicious_commands", "endpoint.socket_shell_line", "endpoint.office_script_line", "endpoint.masquerade_line", "tool.downloads", "endpoint.discovery_burst", "endpoint.domain_recon", "endpoint.defence_evasion", "endpoint.storage_failures", "discovery_scan.scan_tool", "web_attack.database_abuse"]
+    evidence: "Command-line timeline, download URLs (`curl`/`certutil`/`bitsadmin`/ClickFix cradles), SharpHound/AD recon, LOTL commands leaving 0 dropped binaries, AppArmor/K8s node context (`container`), passworded archives (`7z -p`), and log/AV tampering."
+    if_found: "Separate the operator from the earlier actor. Check same-host service stop and recovery, and whether a job executed a changed file by hash. Open cicd_lifecycle_abuse or the matching attack branch. Verify impact separately."
+    if_empty: "If a single scheduled admin script ran without discovery, downloads, DB shells, or tampering, prepare known-environment benign check."
+  - id: 4
+    name: "Persistence check"
+    todo: "Inspect Run/RunOnce keys, services, scheduled tasks, WMI subscriptions, startup files, macOS LaunchAgents/LaunchDaemons, user-writable DLL sideloads, and RMM/tunnel channels (`endpoint.remote_tools`, `network.remote_channels`)."
+    checks: ["endpoint.persistence", "endpoint.remote_tools", "network.remote_channels", "web_attack.staging"]
+    evidence: "Sysmon EID 12/13/19-21, EID 4697/4698, 7045, macOS LaunchAgents/LaunchDaemons, image loads from temp/user dirs, staged archives, and installed RMM or tunnel channels."
+    if_found: "Open `persistence` or `remote_access` branch and catalogue EVERY persistence/tunnel mechanism for simultaneous eradication (attackers plant multiple)."
+    if_empty: "If persistence and remote-channel checks answered 0 rows with Sysmon/auditd/ULS active, document persistence unestablished; otherwise note FIM/registry/macOS BLINDness."
+  - id: 5
+    name: "Lateral movement"
+    todo: "Check outbound/inbound admin sessions (`network.admin_out`, `network.admin_in`), remote-exec artefacts, credential dumping (`endpoint.credential_access`), and estate file spread (`endpoint.file_spread`)."
+    checks: ["endpoint.credential_access", "endpoint.credential_dump_line", "endpoint.remote_exec", "endpoint.file_spread", "network.admin_out", "network.admin_in", "network.fan_out", "lateral_movement.service_logons"]
+    evidence: "Admin-protocol peers, `file_spread` across sibling hosts, `lsass`/SAM access, DB service logons, and fan-out bursts."
+    if_found: "Expand scope across EVERY touched peer host (`lateral_movement`/`discovery_scan`) and EVERY logged-on account (`identity`/`credential_access`)."
+    if_empty: "If 0 outbound hops, 0 `file_spread` hosts, and 0 credential-dump hits across active network/endpoint logs, keep containment scoped to this single host."
+  - id: 6
+    name: "Synthesis"
+    todo: "Merge verdict, ATT&CK techniques, IOCs (hashes from `raw`, C2 IPs, paths), timeline, and explicitly report any telemetry BLIND spots (e.g. missing Sysmon, raw elevation, Linux parent gap)."
+    checks: ["endpoint.process_launches", "endpoint.persistence", "endpoint.credential_access", "endpoint.credential_dump_line", "network.new_external"]
+    evidence: "Stored citations for initial execution, persistence, credential exposure, and spread scope."
+    if_found: "Run 7-phase endpoint IR (preserve tree/connections/binary -> isolate -> kill/clean -> verify 0 persistence -> release -> notify -> close)."
+    if_empty: "If evidence is purely from an unverified single alert with key host/network telemetry BLIND, hold for analyst review."
+response_tasks:
+  - id: preserve-endpoint-volatile-evidence
+    action: "capture running process list, open network connections, memory (if active), and binary SHA256 hashes before isolating or killing processes"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only volatile forensic capture"
+    auto_execute: false
+  - id: contain-isolate-host
+    action: "isolate the host"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: single_host
+    service_impact: "the host loses the network; on a server its service stops, and host_role=server needs L3"
+    precautions:
+      - "Capture the process list and open connections before isolating"
+    auto_execute: false
+  - id: notify-endpoint-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify host user, server/application owner (when host_role=server), and escalate to L3/CISO if credentials or lateral movement occurred"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "communication only"
+    precautions:
+      - "State server dependencies and required account resets cleanly"
+    auto_execute: false
+  - id: eradicate-kill-process-remove-persistence
+    action: "kill the malicious process + remove its persistence"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: single_host
+    service_impact: "may need a restart"
+    precautions:
+      - "Hash and collect the binary and its persistence entries before removing them"
+    auto_execute: false
+  - id: verify-endpoint-clean-persistence
+    action: "re-run endpoint.persistence, endpoint.remote_tools, and network.new_external after eradication and monitor the host cleanly for 48h"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only verification of clean host state"
+    auto_execute: false
+  - id: recover-release-host
+    action: "release the host and return it to service"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: single_host
+    service_impact: "the host's network returns"
+    precautions:
+      - "Release only once eradication is verified — no persistence remains"
+    auto_execute: false
+  - id: lessons-record-endpoint
+    action: "record root cause, detection tuning, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; this is the incident record"
+    auto_execute: false
+checklist:
+  - "Pull the full process tree (`endpoint.process_tree`, `pid`/`ppid`) and check module loads (`image_loaded` in `raw`) around the flagged event"
+  - "Inspect binary hashes (`indicators`: Sysmon Hashes / EDR SHA256) and signer status in `raw` via threat intel — compare file_hash and process_hash where collected. A TI miss leaves reputation unknown"
+  - "Check `endpoint.file_spread` across the whole tenant to see whether this binary/command hit one host or an entire fleet"
+  - "Audit `endpoint.persistence`, `endpoint.remote_tools`, `network.remote_channels`, and macOS LaunchAgents/LaunchDaemons completely before cleanup — attackers rarely plant only one mechanism"
+  - "Check Linux Kubernetes worker node alerts (`node_login_after_container_alert`, `containment_apparmor_denial`) against `container` pod/escape activity, and recognize living-off-the-land (`lotl_volt_typhoon`), passworded archives (`7z -p`), and ClickFix `RunMRU` patterns that drop no malicious PE binary"
+  - "Verify `endpoint.credential_access` and `network.admin_out` to decide if account resets and sibling host containment are required"
+  - "Rule out sanctioned IT deployment, patching, RMM, or backup tools before isolating a production server: a `known_env` entry whose `confirm` checks passed or a change record decides it; multi-host baseline history and the service account check only support that reading"
+decision_logic: |
+  IF malicious process/binary (`new_parent_child` or unsigned temp-path payload) paired with persistence, credential dump, defence tampering, or lateral/C2 follow-on:
+    VERDICT = CONFIRMED_ENDPOINT_COMPROMISE · preserve volatile state, isolate host, clean persistence, check credential_access and lateral_movement
+  ELSE IF suspicious LOLBin/download ran once with no persistence/spread and telemetry gaps remain:
+    VERDICT = SUSPECTED_ENDPOINT_COMPROMISE · isolate pending binary sample analysis and verify raw IntegrityLevel/hashes
+  ELSE IF process, signer, parent and path match authorized work AND persistence, spread and outbound checks were complete AND no attack-related line remains AND (complete required logs do not confirm the triggering event OR the customer confirms this activity with no impact):
+    VERDICT = BENIGN_ADMINISTRATION
+  ELSE:
+    VERDICT = HOLD_FOR_REVIEW · confirm binary provenance and account authorization out-of-band
+expected_outcomes:
+  benign:
+    - "Approved IT software deployment, SCCM/Intune/Ansible script, or signed vendor updater matching fleet-wide baseline (`file_spread` history)"
+    - "Developer/admin running documented diagnostic script under their standard interactive context with no persistence or external C2"
+  malicious:
+    - "Office/browser/service spawns encoded PowerShell or shell (`new_parent_child`) followed by temp binary download (`tool.downloads`), Run-key persistence, or LSASS read"
+    - "User-writable DLL sideloading or hidden script execution followed by outbound connection to first-seen external IP"
+  ambiguous_needs_context:
+    - "Single dual-use administrative command (`sc`/`systemctl`/`net`/`whoami`) without clear change ticket or follow-on malicious activity"
+common_mistakes:
+  - "Isolating or rebooting an endpoint before capturing its volatile process tree, open sockets, and unbacked payload file"
+  - "Checking only the trigger process while missing sibling persistence, RMM backdoors (`endpoint.remote_tools`), or credential dumps (`endpoint.credential_access`)"
+  - "Assuming 0 child processes on Linux or 0 elevation signals means low-privilege benign without checking raw `euid` or `IntegrityLevel`"
+escalate_if:
+  - "Affected host is a server/domain controller (`host_role=server`) or crown-jewel asset"
+  - "Credential dumping (`endpoint.credential_access`), log/AV tampering (`endpoint.defence_evasion`), or lateral spread occurred"
+  - "The same malicious binary or command appeared on multiple hosts (`endpoint.file_spread`)"
+time_budget:
+  total_minutes: 35
+  per_check:
+    endpoint.process_launches: 5
+    endpoint.new_parent_child: 3
+    endpoint.suspicious_commands: 5
+    endpoint.persistence: 5
+    endpoint.credential_access: 5
+    endpoint.file_spread: 5
+tora_hints:
+  - "How many OTHER hosts in the tenant ran the same process_name or cmd_line, and since when — one machine, or the whole estate?"
+  - "Has this parent→child pair run on this host before, or is this the first time in its history here (on Linux, where no parent is recorded, the child alone)?"
+  - "Which account ran the flagged process — SYSTEM, root, an admin, a service account or an ordinary user — and has it run processes on this host before (elevation is only in raw: Windows IntegrityLevel, auditd euid)?"
+  - "Was the binary written or downloaded to this host shortly before it first ran (file_path, or a curl/certutil/bitsadmin cmd_line)?"
+  - "Did this host connect out to an external dst_ip in the minutes after the flagged binary ran, to an address it had never reached before (only rows that carry the hostname show it; a firewall names the host by its src_ip)?"
+  - "Is there a benign reading — software deployment, patching, backup, RMM or an admin script: a service or admin account, many hosts, a schedule, a long history — and which fact would separate it from an attacker using the same tool?"
+scope:
+  pivot: hostname
+checks:
+  - endpoint.process_launches
+  - endpoint.new_parent_child
+  - endpoint.suspicious_commands
+  - endpoint.socket_shell_line
+  - endpoint.office_script_line
+  - endpoint.masquerade_line
+  - web_attack.staging
+  - endpoint.process_tree
+  - tool.binaries
+  - tool.downloads
+  - endpoint.persistence
+  - endpoint.defence_evasion
+  - endpoint.storage_failures
+  - endpoint.discovery_burst
+  - endpoint.domain_recon
+  - endpoint.credential_access
+  - endpoint.credential_dump_line
+  - endpoint.remote_tools
+  - endpoint.remote_exec
+  - endpoint.logons
+  - endpoint.file_spread
+  - discovery_scan.scan_tool
+  - network.new_external
+  - network.admin_out
+  - network.admin_in
+  - network.fan_out
+  - network.remote_channels
+  - network.web_inbound
+  - web_attack.worker_children
+  - web_attack.database_abuse
+  - web_attack.privilege_escalation
+  - identity.accounts_from_source
+  - lateral_movement.service_logons
+branches:
+  - when: {check: endpoint.credential_access, fact: hits, above: 0}
+    open: identity
+    entries: {check: endpoint.logons, fact: accounts, kind: user}
+    why: "Credentials left the host: every account that logged on here (endpoint.logons) is in scope and gets the identity checks."
+  - when: {check: network.admin_out, fact: new_peers, above: 0}
+    open: lateral_movement
+    why: "The host opened admin-protocol sessions to internal peers new in its baseline."
+  - when: {check: network.admin_in, fact: new_sources, above: 0}
+    open: lateral_movement
+    entries: {fact: new_source_ips, kind: ip}
+    why: "A peer new in the host's baseline reached it over an admin protocol, a remote tool's port or a VPN."
+  - when: {check: endpoint.remote_exec, fact: new_artefacts, above: 0}
+    open: lateral_movement
+    why: "Something ran here at another machine's command, new in the host's baseline."
+  - when: {check: network.fan_out, fact: peak_hosts, above: 10, strong: 20}
+    open: discovery_scan
+    why: "The host tried more than a client's handful of internal hosts within one hour; past 20 it is a sweep."
+  - when: {check: network.fan_out, fact: peak_ports, above: 10, strong: 20}
+    open: discovery_scan
+    why: "The host tried more distinct ports within one hour than a domain client uses; past 20 it is a sweep."
+  - when: {check: discovery_scan.scan_tool, fact: runs, above: 0}
+    open: discovery_scan
+    why: "A scanner ran here, by name or by the shape of its command — a precise scan stays under any fan-out threshold."
+  - when: {check: endpoint.remote_tools, fact: tools, above: 0}
+    open: remote_access
+    why: "A remote-access tool or a VPN/overlay client ran on the host; whether IT declared it is the known environment's answer (KE)."
+  - when: {check: network.remote_channels, fact: hits, above: 0}
+    open: remote_access
+    why: "The host talked to a remote-access or VPN/overlay service by its port, App-ID or vendor name."
+  - when: {check: network.web_inbound, fact: connections, above: 0}
+    open: public_service
+    why: "The host is a server answering web connections from outside: the public-service questions apply."
+  - when: {check: web_attack.worker_children, fact: shells, above: 0}
+    open: web_attack
+    why: "A shell or a living-off-the-land binary ran under a web worker on the host: code ran through the service."
+  - when: {check: endpoint.persistence, fact: hits, above: 0}
+    open: persistence
+    why: "A service, scheduled task, autostart key, WMI subscription, startup file or a module loaded from a user-writable directory: operators plant more than one."
+  - when: {check: endpoint.credential_access, fact: hits, above: 0}
+    open: credential_access
+    why: "LSASS, the SAM or SECURITY hive, ntds.dit or a key store was read on the host: whose credentials, and where they were used next."
+  - when: {check: endpoint.discovery_burst, fact: most_tools, above: 2, strong: 4}
+    open: discovery_scan
+    why: "One account ran three or more distinct discovery commands (net, nltest, whoami, systeminfo…) on the host, five or more at high confidence: it is mapping the estate, and a scan by command line stays under any fan-out threshold."
+  - when: {check: endpoint.discovery_burst, fact: directory_tools, above: 0}
+    open: discovery_scan
+    why: "A directory export tool (adfind, dsquery, ldifde, csvde) ran on the host: one run lists every account and machine of the domain (ATT&CK T1087.002)."
+  - when: {check: endpoint.domain_recon, fact: queries, above: 0}
+    open: discovery_scan
+    why: "A command listed the domain's admin groups, controllers or trusts, or ran BloodHound: the account is choosing targets."
+  - when: {check: endpoint.defence_evasion, fact: hits, above: 0}
+    open: ransomware
+    why: "Logs cleared, a security tool tampered with or recovery data deleted — the ransomware precursor, and the short window before encryption."
+  - when: {check: endpoint.suspicious_commands, fact: hits, above: 0}
+    open: c2_beaconing
+    why: "A command hid what it ran or pulled a payload in from outside — the channel it came over, or the proxy it set up, is the command channel to find."
+  - when: {check: web_attack.staging, fact: runs, above: 0}
+    open: data_exfiltration
+    why: "Data was archived, dumped or synced on the host — where it went decides the exfiltration."
+  - when: {check: web_attack.database_abuse, fact: hits, above: 0}
+    open: web_attack
+    why: "The database service on the host ran a shell, or the statements that make it a command runner: code ran through a service, whichever service it was."
+  - when: {check: web_attack.privilege_escalation, fact: commands, above: 0}
+    open: credential_access
+    why: "A command on the host went for SYSTEM or root (a Potato, a token tool, an escalation survey): from there every logged-on credential is readable."
+  - when: {check: endpoint.process_tree, fact: escalations, above: 0}
+    open: credential_access
+    why: "A process ran as SYSTEM or root under a parent of another account: the account changed, whatever the tool was called, and every logged-on credential is readable from there."
+  - when: {check: identity.accounts_from_source, fact: most_failures, above: 2, strong: 5}
+    open: credential_access
+    entries: {fact: accounts_failed, kind: user}
+    why: "This machine's address failed repeatedly as one account, more than five times at high confidence: a guess from inside. Each account it guessed gets the credential checks."
+  - when: {check: identity.accounts_from_source, fact: accounts_failed, above: 1, strong: 5}
+    open: credential_access
+    entries: {fact: accounts_reached, kind: user}
+    why: "This machine's address failed against several accounts, more than five at high confidence: a spray from inside. Each account it then signed in as gets the credential checks."
+  - when: {check: lateral_movement.service_logons, fact: new_targets, above: 0}
+    open: lateral_movement
+    entries: {fact: new_targets, kind: host}
+    why: "This machine logged on to a database, or opened a database port on a peer, it never used: the hop no admin protocol shows. Each target gets the move's checks."
+  - when: {check: endpoint.domain_recon, fact: queries, above: 0}
+    open: identity
+    entries: {fact: accounts, kind: user}
+    why: "The account that listed the domain's admins or collected the directory gets the identity checks, replication among them: the step before it is the directory."
+  - when: {check: endpoint.process_launches, fact: lifecycle_cmds, above: 0}
+    open: cicd_lifecycle_abuse
+    why: "A service control utility, process-kill binary, or CI/CD runner ran on the host: check whether a service restart, process termination or runner cycle activated a planted payload."
+  - when: {check: endpoint.process_launches, fact: cicd_children, above: 0}
+    open: cicd_lifecycle_abuse
+    why: "A CI/CD runner spawned child processes on the host in the incident window: check whether post-restart or pipeline activity diverges from the host's baseline."

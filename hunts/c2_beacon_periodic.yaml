@@ -1,0 +1,88 @@
+name: c2_beacon_periodic
+title: "Beaconing — a host calling one destination on a regular rhythm"
+hypothesis: |
+  A C2 implant sleeps, wakes, calls home and sleeps again: the gaps between its connections to one
+  destination and port stay close to one interval (a jitter of ±20% still reads as one), for hours,
+  and what it sends each time is about the same size. A person, a download or a sync does not keep
+  a rhythm (the previous version counted 100 connections across 12 hours, which an
+  irregular stream meets and a 30-minute beacon does not).
+
+  Read from soc.network_pairs_daily, which keeps per source, destination, port and day the distinct
+  seconds a pair connected, the median gap and its median absolute deviation, and how much the
+  bytes sent per record vary. A day is a beacon day when the pair connected on at least 20 distinct
+  seconds over at least 6 hours, the median gap is 10 s or more (shorter is a stream, not a sleep),
+  the deviation is at most 20% of it, and the sizes vary by at most half their mean when they are
+  recorded. NTP (123) keeps a rhythm by design and is left out. One finding per pair; the raw
+  records are read back only for those pairs, for the simulator's provenance.
+
+  How common the destination is decides the level: an external one only one or two of the tenant's
+  hosts reach in 30 days is 4 (rare); three to nine is 3; ten or more is a fleet service
+  (updates, telemetry, monitoring) and an internal destination is a pivot to correlate, both leads
+  (2) in soc.hunt_leads. A service the tenant approves is declared in its known environment.
+  An interval past about 70 minutes leaves fewer than 20 contacts a day and is not read here.
+mitre_tactics:    ["TA0011"]
+mitre_techniques: ["T1071", "T1573"]
+playbook:         network
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    2
+sql: |
+  WITH
+    beacons AS (
+      SELECT
+        src_ip, dst_ip, dst_port,
+        count()                                   AS beacon_days,
+        sum(seconds)                              AS contacts,
+        round(median(iv_median))                  AS interval_s,
+        round(max(iv_mad / iv_median), 3)         AS jitter,
+        round(max(bo_cv), 3)                      AS size_cv,
+        -- Not `AS first_seen`: an alias is read before the column, so the WHERE below would hold an aggregate.
+        min(first_seen)                           AS first_contact,
+        max(last_seen)                            AS last_contact,
+        isIPAddressInRange(dst_ip, '10.0.0.0/8') OR isIPAddressInRange(dst_ip, '172.16.0.0/12')
+          OR isIPAddressInRange(dst_ip, '192.168.0.0/16') AS internal
+      FROM soc.network_pairs_daily FINAL
+      WHERE tenant_id = '{{ tenant_id }}'
+        -- Recomputed in the window: today's days, and an old day a backfill just landed.
+        AND updated_at > now() - INTERVAL {{ lookback_days }} DAY
+        AND src_ip != dst_ip
+        AND dst_port != 123
+        AND seconds >= 20
+        AND dateDiff('second', first_seen, last_seen) >= 21600
+        AND iv_median >= 10
+        AND iv_mad <= 0.2 * iv_median
+        AND (bo_cv < 0 OR bo_cv <= 0.5)
+      GROUP BY src_ip, dst_ip, dst_port
+    ),
+    prevalence AS (
+      SELECT dst_ip, dst_port, uniqExact(src_ip) AS sources_in_tenant
+      FROM soc.network_pairs_daily FINAL
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND day >= today() - 30
+        AND (dst_ip, dst_port) IN (SELECT dst_ip, dst_port FROM beacons)
+      GROUP BY dst_ip, dst_port
+    )
+  SELECT
+    b.src_ip AS src_ip, b.dst_ip AS dst_ip, b.dst_port AS dst_port,
+    b.beacon_days AS beacon_days, b.contacts AS contacts, b.interval_s AS interval_s,
+    b.jitter AS jitter, b.size_cv AS size_cv, p.sources_in_tenant AS sources_in_tenant,
+    b.internal AS internal,
+    multiIf(b.internal OR p.sources_in_tenant >= 10, 2, p.sources_in_tenant <= 2, 4, 3) AS top_severity,
+    e.sim_run_id AS sim_run_id, e.sim_scenario AS sim_scenario, e.event_ids AS event_ids,
+    b.first_contact AS first_seen, b.last_contact AS last_seen
+  FROM beacons AS b
+  LEFT JOIN prevalence AS p ON p.dst_ip = b.dst_ip AND p.dst_port = b.dst_port
+  LEFT JOIN (
+    SELECT src_ip, dst_ip, toUInt32(greatest(ifNull(dst_port, 0), 0)) AS port,
+           {{ provenance }},
+           count() AS records
+    FROM soc.events_all
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND ({{ window }} OR time >= now() - INTERVAL {{ lookback_days }} DAY)
+      AND (src_ip, dst_ip) IN (SELECT src_ip, dst_ip FROM beacons)
+    GROUP BY src_ip, dst_ip, port
+  ) AS e ON e.src_ip = b.src_ip AND e.dst_ip = b.dst_ip AND e.port = b.dst_port
+severity_expr: "top_severity"
+iris:
+  case_title: "Beaconing — {{ src_ip }} → {{ dst_ip }}:{{ dst_port }} every ~{{ interval_s }}s ({{ tenant_id }})"
+  classification: "Command and control"

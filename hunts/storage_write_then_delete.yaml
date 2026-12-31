@@ -1,0 +1,49 @@
+name: storage_write_then_delete
+title: "Cloud storage write then delete of the same object — an automated client testing its access"
+hypothesis: |
+  An autonomous attack framework (Unit 42, ARTEX, 2026-11-11) checks its own work: it writes an
+  object to a bucket and deletes the same object minutes later, to learn whether the credential it
+  found can write. A person or an application keeps what it writes; a write and delete of one key by
+  one principal within five minutes is a capability test. From two addresses it is also what a queue of work on S3
+  leaves, one machine writing and another reading and removing, so that is kept as a lead (severity 2). Reads the
+  CloudTrail eventName the gateway maps to `rule_id`; S3 object operations reach CloudTrail only when data events
+  are on for the bucket, and without them this hunt matches nothing. Build pipelines that write a
+  temporary object and remove it are the tuning this hunt expects.
+mitre_tactics:    ["TA0009"]
+mitre_techniques: ["T1530"]
+playbook:         cloud
+schedule:         "*/30 * * * *"
+lookback_days:    1
+tenants:          ["all"]
+sql: |
+  SELECT
+    argMin(user_name, time)                                    AS principal,
+    user_key,
+    min(user_key_basis)                                        AS user_key_basis,
+    -- The first address it called from: a row that grows between two runs keeps it, and with it its case. `addresses` lists them all.
+    argMin(src_ip, time)                                       AS client_ip,
+    uniqExact(src_ip)                                          AS distinct_addresses,
+    groupUniqArray(20)(src_ip)                                 AS addresses,
+    JSONExtractString(raw, 'requestParameters', 'bucketName')  AS bucket,
+    JSONExtractString(raw, 'requestParameters', 'key')         AS object_key,
+    minIf(time, rule_id = 'PutObject')                         AS written_at,
+    maxIf(time, rule_id = 'DeleteObject')                      AS deleted_at,
+    {{ provenance }},
+    min(time)                                                  AS first_seen,
+    max(time)                                                  AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 6003
+    AND rule_id IN ('PutObject', 'DeleteObject')
+    AND user_name IS NOT NULL
+    AND JSONExtractString(raw, 'requestParameters', 'key') != ''
+  GROUP BY user_key, ifNull(user_key, user_name), bucket, object_key
+  HAVING countIf(rule_id = 'PutObject') > 0
+     AND countIf(rule_id = 'DeleteObject') > 0
+     AND deleted_at >= written_at
+     AND dateDiff('second', written_at, deleted_at) <= 300
+severity_expr: "4 if distinct_addresses == 1 else 2"
+iris:
+  case_title: "Storage write-then-delete test — {{ principal }} on {{ bucket }}/{{ object_key }} ({{ tenant_id }})"
+  classification: "Discovery — cloud storage access test"

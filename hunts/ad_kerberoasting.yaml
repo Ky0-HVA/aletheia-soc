@@ -1,0 +1,120 @@
+name: ad_kerberoasting
+title: "Kerberoasting — RC4 service ticket requested for non-machine SPN"
+hypothesis: |
+  An Active Directory user requested a Kerberos TGS service ticket (Security Event
+  ID 4769) encrypted with weak RC4 (`0x17`/`0x18`/`23`/`24`) for a service account
+  SPN rather than `krbtgt` or a machine account (`$`). Adversaries harvest RC4 TGS
+  tickets (`T1558.003`) to crack weak service-account passwords offline. Detected from
+  `win_eid_4769` across both direct Windows Security forwarding and Wazuh
+  `eventchannel` nested fields.
+mitre_tactics:    ["TA0006"]
+mitre_techniques: ["T1558.003"]
+playbook:         identity
+schedule:         "*/20 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time)                          AS actor,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    argMax(src_ip, time)                             AS src_ip,
+    coalesce(nullIf(JSONExtractString(raw, 'ServiceName'), ''),
+             JSONExtractString(raw, 'data', 'win', 'eventdata', 'serviceName')) AS service_name,
+    coalesce(nullIf(JSONExtractString(raw, 'TicketEncryptionType'), ''),
+             JSONExtractString(raw, 'data', 'win', 'eventdata', 'ticketEncryptionType')) AS enc_type,
+    count()                                          AS ticket_requests,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id = 'win_eid_4769'
+    AND lower(coalesce(nullIf(JSONExtractString(raw, 'TicketEncryptionType'), ''),
+                       JSONExtractString(raw, 'data', 'win', 'eventdata', 'ticketEncryptionType'))) IN
+          ('0x17', '0x18', '23', '24')
+    AND lower(coalesce(nullIf(outcome, ''),
+                       nullIf(JSONExtractString(raw, 'Status'), ''),
+                       JSONExtractString(raw, 'data', 'win', 'eventdata', 'status'))) IN
+          ('success', '0x0', '0')
+    AND NOT (
+      lower(coalesce(nullIf(JSONExtractString(raw, 'ServiceName'), ''),
+                     JSONExtractString(raw, 'data', 'win', 'eventdata', 'serviceName'))) IN ('krbtgt')
+      OR coalesce(nullIf(JSONExtractString(raw, 'ServiceName'), ''),
+                  JSONExtractString(raw, 'data', 'win', 'eventdata', 'serviceName')) ILIKE 'krbtgt/%'
+      OR coalesce(nullIf(JSONExtractString(raw, 'ServiceName'), ''),
+                  JSONExtractString(raw, 'data', 'win', 'eventdata', 'serviceName')) LIKE '%$'
+    )
+    AND NOT (match(user_name, '\\$(@|$)'))
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), service_name, enc_type
+  HAVING ticket_requests >= 1
+severity_expr: "4"
+iris:
+  case_title: "Kerberoasting RC4 ticket — {{ service_name }} by {{ actor }} ({{ tenant_id }})"
+  classification: "Credential access"
+fixtures:
+  positive:
+    why: "user requests an RC4 (0x17) TGS ticket for a non-machine service principal SPN"
+    event:
+      rule_id: win_eid_4769
+      user_name: svc_user
+      hostname: win-dc01
+      src_ip: "192.0.2.10"
+      outcome: success
+      raw:
+        ServiceName: "mssql_svc/sqlserver.example.local"
+        TicketEncryptionType: "0x17"
+        Status: "0x0"
+  negative:
+    - why: "AES-256 (0x12) service ticket is normal modern Kerberos operation"
+      event:
+        rule_id: win_eid_4769
+        user_name: svc_user
+        hostname: win-dc01
+        outcome: success
+        raw:
+          ServiceName: "mssql_svc/sqlserver.example.local"
+          TicketEncryptionType: "0x12"
+          Status: "0x0"
+    - why: "krbtgt service ticket requests are excluded from Kerberoasting SPN detection"
+      event:
+        rule_id: win_eid_4769
+        user_name: svc_user
+        hostname: win-dc01
+        outcome: success
+        raw:
+          ServiceName: "krbtgt"
+          TicketEncryptionType: "0x17"
+          Status: "0x0"
+    - why: "machine account target SPN ending in $ is normal computer ticket renewal"
+      event:
+        rule_id: win_eid_4769
+        user_name: svc_user
+        hostname: win-dc01
+        outcome: success
+        raw:
+          ServiceName: "WIN-DC01$"
+          TicketEncryptionType: "0x17"
+          Status: "0x0"
+    - why: "machine account requestor in UPN HOST$@REALM form is excluded"
+      event:
+        rule_id: win_eid_4769
+        user_name: "WIN-DC01$@EXAMPLE.LOCAL"
+        hostname: win-dc01
+        outcome: success
+        raw:
+          ServiceName: "mssql_svc/sqlserver.example.local"
+          TicketEncryptionType: "0x17"
+          Status: "0x0"
+    - why: "bare machine account requestor ending in $ is excluded"
+      event:
+        rule_id: win_eid_4769
+        user_name: "WIN-DC01$"
+        hostname: win-dc01
+        outcome: success
+        raw:
+          ServiceName: "mssql_svc/sqlserver.example.local"
+          TicketEncryptionType: "0x17"
+          Status: "0x0"

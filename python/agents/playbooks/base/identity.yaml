@@ -1,0 +1,253 @@
+category: identity
+description: Identity/IdP alerts (MFA abuse, impossible travel, brute-force success, OAuth grant, federation change, unmanaged device).
+investigation_phases:
+  - id: 1
+    name: "Entity Graph"
+    todo: "Map which hosts, VPN/SSO gateways, SaaS applications, and peer accounts this principal and source IP touched"
+    checks: ["identity.signins_by_source", "identity.accounts_from_source", "identity.hosts_logged_on"]
+    evidence: "Alert `user_name`, `src_ip`, ASN/Geo/device, SaaS/app targets, logon hosts, and 24h sibling alerts on user or IP."
+    if_found: "Lock the account, every source IP, and every touched host/app into case scope."
+    if_empty: "If user or IP mapping fails (`BLIND`), extract principal and IP from raw IdP/VPN/AD lines before proceeding."
+  - id: 2
+    name: "Sign-in history"
+    todo: "Review 30-day successful + failed sign-ins for this account and source IP, plus raw IdP/VPN lines for device posture, user-agent, and MFA challenge details"
+    checks: ["identity.signins_by_source", "identity.failures_then_success", "identity.vpn_sources", "identity.dormancy", "identity.logon_type_profile"]
+    evidence: "30d login history by IP/ASN/device, spray/brute failures preceding success, dormancy break, and service-account logon types."
+    if_found: "Expand scope if IP/device is first-seen, preceded by password spray (`failures_then_success`), or wakes a dormant/service account."
+    if_empty: "If source IP, ASN, device and MFA match this user's 30d history, that supports the travel/geo benign reading only: keep the case open until Post-auth activity (`identity.activity_after_signin`, `identity.mailbox_rules`, `identity.oauth_grants`) and Authenticator changes (`identity.mfa_factor_changes`) answer non-BLIND with nothing found."
+  - id: 3
+    name: "Post-auth activity"
+    todo: "Inspect everything the account DID in the 2h AFTER the flagged sign-in: M365/Workspace mailbox rules (`o365_mail_exfil_setup` — note `email` mail-flow playbook is parked, so `identity` owns live BEC/Inbox rules), OAuth consents (`oauth_grant_baseline`), admin shares, DCSync/Kerberoast (`kerberoast_baseline`), or edge appliance admin sessions (`public_service.appliance_admin`)"
+    checks: ["identity.activity_after_signin", "identity.mailbox_rules", "identity.oauth_grants", "identity.admin_share_sweep", "identity.dcsync", "identity.kerberoast", "public_service.appliance_admin"]
+    evidence: "Post-auth API/audit events, Inbox forwarding/delete rules (`New-InboxRule`), OAuth consents vs `identity.oauth_grant_baseline`, EID 5140/5145/4662/4769 vs `identity.kerberoast_baseline`, and VPN/edge firewall appliance admin sessions (`edge_appliance_exploitation`)."
+    if_found: "Trace the session to a distinct action and target outcome. Check for approved work, misuse of the same account and actions outside the session. Open `credential_access`, `lateral_movement` or `public_service` as relevant, and `data_exfiltration` on a mailbox rule, forwarding or delegation. Verify mail transfer separately."
+    if_empty: "If post-auth activity shows routine benign work (audit logs healthy and non-BLIND), risk drops sharply; if audit logs or M365 traces are missing, mark `UNMEASURED`."
+  - id: 4
+    name: "Authenticator changes"
+    todo: "Audit MFA enrollments, push-fatigue bursts (`mfa_prompts`), recovery email/phone edits, privilege changes, and federation/directory trust edits"
+    checks: ["identity.mfa_factor_changes", "identity.mfa_prompts", "identity.privilege_changes", "identity.directory_changes", "identity.federation_changes"]
+    evidence: "MFA factor adds/deletes, push spam followed by accept, privilege group additions, AD/IdP federation/SSO certificate edits."
+    if_found: "Test unauthorized enrollment against the approved change and the actor's session. Open `persistence` and document any later use. Request analyst approval for revocation only after scoping affected sessions and trusts."
+    if_empty: "If 0 authenticator, privilege, or federation edits occurred (IdP audit present), no attacker IdP persistence was planted."
+  - id: 5
+    name: "Blast radius"
+    todo: "Check how many OTHER accounts (including decoy/canary usernames in `idp_canary_username_probe`, which have NO real human owner) the same source IP touched, and map what this account owns"
+    checks: ["identity.accounts_from_source", "identity.hosts_logged_on", "identity.logon_type_profile"]
+    evidence: "Distinct user accounts or canary usernames authenticating from the same `src_ip`, reachable hosts, edge appliance admin roles, and service-account Blast Radius."
+    if_found: "Escalate immediately on canary username hits (active enumeration/leak, zero benign owner), add every shared-source targeted account, and add reachable hosts (`endpoint`/`lateral_movement`) to scope."
+    if_empty: "If `src_ip` touched only this single real account with 0 canary probes and standard non-privileged scope, keep blast radius single-user."
+  - id: 6
+    name: "Synthesis"
+    todo: "Verdict + MITRE map + IOCs + timeline; distinguish genuine compromise from VPN/travel, confirm MFA/post-auth log health, and list impacted accounts"
+    checks: ["identity.signins_by_source", "identity.activity_after_signin", "identity.mfa_factor_changes", "identity.accounts_from_source"]
+    evidence: "Unified timeline of failures, flagged login, MFA prompt/enrollment, post-auth actions, and multi-account source fan-in."
+    if_found: "Execute 7-phase response carefully honoring `identity.logon_type_profile` for service accounts before credential resets."
+    if_empty: "Confirm benign travel/ISP change only when post-auth, MFA factor, and multi-account spray checks are non-BLIND and verified with user."
+response_tasks:
+  - id: preserve-identity-audit-evidence
+    action: "export the IdP sign-in logs, OAuth app consent IDs, MFA method diff, and Inbox rules before revoking tokens or deleting factors"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only snapshot of identity and session audit trail"
+    auto_execute: false
+  - id: contain-revoke-sessions-reset
+    action: "revoke sessions + reset credentials"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: accounts
+    service_impact: "the user signs in again; anything using this credential fails until it is updated"
+    precautions:
+      - "Check identity.logon_type_profile: a service account's reset breaks its services"
+    auto_execute: false
+  - id: notify-identity-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify the affected user, manager/IT service desk, and mail/cloud admins if OAuth apps, Inbox rules, or federation settings were altered"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "notification and out-of-band user verification only"
+    precautions:
+      - "Contact the user via an independent channel (never send confirmation to a potentially hijacked mailbox)"
+    auto_execute: false
+  - id: eradicate-remove-auth-methods
+    action: "remove attacker-added auth methods and consents"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: accounts
+    service_impact: "the removed factors and app consents must be enrolled again by their owner"
+    precautions:
+      - "Confirm with the owner which factors and consents are theirs"
+    auto_execute: false
+  - id: verify-identity-clean-state
+    action: "verify 0 active refresh tokens, 0 unauthorized MFA/OAuth/Inbox forwarding rules, and clean sign-in behavior over 24h"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only identity hygiene verification"
+    auto_execute: false
+  - id: recover-restore-account
+    action: "restore the account's state"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: accounts
+    service_impact: "the account works as before the incident"
+    precautions:
+      - "Verify user out-of-band identity, clean endpoint status, and newly enrolled phishing-resistant MFA before re-enabling"
+    auto_execute: false
+  - id: lessons-record-identity
+    action: "record root cause, detection/MFA gap, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: false
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; this is the incident record"
+    auto_execute: false
+checklist:
+  - "Inspect `identity.signins_by_source`, `identity.failures_then_success`, and raw IdP/VPN log lines (for device posture and MFA method) across 30 days"
+  - "Examine `identity.activity_after_signin` (especially `identity.mailbox_rules` and `identity.oauth_grants`) within 2h after the login — post-auth actions decide stolen sessions"
+  - "Check `identity.mfa_factor_changes`, `identity.mfa_prompts`, `identity.privilege_changes`, and `identity.federation_changes` for MFA fatigue, rogue devices, or federation backdoors"
+  - "Check `identity.accounts_from_source` to see if one source IP hit multiple accounts (password spray / AiTM phishing infra)"
+  - "Check `identity.logon_type_profile`, `identity.hosts_logged_on`, `identity.dcsync`, `identity.kerberoast`, `public_service.appliance_admin` (edge VPN/firewall exploitation), and canary probes (`idp_canary_username_probe` — zero benign owner) before resetting a credential (protect service accounts from unplanned outages)"
+decision_logic: |
+  IF identity.mfa_factor_changes / oauth_grants / federation_changes / mailbox_rules / dcsync confirms attacker action OR post-auth activity comes from an impossible/unfamiliar session:
+    VERDICT = CONFIRMED_IDENTITY_COMPROMISE · revoke sessions, remove rogue MFA/OAuth/Inbox rules, escalate if AD/cloud touched
+  ELSE IF post-auth activity and authenticator/privilege changes answered non-BLIND with 0 findings AND (the user confirmed corporate travel/VPN OR a `known_env` entry's `confirm` checks passed); a sign-in source/device/MFA match with 30d history supports this, never decides it alone:
+    VERDICT = BENIGN_TRAVEL_OR_BASELINE
+  ELSE IF activity_after_signin or raw IdP device/MFA fields were UNMEASURED:
+    VERDICT = HOLD_FOR_REVIEW · verify out-of-band with account owner before disruptive reset
+  ELSE:
+    VERDICT = NEEDS_CONTAINMENT_REVIEW · force session revocation and password + MFA verification
+expected_outcomes:
+  benign:
+    - "Confirmed employee travel, cellular roaming, or approved corporate VPN/proxy egress with matching enrolled endpoint and 0 MFA/Inbox/OAuth edits"
+    - "Routine service-account scheduled authentication on its historical hosts documented in `identity.logon_type_profile`"
+  malicious:
+    - "Password spray (`failures_then_success`) or AiTM phishing login from hosting/VPS ASN followed by MFA device registration, OAuth consent, or hidden Inbox forwarding rule"
+    - "Dormant/service account waking up from unfamiliar source to run `kerberoast`, `dcsync`, `admin_share_sweep`, or `public_service.appliance_admin`"
+  ambiguous_needs_context:
+    - "New ASN or MFA prompt retry where the user has not yet confirmed via Slack/phone whether they initiated the login"
+common_mistakes:
+  - "Blocking only the password without revoking active refresh tokens, OAuth grants, or attacker-enrolled MFA methods"
+  - "Resetting a service account immediately without checking `identity.logon_type_profile` — triggers production outage"
+  - "Evaluating impossible travel solely on GeoIP while overlooking VPN split-tunneling, Apple Private Relay, or clean post-auth telemetry"
+  - "Treating a canary username probe (`idp_canary_username_probe`) as ordinary typo noise or missing live BEC Inbox rules/edge appliance admin tampering because mail-flow (`email`) is parked"
+escalate_if:
+  - "Account holds Domain Admin, Global Admin, Cloud Admin, or federation/SSO management privileges"
+  - "Evidence of MFA tampering, malicious OAuth app consent, federation trust edit, DCSync, or mailbox exfil rules"
+  - "Same external IP compromised >= 2 distinct tenant accounts"
+time_budget:
+  total_minutes: 35
+  per_check:
+    identity.signins_by_source: 5
+    identity.failures_then_success: 5
+    identity.activity_after_signin: 7
+    identity.mfa_factor_changes: 6
+    identity.accounts_from_source: 6
+    identity.hosts_logged_on: 6
+tora_hints:
+  - "Has this account signed in successfully from this source before — in its OWN history, not a global reputation list — or is this the first time?"
+  - "What else did the account do in the hour AFTER the alert — a stolen session shows as activity, not as the login alone?"
+  - "Was an MFA method, recovery contact, app consent or federation setting changed around this alert?"
+  - "How many OTHER accounts did this source address touch in the same window?"
+scope:
+  pivot: user_name
+checks:
+  - identity.signins_by_source
+  - identity.failures_then_success
+  - identity.accounts_from_source
+  - identity.activity_after_signin
+  - identity.mfa_factor_changes
+  - identity.oauth_grants
+  - identity.federation_changes
+  - identity.privilege_changes
+  - identity.mfa_prompts
+  - identity.hosts_logged_on
+  - identity.logon_type_profile
+  - identity.dormancy
+  - identity.vpn_sources
+  - identity.directory_changes
+  - identity.dcsync
+  - identity.kerberoast
+  - identity.mailbox_rules
+  - identity.admin_share_sweep
+  - public_service.appliance_admin
+branches:
+  - when: {check: identity.hosts_logged_on, fact: new_hosts, above: 0}
+    open: endpoint
+    entries: {fact: new_host_names, kind: host}
+    why: "The account reached hosts it had never used: each new host gets the endpoint checks."
+  - when: {check: identity.hosts_logged_on, fact: new_hosts, above: 0, strong: 2}
+    open: lateral_movement
+    entries: {fact: new_host_names, kind: host}
+    why: "The account reached a host it had never used, more than two at high confidence: a credential moving through the estate."
+  - when: {check: identity.admin_share_sweep, fact: hosts, above: 0, strong: 1}
+    open: lateral_movement
+    entries: {fact: hosts, kind: host}
+    why: "One source opened admin shares on a host, on more than one at high confidence."
+  - when: {check: identity.failures_then_success, fact: failures, above: 2, strong: 5}
+    open: credential_access
+    why: "A run of failed sign-ins as this account in the window, more than five at high confidence: a guess, and whether it worked."
+  - when: {check: identity.accounts_from_source, fact: accounts_failed, above: 1, strong: 5}
+    open: credential_access
+    entries: {fact: accounts_reached, kind: user}
+    why: "One source failed against several accounts, more than five at high confidence: a spray — each account it then signed in as gets the credential checks."
+  - when: {check: identity.accounts_from_source, fact: most_failures, above: 2, strong: 5}
+    open: credential_access
+    entries: {fact: accounts_failed, kind: user}
+    why: "One source failed repeatedly as one account, more than five times at high confidence: a guess. Each account it guessed gets the credential checks."
+  - when: {check: identity.kerberoast, fact: rc4_tickets, above: 0}
+    open: credential_access
+    why: "A service ticket encrypted with RC4: what a Kerberoast asks for, one ticket is enough to crack offline."
+  - when: {check: identity.kerberoast, fact: user_services, above: 4}
+    open: credential_access
+    why: "Service tickets for five or more distinct user-backed service accounts over the case window, whatever their encryption: the sweep a roasting tool makes where RC4 is off. Wider than `ad_kerberoasting_velocity`, which needs five in one five-minute bucket. SQL engine only: on the search engine the fact is absent and this branch does not open (UNKNOWN, not clean)."
+  - when: {check: identity.mfa_prompts, fact: denied, above: 0, strong: 2}
+    open: credential_access
+    why: "An MFA prompt denied, more than two at high confidence: fatigue, and whether one was approved."
+  - when: {check: identity.dcsync, fact: replication_ops, above: 0}
+    open: credential_access
+    why: "The account replicated the directory: every domain credential is in scope."
+  - when: {check: identity.kerberoast, fact: requests, above: 10, strong: 30}
+    open: credential_access
+    why: "More than ten service-ticket requests in the window: harvesting for offline cracking."
+  - when: {check: identity.mfa_factor_changes, fact: changes, above: 0}
+    open: persistence
+    why: "An MFA factor was reset, removed or enrolled: the attacker's own factor outlives a password reset."
+  - when: {check: identity.oauth_grants, fact: grants, above: 0}
+    open: persistence
+    why: "A high-privilege OAuth grant or consent: the app keeps access after the session ends."
+  - when: {check: identity.privilege_changes, fact: changes, above: 0}
+    open: persistence
+    why: "A privileged group or role was granted: escalation and persistence at once."
+  - when: {check: identity.federation_changes, fact: changes, above: 0}
+    open: persistence
+    why: "A federation trust changed: a forged token signs in as anyone."
+  - when: {check: identity.directory_changes, fact: changes, above: 0}
+    open: persistence
+    why: "An account was created, re-enabled or changed in the window."
+  - when: {check: identity.mailbox_rules, fact: changes, above: 0}
+    open: persistence
+    why: "A mailbox rule, forwarding or delegation: it keeps reading the mail after the password is reset."
+  - when: {check: identity.mailbox_rules, fact: changes, above: 0}
+    open: data_exfiltration
+    why: "A mailbox or transport setting changed; it may forward or delegate mail: what the mailbox did, and whether data left."
+  - when: {check: identity.mfa_factor_changes, fact: changes, above: 0}
+    open: credential_access
+    why: "An MFA factor was reset, removed or enrolled: the second factor was tampered with so a stolen password works (ATT&CK T1556.006)."
+  - when: {check: identity.vpn_sources, fact: countries, above: 1, strong: 2}
+    open: credential_access
+    why: "The account signed in over the VPN from more than one country in the window and its baseline: unless it travelled, the credential is in two places at once."
+  - when: {check: identity.vpn_sources, fact: new_sources, above: 0}
+    open: remote_access
+    why: "The account came in through the VPN or a remote-access gateway from an address new in its history: an external remote service (ATT&CK T1133) — which channel, and what it reached."
+  - when: {check: identity.activity_after_signin, fact: control_plane_calls, above: 0}
+    open: cloud
+    why: "The account called a cloud, cluster or hypervisor control plane in the window: what it listed, was granted, created and read there, and from which address."
+  - when: {check: public_service.appliance_admin, fact: changes, above: 0}
+    open: public_service
+    why: "The account changed the configuration or the accounts of an internet-facing appliance: the appliance is a public service, and how it was reached is the public-service question."

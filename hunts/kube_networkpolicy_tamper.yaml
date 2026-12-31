@@ -1,0 +1,87 @@
+name: kube_networkpolicy_tamper
+title: "K8s NetworkPolicy weakened or deleted outside system controllers"
+hypothesis: |
+  Deleting, patching, or replacing a NetworkPolicy outside kube-system removes
+  namespace ingress/egress segmentation and opens east-west movement toward
+  internal services such as Redis/cache stores or databases after an initial
+  workload foothold. Read from Kubernetes audit writes (Request level on the
+  range).
+mitre_tactics:    ["TA0005"]
+mitre_techniques: ["T1562.004"]
+playbook:         cloud
+schedule:         "20 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    user_name,
+    user_key,
+    user_key_basis,
+    src_ip,
+    rule_id,
+    JSONExtractString(raw, 'objectRef', 'namespace')     AS namespace,
+    JSONExtractString(raw, 'objectRef', 'name')          AS policy_name,
+    coalesce(JSONExtractString(raw, 'sim_run_id'), '')   AS sim_run_id,
+    coalesce(JSONExtractString(raw, 'sim_scenario'), '') AS sim_scenario,
+    time,
+    time AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id IN ('delete:networkpolicies', 'patch:networkpolicies', 'update:networkpolicies')
+    AND outcome = 'success'
+    AND NOT (JSONExtractString(raw, 'objectRef', 'namespace') = 'kube-system')
+    AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+    AND user_name NOT LIKE 'system:node:%'
+    AND NOT (user_name IN ('system:kube-controller-manager', 'system:apiserver'))
+severity_expr: "4"
+fixtures:
+  positive:
+    why: "non-system identity deleting an application NetworkPolicy after initial foothold"
+    event:
+      rule_id: "delete:networkpolicies"
+      outcome: "success"
+      user_name: "system:serviceaccount:default:purple-ingress-sa"
+      hostname: "k3s-cp"
+      raw:
+        objectRef:
+          namespace: "default"
+          name: "purple-cache-guard"
+          resource: "networkpolicies"
+  negative:
+    - why: "creating a new NetworkPolicy adds segmentation rather than weakening an existing guard"
+      event:
+        rule_id: "create:networkpolicies"
+        outcome: "success"
+        user_name: "system:serviceaccount:default:purple-ingress-sa"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            namespace: "default"
+            name: "purple-ctrl-netpol"
+            resource: "networkpolicies"
+    - why: "kube-system controller reconciling system policies is expected"
+      event:
+        rule_id: "patch:networkpolicies"
+        outcome: "success"
+        user_name: "system:serviceaccount:kube-system:calico-node"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            namespace: "kube-system"
+            name: "default-deny"
+            resource: "networkpolicies"
+    - why: "RBAC-denied deletion attempt did not weaken cluster isolation"
+      event:
+        rule_id: "delete:networkpolicies"
+        outcome: "failure"
+        user_name: "system:serviceaccount:default:purple-ingress-sa"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            namespace: "default"
+            name: "purple-cache-guard"
+            resource: "networkpolicies"
+iris:
+  case_title: "K8s NetworkPolicy modified/deleted — {{ namespace }}/{{ policy_name }} by {{ user_name }} ({{ tenant_id }})"
+  classification: "Defense evasion"

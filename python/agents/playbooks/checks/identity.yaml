@@ -1,0 +1,577 @@
+domain: identity
+
+checks:
+  - id: identity.signins_by_source
+    question: From which sources did this account sign in successfully, and which source is new in the incident window?
+    applies_to: [user]
+    role: any
+    needs: [domain_controller, idp, vpn, saas_audit, on_host]
+    baseline: true
+    sql: |
+      SELECT src_ip, rule_id, count() AS signins, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND ({baseline} OR {window})
+        AND (rule_id IN ('win_eid_4624', 'linux_auth_success', 'o365-userloggedin', 'gws-login-login_success')
+          OR rule_id LIKE '%login-success%' OR rule_id LIKE 'auth-success%')
+      GROUP BY src_ip, rule_id
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_sources, take: new, column: first_seen}
+      - {fact: sources, take: values, column: src_ip}
+    supports: "A source with no history for this account that succeeded in the window — first-time access, by the account's own history."
+    refutes: "The source has a long history of successful sign-ins for this account."
+    scope_exempt: true
+
+  - id: identity.failures_then_success
+    question: Did any source fail to sign in as this account and then succeed?
+    applies_to: [user]
+    role: any
+    needs: [domain_controller, idp, vpn, saas_audit, on_host]
+    sql: |
+      SELECT src_ip, outcome, count() AS attempts, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND {window}
+        AND outcome IN ('success', 'failure')
+        AND (rule_id IN ('win_eid_4624', 'win_eid_4625', 'win_eid_4771', 'linux_auth_success', 'linux_auth_fail',
+                         'o365-userloggedin', 'o365-userloginfailed', 'gws-login-login_success', 'gws-login-login_failure')
+          OR rule_id LIKE '%login-success%' OR rule_id LIKE '%login-fail%'
+          OR rule_id LIKE 'auth-success%' OR rule_id LIKE 'auth-fail%')
+      GROUP BY src_ip, outcome
+      ORDER BY src_ip, first_seen
+      LIMIT 100
+    reads:
+      - {fact: failures, take: sum, column: attempts, where: {outcome: [failure]}}
+      - {fact: successes, take: sum, column: attempts, where: {outcome: [success]}}
+      - {fact: failing_sources, take: values, column: src_ip, where: {outcome: [failure]}}
+      - {fact: guess_worked, take: guessed, column: [src_ip, outcome, attempts, first_seen, last_seen]}
+    supports: "A run of failures, then a success from the same source after the last failure — a guess that worked."
+    refutes: "Success with no failure before it from that source, or failures with no success."
+    stage: TA0006
+    mechanism: credential.password_guessing
+    proof_role: precondition
+    bears: {reading: malicious, fact: guess_worked, weight_tier: E2, mechanism: password_guess_worked}
+
+  - id: identity.accounts_from_source
+    question: Which accounts did this source address try, and which did it reach?
+    applies_to: [ip]
+    role: any
+    needs: [domain_controller, idp, vpn, saas_audit, on_host]
+    sql: |
+      SELECT coalesce(target_user, user_name) AS account, outcome, count() AS attempts,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE src_ip = {entity}
+        AND {window}
+        AND outcome IN ('success', 'failure')
+        AND (rule_id IN ('win_eid_4624', 'win_eid_4625', 'win_eid_4771', 'linux_auth_success', 'linux_auth_fail',
+                         'o365-userloggedin', 'o365-userloginfailed', 'gws-login-login_success', 'gws-login-login_failure')
+          OR rule_id LIKE '%login-success%' OR rule_id LIKE '%login-fail%'
+          OR rule_id LIKE 'auth-success%' OR rule_id LIKE 'auth-fail%')
+      GROUP BY account, outcome
+      ORDER BY attempts DESC
+      LIMIT 100 BY outcome
+    reads:
+      - {fact: accounts_failed, take: values, column: account, where: {outcome: [failure]}}
+      - {fact: accounts_reached, take: values, column: account, where: {outcome: [success]}}
+      - {fact: most_failures, take: max, column: attempts, where: {outcome: [failure]}}
+      - {fact: guessed, take: guessed, column: [account, outcome, attempts, first_seen, last_seen]}
+      - {fact: never_reached, take: guessed, column: [account, outcome, attempts, first_seen, last_seen]}
+    supports: "Many accounts failing from one source is a spray; a run of failures on one is a guess at it, a privileged login most of all; every account it reached is a compromise candidate, and one it got into after such refusals that had only ever signed in from elsewhere is a guess that worked."
+    refutes: "A failure or two, or the address is shared infrastructure (NAT, VPN egress), or a new scanner's first run with credentials."
+    stage: TA0006
+    mechanism: credential.password_guessing
+    proof_role: precondition
+    bears:
+      - {reading: malicious, fact: never_reached, above: 4, weight_tier: E2, mechanism: password_spray_source}
+      - {reading: malicious, fact: guessed, weight_tier: E2, mechanism: password_guess_succeeded}
+
+  - id: identity.activity_after_signin
+    question: What did this account do in the window apart from signing in?
+    applies_to: [user]
+    role: any
+    needs: []
+    sql: |
+      SELECT class_uid, device_vendor, rule_id, hostname,
+             (target_user IS NOT NULL AND lower(target_user) != lower(coalesce(actor_user, user_name, ''))) AS on_another,
+             count() AS events, any(rule_description) AS what,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND {window}
+        AND NOT (rule_id IN ('win_eid_4624', 'win_eid_4625', 'win_eid_4634', 'linux_auth_success', 'linux_auth_fail')
+          OR rule_id LIKE '%login-%' OR rule_id LIKE 'auth-%' OR rule_id LIKE 'mfa-push-%'
+          OR rule_id IN ('ConsoleLogin', 'AssumeRoleWithSAML', 'AssumeRoleWithWebIdentity'))
+      GROUP BY class_uid, device_vendor, rule_id, hostname, on_another
+      ORDER BY first_seen
+      LIMIT 100 BY device_vendor
+    reads:
+      - {fact: events, take: sum, column: events}
+      - {fact: hosts, take: values, column: hostname}
+      - fact: control_plane_calls
+        take: sum
+        column: events
+        where: {class_uid: [6003], device_vendor: [aws, azure, kubernetes, vsphere], on_another: ['0', 'False', 'false']}
+    supports: "Admin, mailbox, API or process activity right after the flagged sign-in — the session was used."
+    refutes: "Nothing beyond the sign-in — weak: a replayed token can act from another source."
+    scope_exempt: true
+
+  - id: identity.mfa_factor_changes
+    question: Was an MFA factor of this account reset, removed or enrolled — or did this account do that to another?
+    applies_to: [user]
+    role: any
+    needs: [idp, saas_audit]
+    sql: |
+      SELECT rule_id, actor_user, target_user, src_ip, count() AS changes, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND {window}
+        AND (rule_id LIKE 'idp-user.mfa.factor.%' OR rule_id LIKE 'idp-system.mfa.factor.%'
+          OR rule_id IN ('o365-user registered security info', 'o365-user deleted security info',
+                         'o365-admin registered security info', 'o365-admin deleted security info')
+          OR (rule_id = 'o365-update user.' AND raw ILIKE '%strongauthentication%')
+          OR rule_id LIKE 'gws-login-2sv%' OR rule_id LIKE 'gws-login-recovery%')
+      GROUP BY rule_id, actor_user, target_user, src_ip
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: changes, take: sum, column: changes}
+      - {fact: actors, take: values, column: actor_user}
+      - {fact: removed, take: sum, column: changes, where: {rule_id: [idp-user.mfa.factor.reset_all, idp-user.mfa.factor.deactivate, idp-system.mfa.factor.deactivate, o365-user deleted security info, o365-admin deleted security info, gws-login-2sv_disable]}}
+    supports: "A factor reset or removed by someone other than the account's owner, then a new one enrolled — the help-desk takeover route; it outlives a password reset."
+    refutes: "The owner enrolling a new phone from a source in their history. Okta, Microsoft 365 and Google Workspace event names; other IdPs are not read."
+    stage: TA0003
+    mechanism: persistence.mfa_tamper
+    proof_role: precondition
+    bears: {reading: malicious, fact: changes, weight_tier: E2, mechanism: mfa_factor_tamper}
+
+  - id: identity.oauth_grants
+    question: Was a high-privilege OAuth grant or consent — mail, files, directory, offline access — made by or for this account?
+    applies_to: [user]
+    role: any
+    needs: [idp, saas_audit]
+    sql: |
+      SELECT rule_id, actor_user, target_user, src_ip, any(rule_description) AS what, count() AS grants,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND {window}
+        AND (rule_id LIKE 'idp-app.oauth2.%' OR rule_id = 'idp-application.user_membership.add'
+          OR rule_id IN ('o365-consent to application.', 'o365-add delegated permission grant.',
+                         'o365-add app role assignment grant to user.', 'o365-add service principal credentials.')
+          OR rule_id LIKE 'gws-token-authorize%')
+        AND raw ILIKE {list:oauth_scopes.marker}
+      GROUP BY rule_id, actor_user, target_user, src_ip
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: grants, take: sum, column: grants}
+      - {fact: apps, take: values, column: what}
+    supports: "A consent to an app that reads mail or files, or keeps offline access — the session outlives a password reset and MFA."
+    refutes: "A sanctioned app the estate already uses, granted by its owner."
+    stage: TA0006
+    mechanism: identity.oauth_grant
+    proof_role: precondition
+
+  - id: identity.federation_changes
+    question: Did this account change an identity-provider or domain federation trust?
+    applies_to: [user]
+    role: any
+    needs: [idp, saas_audit]
+    sql: |
+      SELECT rule_id, actor_user, src_ip, any(rule_description) AS what, count() AS changes,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND {window}
+        AND (rule_id LIKE 'idp-system.idp.lifecycle.%'
+          OR rule_id IN ('o365-set domain authentication.', 'o365-set federation settings on domain.',
+                         'o365-add domain to company.', 'o365-verify domain.', 'o365-add partner to company.')
+          OR rule_id LIKE 'gws-admin-%sso%')
+      GROUP BY rule_id, actor_user, src_ip
+      ORDER BY first_seen
+      LIMIT 50
+    reads:
+      - {fact: changes, take: sum, column: changes}
+    supports: "A new or changed external IdP or federated domain — a forged token then signs in as anyone (Golden SAML, cross-tenant trust)."
+    refutes: "A planned change by the identity team, recorded as such."
+    stage: TA0004
+    mechanism: privesc.federation_trust
+    proof_role: precondition
+    bears: {reading: malicious, fact: changes, weight_tier: E3, mechanism: federation_trust_change}
+
+  - id: identity.privilege_changes
+    question: Was this account added to a privileged group or role — or did it add someone?
+    applies_to: [user]
+    role: any
+    needs: [domain_controller, idp, saas_audit, on_host]
+    sql: |
+      SELECT rule_id, actor_user, target_user, any(rule_description) AS what, count() AS changes,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND {window}
+        AND (rule_id IN ('win_eid_4728', 'win_eid_4732', 'win_eid_4756', 'idp-user.account.privilege.grant',
+                         'idp-group.privilege.grant', 'o365-add member to role.', 'gws-admin-assign_role',
+                         'gws-admin-grant_admin_privilege')
+          OR (class_uid = 1007 AND (cmd_line ILIKE '%net localgroup%/add%' OR cmd_line ILIKE '%net group%/add%'
+            OR cmd_line ILIKE '%add-adgroupmember%' OR cmd_line ILIKE '%add-localgroupmember%'
+            OR cmd_line ILIKE '%usermod%-g%' OR cmd_line ILIKE '%gpasswd%-a%')))
+        AND raw ILIKE {list:privileged_groups.marker}
+      GROUP BY rule_id, actor_user, target_user
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: changes, take: sum, column: changes}
+      - {fact: members, take: values, column: target_user}
+    supports: "A member added to Domain Admins, a global administrator role or sudo — escalation and persistence at once, more so for an account created minutes before."
+    refutes: "A change by the identity team through its usual tooling and account."
+    stage: TA0004
+    mechanism: privesc.privileged_group
+    proof_role: precondition
+    bears: {reading: malicious, fact: changes, weight_tier: E1, mechanism: privileged_group_grant}
+
+  - id: identity.mfa_prompts
+    question: Was this account sent MFA prompts it denied before one was approved?
+    applies_to: [user]
+    role: any
+    needs: [idp]
+    sql: |
+      SELECT rule_id, src_ip, count() AS prompts, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND {window}
+        AND rule_id IN ('mfa-push-denied', 'mfa-push-approved')
+      GROUP BY rule_id, src_ip
+      ORDER BY first_seen
+      LIMIT 50
+    reads:
+      - {fact: denied, take: sum, column: prompts, where: {rule_id: [mfa-push-denied]}}
+      - {fact: approved, take: sum, column: prompts, where: {rule_id: [mfa-push-approved]}}
+    supports: "Several denials, then an approval — fatigue that worked."
+    refutes: "One approval from the user's own sign-in source."
+    stage: TA0006
+    mechanism: credential.password_guessing
+    proof_role: precondition
+
+  - id: identity.hosts_logged_on
+    question: Which hosts did this account log on to, and which of them for the first time in the window?
+    applies_to: [user]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT hostname, logon_type, count() AS logons, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND ({baseline} OR {window})
+        AND (rule_id IN ('win_eid_4624', 'win_eid_4648', 'linux_auth_success', 'smb-session') OR rule_id LIKE 'auth-success%')
+      GROUP BY hostname, logon_type
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_hosts, take: new, column: first_seen}
+      - {fact: hosts, take: values, column: hostname}
+      - {fact: new_host_names, take: values, column: hostname, since: first_seen}
+    supports: "Hosts reached for the first time in the window, several within minutes — lateral movement with this credential."
+    refutes: "Only the hosts the account uses routinely."
+    stage: TA0008
+    mechanism: lateral.admin_session
+    proof_role: effect
+
+  - id: identity.logon_type_profile
+    question: Did this account log on interactively in the window when its history is only network, batch or service logons?
+    applies_to: [user]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT logon_type, count() AS logons, groupUniqArray(20)(hostname) AS hosts,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND ({baseline} OR {window})
+        AND rule_id IN ('win_eid_4624', 'auth-success-windows', 'auth-success-windows-network')
+      GROUP BY logon_type
+      ORDER BY logons DESC
+      LIMIT 20
+    reads:
+      - {fact: new_logon_types, take: new, column: first_seen}
+    supports: "Interactive or remote-desktop types (2, 10, 11) new in the window for an account whose history is network, batch or service (3, 4, 5)."
+    refutes: "The same logon types throughout the history. Windows only."
+    scope_exempt: true
+
+  - id: identity.dormancy
+    question: Was this account quiet for most of its history before the window?
+    applies_to: [user]
+    role: any
+    needs: []
+    baseline: true
+    sql: |
+      SELECT toDate(time) AS day, count() AS events, uniqExact(hostname) AS hosts, uniqExact(rule_id) AS rules
+      FROM {events}
+      WHERE {entity}
+        AND ({baseline} OR {window})
+      GROUP BY day
+      ORDER BY day
+      LIMIT 400
+    reads:
+      - {fact: active_days, take: rows}
+    supports: "No activity for most of the history, then a burst — a dormant credential re-used."
+    refutes: "Continuous activity through the history."
+    scope_exempt: true
+
+  - id: identity.vpn_sources
+    question: From which addresses did this account connect over the VPN or sign in to a remote-access gateway, and which is new?
+    applies_to: [user]
+    role: any
+    needs: [vpn]
+    baseline: true
+    sql: |
+      SELECT src_ip, count() AS signins, any(raw) AS record, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND ({baseline} OR {window})
+        AND (rule_id = 'auth-success-vpn' OR rule_id LIKE 'auth-success-edge%')
+      GROUP BY src_ip
+      ORDER BY first_seen DESC
+      LIMIT 50
+    reads:
+      - {fact: new_sources, take: new, column: first_seen}
+      - {fact: countries, take: json, column: record, path: [geo/country]}
+    supports: "A country never seen for this account, close in time to a sign-in from its usual one."
+    refutes: "Both countries are in the account's history (travel, corporate VPN egress). VPN only: no other source carries a country."
+    scope_exempt: true
+
+  - id: identity.directory_changes
+    question: Was this account created, re-enabled or changed — or did it create, re-enable or change another?
+    applies_to: [user]
+    role: any
+    needs: [domain_controller, idp, saas_audit, on_host]
+    sql: |
+      SELECT rule_id, actor_user, target_user, any(rule_description) AS what, count() AS changes,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND {window}
+        AND (rule_id IN ('win_eid_4720', 'win_eid_4722', 'win_eid_4738', 'idp-user.lifecycle.create',
+                         'idp-user.lifecycle.activate', 'idp-user.lifecycle.reactivate', 'o365-add user.',
+                         'o365-enable account.', 'gws-admin-create_user', 'edge-account.create')
+          OR (class_uid = 1007 AND (cmd_line ILIKE '%useradd%' OR cmd_line ILIKE '%adduser%'
+            OR cmd_line ILIKE '%net user%/add%' OR cmd_line ILIKE '%new-aduser%' OR cmd_line ILIKE '%new-localuser%')))
+      GROUP BY rule_id, actor_user, target_user
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: changes, take: sum, column: changes}
+      - {fact: accounts, take: values, column: target_user}
+    supports: "An account created or re-enabled in the window, or one this account made — the cheapest persistence there is."
+    refutes: "The provisioning system's account doing its daily work."
+    stage: TA0003
+    mechanism: persistence.account_lifecycle
+    proof_role: precondition
+
+  - id: identity.dcsync
+    question: Did this account replicate the directory (DCSync)?
+    applies_to: [user]
+    role: any
+    needs: [domain_controller]
+    sql: |
+      SELECT hostname, actor_user, count() AS replication_ops, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND rule_id = 'win_eid_4662'
+        AND {window}
+        AND (raw ILIKE '%1131f6aa-9c07-11d1-f79f-00c04fc2dcd2%' OR raw ILIKE '%1131f6ad-9c07-11d1-f79f-00c04fc2dcd2%'
+          OR raw ILIKE '%89e95b76-444d-4c62-991a-0facbeda640c%')
+      GROUP BY hostname, actor_user
+      LIMIT 50
+    reads:
+      - {fact: replication_ops, take: sum, column: replication_ops}
+    supports: "An account that is not a domain controller exercised replication rights — every domain credential is suspect."
+    refutes: "The actor is the machine account of a domain controller: `host_role.dc_kerberos`, asked of the host of that name, shows it issues Kerberos tickets (4768/4769). Or it is the known directory-sync account. A name ending in $ alone shows a machine, not a domain controller."
+    stage: TA0006
+    mechanism: credential.dcsync
+    proof_role: precondition
+    bears: {reading: malicious, fact: replication_ops, weight_tier: E3, mechanism: dcsync_replication}
+
+  - id: identity.kerberoast
+    question: Did this account request service tickets or preauth-disabled TGTs using weak (RC4) encryption?
+    applies_to: [user]
+    role: any
+    needs: [domain_controller]
+    sql: |
+      SELECT time, hostname, auth_protocol, raw, app_name,
+             (rule_id = 'win_eid_4769' AND app_name != '' AND app_name NOT LIKE '%$'
+              AND lower(app_name) != 'krbtgt' AND app_name NOT ILIKE 'krbtgt/%') AS user_backed_service
+      FROM {events}
+      WHERE {entity}
+        AND rule_id IN ('win_eid_4769', 'win_eid_4768')
+        AND {window}
+      ORDER BY time
+      LIMIT 200
+    reads:
+      - {fact: requests, take: rows}
+      - {fact: services, take: json, column: raw, path: [ServiceName, data/win/eventdata/serviceName]}
+      - {fact: user_services, take: values, column: app_name, where: {user_backed_service: ['1', 'True', 'true']}}
+      - {fact: encryption_types, take: json, column: raw, path: [TicketEncryptionType, data/win/eventdata/ticketEncryptionType]}
+      - {fact: rc4_tickets, take: json, column: raw, path: [TicketEncryptionType, data/win/eventdata/ticketEncryptionType], in: ['0x17', '0x18', '23', '24']}
+      - {fact: no_preauth_tgts, take: json, column: raw, path: [PreAuthType, data/win/eventdata/preAuthType], in: ['0', '0x0']}
+    supports: "Many distinct services within minutes, RC4 (0x17) TGS tickets or preauth-disabled TGTs — harvesting for offline cracking."
+    refutes: "Only routine AES service tickets with normal pre-authentication."
+    stage: TA0006
+    mechanism: credential.kerberoast
+    proof_role: precondition
+    bears: {reading: malicious, fact: rc4_tickets, weight_tier: E2, mechanism: rc4_kerberoast_ticket}
+
+  - id: identity.mailbox_rules
+    question: Did this account create mailbox rules, forwarding or delegation?
+    applies_to: [user]
+    role: any
+    needs: [m365]
+    sql: |
+      SELECT rule_id, src_ip, count() AS events, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND {window}
+        AND rule_id IN ('o365-new-inboxrule', 'o365-set-inboxrule', 'o365-set-mailbox', 'o365-new-transportrule',
+                        'o365-set-transportrule', 'o365-add-mailboxpermission')
+      GROUP BY rule_id, src_ip
+      ORDER BY first_seen
+      LIMIT 50
+    reads:
+      - {fact: changes, take: sum, column: events}
+    supports: "A forwarding, delete or move rule, or a delegation, especially from the alert's source — business-email-compromise persistence."
+    refutes: "No mailbox configuration change in the window. Microsoft 365 only."
+    stage: TA0009
+    mechanism: collection.mailbox_abuse
+    proof_role: precondition
+
+  - id: identity.admin_share_sweep
+    question: Did this source address open admin shares on several hosts?
+    applies_to: [ip]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT hostname, user_name, any(raw) AS record, count() AS accesses, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE rule_id = 'smb-session'
+        AND src_ip = {entity}
+        AND {window}
+      GROUP BY hostname, user_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: hosts, take: values, column: hostname}
+      - {fact: shares, take: json, column: record, path: [ShareName, data/win/eventdata/shareName]}
+    supports: "ADMIN$, C$ or IPC$ on several hosts within minutes — one credential reused across hosts."
+    refutes: "SYSVOL or NETLOGON on domain controllers only (group policy), or a management server's history."
+    stage: TA0008
+    mechanism: lateral.smb_admin_share
+    proof_role: precondition
+    bears: {reading: malicious, fact: hosts, above: 1, weight_tier: E2, mechanism: admin_share_sweep}
+
+  - id: identity.kerberoast_baseline
+    question: Did this account routinely request Kerberos service tickets before the incident window as part of normal service or monitoring operations?
+    applies_to: [user]
+    role: any
+    needs: [domain_controller]
+    baseline: true
+    sql: |
+      SELECT hostname, auth_protocol, count() AS tickets, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND rule_id IN ('win_eid_4769', 'win_eid_4768')
+        AND ({baseline} OR {window})
+      GROUP BY hostname, auth_protocol
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: seen_before_tickets, take: seen_before, column: first_seen}
+    supports: "The account requested Kerberos tickets across the same domain controllers before the incident window."
+    refutes: "The account had no prior Kerberos ticket-request history before the window."
+    stage: TA0006
+    mechanism: credential.kerberoast
+    proof_role: anchor
+    bears: {reading: benign, fact: seen_before_tickets, weight_tier: B1}
+
+  - id: identity.oauth_consent_sessions
+    question: Did this account or host launch a browser or CLI OAuth authorization or device-code session in the incident window?
+    applies_to: [user, host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT hostname, user_name, process_name, any(cmd_line) AS command, count() AS launches,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 1007
+        AND (cmd_line ILIKE '%oauth2/authorize%' OR cmd_line ILIKE '%oauth2/v2.0/authorize%'
+          OR cmd_line ILIKE '%devicecode%' OR cmd_line ILIKE '%adminconsent%')
+        AND {window}
+      GROUP BY hostname, user_name, process_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: launches, take: sum, column: launches}
+      - {fact: hosts, take: values, column: hostname}
+    supports: "An endpoint browser or CLI invoked an OAuth consent or device-code flow in the window."
+    refutes: "No OAuth consent or device-code command line ran on the endpoint in the window."
+    stage: TA0006
+    mechanism: identity.oauth_grant
+    proof_role: precondition
+
+  - id: identity.oauth_delegated_access
+    question: Did an OAuth token or delegated SaaS session access mail or files for this account in the incident window?
+    applies_to: [user]
+    role: any
+    needs: [saas_audit, m365]
+    sql: |
+      SELECT rule_id, src_ip, count() AS events, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND (rule_id IN ('idp-app.oauth2.token.grant.access_token', 'o365-mailitemsaccessed',
+                         'o365-filedownloaded', 'o365-filesyncdownloadedfull')
+          OR rule_id LIKE 'gws-token-%')
+        AND {window}
+      GROUP BY rule_id, src_ip
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: events, take: sum, column: events}
+      - {fact: sources, take: values, column: src_ip}
+    supports: "Post-grant OAuth token issuance or SaaS mail/file retrieval from an external address."
+    refutes: "No OAuth token use or delegated SaaS data access recorded for this account in the window."
+    stage: TA0006
+    mechanism: identity.oauth_grant
+    proof_role: effect
+
+  - id: identity.oauth_grant_baseline
+    question: Did this account already grant OAuth application consents before the incident window as part of routine SaaS onboarding?
+    applies_to: [user]
+    role: any
+    needs: [idp, saas_audit]
+    baseline: true
+    sql: |
+      SELECT rule_id, src_ip, count() AS grants, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND ({baseline} OR {window})
+        AND (rule_id LIKE 'idp-app.oauth2.%' OR rule_id = 'idp-application.user_membership.add'
+          OR rule_id IN ('o365-consent to application.', 'o365-add delegated permission grant.',
+                         'o365-add app role assignment grant to user.')
+          OR rule_id LIKE 'gws-token-authorize%')
+        AND raw ILIKE {list:oauth_scopes.marker}
+      GROUP BY rule_id, src_ip
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: seen_before_grants, take: seen_before, column: first_seen}
+    supports: "The account granted OAuth permissions from established sources before the incident window."
+    refutes: "No prior high-privilege OAuth consent history exists for this account before the window."
+    stage: TA0006
+    mechanism: identity.oauth_grant
+    proof_role: anchor
+    bears: {reading: benign, fact: seen_before_grants, weight_tier: B1}

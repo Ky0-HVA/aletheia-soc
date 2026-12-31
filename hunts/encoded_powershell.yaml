@@ -1,0 +1,69 @@
+name: encoded_powershell
+title: "Obfuscated / encoded PowerShell execution"
+hypothesis: |
+  Encoded, hidden-window, download-cradle PowerShell is a near-universal
+  execution technique for commodity and APT actors alike. Benign admin
+  scripting rarely base64-encodes commands or hides the window.
+mitre_tactics:    ["TA0002"]
+mitre_techniques: ["T1059.001"]
+playbook:         endpoint
+schedule:         "0 */2 * * *"
+tenants:          ["all"]
+lookback_days:    3
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    rule_description,
+    any(coalesce(nullIf(cmd_line, ''), rule_description)) AS command,
+    count()   AS hits,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 1007
+    -- The arguments are in `cmd_line`: auditd and falco put only the exe path or the rule text in
+    -- rule_description, so `pwsh -enc` on Linux was invisible here.
+    -- PowerShell takes every prefix of -EncodedCommand. They are read only behind a PowerShell name,
+    -- because `grep -e` and `docker -e` are other switches. -enc and -encodedcommand count by themselves;
+    -- every other spelling needs 16 or more base64 characters behind it: a script takes its own `-e prod`,
+    -- `/e` belongs to the copy tools and `-encode` to certutil.
+    AND match(lower(coalesce(nullIf(cmd_line, ''), rule_description)),
+        '(-enc |-encodedcommand|(powershell|pwsh)[^|&]*\\s(-|/|–|—|―)(enc(odedcommand)?\\s|e(c|n(c(o(d(e(d(c(o(m(m(a(n(d)?)?)?)?)?)?)?)?)?)?)?)?)?\\s+["\\x27]?[a-z0-9+][a-z0-9+/=]{15,})|frombase64string|-nop |-w hidden|-windowstyle hidden|downloadstring|iex ?\\()')
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), rule_description
+  HAVING hits >= 1
+severity_expr: "5 if hits >= 3 else 4"
+iris:
+  case_title: "Encoded PowerShell — {{ hostname }}/{{ actor }} ({{ tenant_id }})"
+  classification: "Execution"
+fixtures:
+  positive:
+    why: "an encoded command line — the payload is not readable in the log"
+    event:
+      process_name: powershell.exe
+      rule_description: "powershell.exe -nop -w hidden -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoA"
+  negative:
+    - why: "-encoding is not -enc: an output switch on an ordinary script run"
+      event:
+        process_name: powershell.exe
+        rule_description: "powershell.exe -encoding utf8 -File C:\\ops\\weekly-report.ps1"
+    - why: "other switches that start with e: an execution policy and an error action"
+      event:
+        process_name: powershell.exe
+        rule_description: "powershell.exe -ExecutionPolicy Bypass -ErrorAction Stop -File C:\\ops\\inventory.ps1"
+    - why: "a script's own -e parameter: no encoded text follows the switch"
+      event:
+        process_name: powershell.exe
+        rule_description: "powershell.exe -File C:\\ops\\deploy.ps1 -e prod"
+    - why: "/e is the copy tools' with-subdirectories switch, inside a PowerShell command line"
+      event:
+        process_name: powershell.exe
+        rule_description: 'powershell.exe -c "robocopy C:\src D:\dst /e /z"'
+    - why: "-encode is certutil's switch here, and a file name follows it, not encoded text"
+      event:
+        process_name: powershell.exe
+        rule_description: 'powershell.exe -c "certutil -encode a.bin a.b64"'

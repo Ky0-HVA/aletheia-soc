@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: basalt-heavy-config
+  namespace: aletheia
+  labels: { aletheia.io/ai-layout: dual-basalt }
+data:
+  basalt_config.json: |
+    {
+      "version": 2,
+      "models": [
+        {
+          "model": "/models/Qwen4-35B-A3B-NVFP4.basalt",
+          "alias": "Qwen4-35B-A3B-NVFP4",
+          "gpu": "0",
+          "max-context": 32768,
+          "max-running": 4,
+          "kv": "int8"
+        }
+      ],
+      "engine": {
+        "checkpoint-pool-mib": 2048,
+        "vram-reserve-mib": 700,
+        "ple-io": "direct"
+      },
+      "server": {
+        "host": "0.0.0.0",
+        "port": 11434,
+        "totals-file": "none"
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama-heavy
+  namespace: aletheia
+  labels: { app: ollama-heavy, component: llm-reasoning, aletheia.io/ai-layout: dual-basalt }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: ollama-heavy } }
+  template:
+    metadata:
+      labels: { app: ollama-heavy, component: llm-reasoning }
+    spec:
+      runtimeClassName: nvidia
+      tolerations:
+      - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+      initContainers:
+      - name: pull-model
+        image: busybox:1.37
+        command:
+        - sh
+        - -c
+        - |
+          p="/models/$BASALT_MODEL_FILE"
+          if [ ! -s "$p" ]; then
+            echo "pack missing or empty: $p — run on the host: make basalt-pull" >&2; exit 1
+          fi
+          if [ ! -f "$p.sha256" ]; then
+            echo "pack not verified: no $p.sha256 — run on the host: make basalt-pull" >&2; exit 1
+          fi
+          read -r got _ < "$p.sha256" || got=""
+          if [ -z "$got" ] || [ "$got" != "$HEAVY_LANE_MODEL_SHA256" ]; then
+            echo "pack verified against another hash: $p.sha256 records '$got', agent-llm-lanes/HEAVY_LANE_MODEL_SHA256 is '$HEAVY_LANE_MODEL_SHA256' — run on the host: make basalt-pull" >&2; exit 1
+          fi
+          echo "pack $p verified by basalt-pull (sha256 $got)"
+        env:
+        - { name: BASALT_MODEL_FILE, value: "Qwen4-35B-A3B-NVFP4.basalt" }
+        - { name: HEAVY_LANE_MODEL_SHA256, valueFrom: { configMapKeyRef: { name: agent-llm-lanes, key: HEAVY_LANE_MODEL_SHA256 } } }
+        volumeMounts:
+        - { name: models, mountPath: /models, readOnly: true }
+        resources:
+          requests: { cpu: "50m", memory: "64Mi" }
+          limits:   { cpu: "500m", memory: "256Mi" }
+      containers:
+      - name: basalt
+        image: aletheia-soc/basalt:v0.7.1
+        imagePullPolicy: IfNotPresent
+        args: ["serve", "--config", "/etc/basalt/basalt_config.json",
+               "--allowed-host", "ollama-heavy",
+               "--allowed-host", "ollama-heavy.$(POD_NAMESPACE).svc",
+               "--allowed-host", "ollama-heavy.$(POD_NAMESPACE).svc.cluster.local"]
+        env:
+        - { name: POD_NAMESPACE, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }
+        - { name: BASALT_MODEL_FILE, value: "Qwen4-35B-A3B-NVFP4.basalt" }
+        - { name: NVIDIA_VISIBLE_DEVICES,     valueFrom: { configMapKeyRef: { name: ollama-gpu, key: ollama-heavy } } }
+        - { name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility" }
+        ports: [ { containerPort: 11434, name: http } ]
+        volumeMounts:
+        - { name: config, mountPath: /etc/basalt, readOnly: true }
+        - { name: models, mountPath: /models, readOnly: true }
+        readinessProbe:
+          httpGet: { path: /v1/models, port: 11434 }
+          initialDelaySeconds: 20
+          periodSeconds: 10
+        livenessProbe:
+          httpGet: { path: /v1/status, port: 11434 }
+          initialDelaySeconds: 60
+          periodSeconds: 30
+        resources:
+          requests: { cpu: "1000m", memory: "21Gi" }
+          limits:   { cpu: "6000m", memory: "24Gi" }
+      volumes:
+      - { name: config, configMap: { name: basalt-heavy-config } }
+      - { name: models, hostPath: { path: /var/lib/aletheia/basalt-models, type: DirectoryOrCreate } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: ollama-heavy, namespace: aletheia, labels: { aletheia.io/ai-layout: dual-basalt } }
+spec:
+  selector: { app: ollama-heavy }
+  ports: [ { name: http, port: 11434, targetPort: 11434 } ]

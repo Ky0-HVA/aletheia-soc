@@ -1,0 +1,38 @@
+name: dormant_account_burst
+title: "Dormant account suddenly bursts on prod data"
+hypothesis: |
+  A service or human account inactive for >80 days suddenly performs
+  30+ data-plane operations in 24h. Classic APT account-takeover
+  hand-off marker.
+mitre_tactics:    ["TA0001", "TA0004"]
+mitre_techniques: ["T1078.004"]
+playbook:         identity
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    100
+sql: |
+  SELECT
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    count() AS event_count,
+    uniqExactIf(rule_id, time >= now() - INTERVAL 1 DAY) AS distinct_rules,
+    groupUniqArrayIf(20)(rule_id, time >= now() - INTERVAL 1 DAY) AS rules,
+    countIf(time >= now() - INTERVAL 1 DAY) AS recent_events,
+    countIf(time < now() - INTERVAL 1 DAY AND time >= now() - INTERVAL 81 DAY) AS quiet_period_events,
+    dateDiff('day', min(time), max(time)) AS span_days,
+    {{ provenance }},
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND user_name IS NOT NULL
+  GROUP BY user_key, ifNull(user_key, user_name)
+  -- Seen before the quiet period, near-silent through it (a keep-alive or two), then a burst.
+  HAVING min(time) < now() - INTERVAL 80 DAY
+     AND quiet_period_events <= 5
+     AND recent_events > 30
+severity_expr: "5 if event_count > 100 else 4"
+iris:
+  case_title: "Dormant burst — {{ actor }} ({{ tenant_id }})"
+  classification: "Unauthorised access"

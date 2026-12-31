@@ -1,0 +1,52 @@
+{
+  "source_repo": "mthcht/awesome-lists",
+  "licence": "MIT, (c) 2024 @mthcht thunting.io",
+  "vendored_at": "2026-07-27T06:47:37Z",
+  "lists": [
+    {
+      "key": "suspicious_hostnames.txt",
+      "upstream": "suspicious_hostnames_list.csv",
+      "column": "src_nt_host",
+      "count": 27,
+      "poison_dropped": 0,
+      "transport": "configmap",
+      "note": "tooling-default hostnames (blackarch, RULER, \u2026)"
+    },
+    {
+      "key": "vpn_proxy_ips.txt",
+      "upstream": "TOR/only_tor_exit_nodes_IP_list.csv",
+      "column": "dest_ip",
+      "count": 2275,
+      "poison_dropped": 0,
+      "transport": "configmap",
+      "note": "TOR exit nodes (exit only \u2014 a guard/relay never shows up as a peer)"
+    },
+    {
+      "key": "suspicious_tlds.txt",
+      "upstream": "suspicious_tlds_list.csv",
+      "column": "metadata_tld",
+      "count": 143,
+      "poison_dropped": 0,
+      "transport": "configmap",
+      "note": "TLDs disproportionately abused for phishing/malware"
+    },
+    {
+      "key": "lolc2_domains.txt",
+      "upstream": "lolc2_abused_domains.csv",
+      "column": "url_root_domain",
+      "count": 18,
+      "poison_dropped": 0,
+      "transport": "configmap",
+      "note": "legitimate services abused as C2 channels (lolc2.github.io)"
+    },
+    {
+      "key": "sinkholed_domains.txt",
+      "upstream": "Domains/sinkholed_servers/sinkholed_domains.csv",
+      "column": "dest_nt_domain",
+      "count": 133014,
+      "poison_dropped": 0,
+      "transport": "bundled",
+      "note": "domains seized/sinkholed by law enforcement or vendors"
+    }
+  ]
+}

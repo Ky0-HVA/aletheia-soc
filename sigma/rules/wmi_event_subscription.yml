@@ -1,0 +1,27 @@
+title: WMI Event Subscription Created
+id: 59588a6d-7d40-47f8-9d68-faad0ece3384
+status: test
+description: |
+  Sysmon recorded a WMI event filter, consumer or binding. A permanent subscription survives
+  reboots and leaves nothing in the usual autostart locations; on a normal estate the management
+  agents that use them form a small, stable set. The realtime counterpart of the
+  `wmi_event_subscription` hunt.
+author: Aletheia SOC
+date: 2026-10-04
+tags:
+  - attack.persistence
+  - attack.privilege-escalation
+  - attack.t1546.003
+logsource:
+  category: wmi_event
+  product: windows
+detection:
+  selection:
+    EventID:
+      - 19
+      - 20
+      - 21
+  condition: selection
+falsepositives:
+  - Management agents that register subscriptions (inventory them per tenant)
+level: medium

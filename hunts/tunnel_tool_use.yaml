@@ -1,0 +1,116 @@
+name: tunnel_tool_use
+title: "Tunnel tool — a host exposed through, or calling out to, a reverse-tunnel service"
+hypothesis: |
+  An intruder who holds a host opens a way in that no firewall rule describes: a reverse tunnel
+  (ngrok, cloudflared's quick tunnel, chisel, frp, ligolo-ng, gost, bore, Dev Tunnels, zrok) or an
+  SSH remote/dynamic forward to an outside host, so the C2 or the RDP session rides an outbound
+  connection to a public relay (T1572 / T1090.002).
+
+  Read two ways. The tool on the host: its command line on a process launch. The relay it calls:
+  the agent-side names a tunnel client resolves (connect.ngrok-agent.com, *.argotunnel.com,
+  api.trycloudflare.com, bore.pub, serveo.net, localhost.run …) in `dns_query` (Sysmon 22,
+  Falcon DnsRequest, Suricata) or Defender's RemoteUrl. A host that only resolved a VISITOR name
+  (*.ngrok-free.app, *.trycloudflare.com, *.loca.lt …) opened someone's tunnelled site — a phishing
+  page or a payload host — and is a lead (severity 2), not a tunnel of its own.
+
+  Severity 4 for a tunnel client or its relay name; 3 for an SSH -R/-D forward or Tor, which
+  administrators and privacy users also run. Kept out: `ssh -L` (a local forward), `cloudflared
+  proxy-dns`, ngrok's own website. A tunnel the tenant runs on purpose is declared in its known
+  environment. Relay IPs from the VPN/proxy list need that list in ClickHouse — not yet.
+mitre_tactics:    ["TA0011"]
+mitre_techniques: ["T1572", "T1090.002"]
+playbook:         endpoint
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    3
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    groupUniqArray(kind) AS kinds,
+    groupUniqArray(evidence) AS evidence,
+    max(sev) AS top_severity,
+    count() AS events,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM (
+    SELECT
+      hostname, user_name, user_key, user_key_basis, time, raw, event_id,
+      if(coalesce(cmd_line, '') != '', cmd_line, coalesce(nullIf(dns_query, ''), fqdn, '')) AS evidence,
+      ( match(lower(coalesce(cmd_line, '')),
+              '(^|[\\s;|&\\x28/"\\x27\\\\])(ngrok(\\.exe)?\\s+(http|tcp|tls|start|tunnel)\\b|cloudflared(\\.exe)?\\s+(\\S+\\s+)*tunnel\\b|chisel(\\.exe)?\\s+(client|server)\\b|frp[cs](\\.exe)?\\s|ligolo|gost(\\.exe)?\\s+-[lf]\\b|bore(\\.exe)?\\s+local\\b|devtunnel(\\.exe)?\\s+(host|create|port)\\b|zrok(\\.exe)?\\s+(share|reserve)\\b|loclx(\\.exe)?\\s+tunnel\\b|pagekite)|(localhost\\.run|serveo\\.net|pinggy\\.io)')
+      ) AS tunnel_client,
+      -- An SSH or PuTTY remote (-R) or dynamic (-D) forward, case-sensitive: -L is a local forward.
+      ( match(coalesce(cmd_line, ''),
+              '(^|[\\s;|&\\x28/"\\x27\\\\])(ssh|plink|PLINK)(\\.exe|\\.EXE)?\\s+(\\S+\\s+)*-[a-zA-Z]*[RD]\\s*[0-9A-Za-z\\[]')
+        OR match(lower(coalesce(cmd_line, '')), '(^|[\\s;|&\\x28/"\\x27\\\\])tor(\\.exe)?(\\s|$)')
+      ) AS ssh_forward,
+      ( match(lower(coalesce(dns_query, '')),
+              '(^|\\.)(connect\\.ngrok-agent\\.com|tunnel\\.[a-z]+\\.ngrok\\.com|argotunnel\\.com|api\\.trycloudflare\\.com|bore\\.pub|serveo\\.net|localhost\\.run|pinggy\\.io|zrok\\.io|tunnels\\.api\\.visualstudio\\.com)$')
+        OR match(lower(coalesce(fqdn, '')),
+              '(^|\\.)(connect\\.ngrok-agent\\.com|tunnel\\.[a-z]+\\.ngrok\\.com|argotunnel\\.com|api\\.trycloudflare\\.com|bore\\.pub|serveo\\.net|localhost\\.run|pinggy\\.io|zrok\\.io|tunnels\\.api\\.visualstudio\\.com)$')
+      ) AS relay_name,
+      ( match(lower(coalesce(dns_query, '')),
+              '\\.(ngrok-free\\.(app|dev)|ngrok\\.(io|app|dev)|trycloudflare\\.com|loca\\.lt|localtunnel\\.me|lhr\\.life|devtunnels\\.ms|pinggy\\.(link|online|net)|serveo\\.net|loclx\\.io|pagekite\\.me|playit\\.gg|tunnelmole\\.net)$')
+        OR match(lower(coalesce(fqdn, '')),
+              '\\.(ngrok-free\\.(app|dev)|ngrok\\.(io|app|dev)|trycloudflare\\.com|loca\\.lt|localtunnel\\.me|lhr\\.life|devtunnels\\.ms|pinggy\\.(link|online|net)|serveo\\.net|loclx\\.io|pagekite\\.me|playit\\.gg|tunnelmole\\.net)$')
+      ) AS tunnel_site,
+      multiIf(tunnel_client, 'tunnel_client', relay_name, 'relay_name', ssh_forward, 'ssh_forward',
+              tunnel_site, 'tunnel_site', '') AS kind,
+      multiIf(tunnel_client OR relay_name, 4, ssh_forward, 3, 2) AS sev
+    FROM soc.events_all
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND {{ window }}
+      -- Launches and Falcon's DnsRequest (1007), connections and Defender's RemoteUrl (4001), DNS
+      -- activity (4003), Sysmon's DNS query (0; 8001 in rows stored before) and Suricata's DNS-flow alerts (2004).
+      AND class_uid IN (1007, 4001, 4003, 0, 8001, 2004)
+  )
+  WHERE tunnel_client OR relay_name OR ssh_forward OR tunnel_site
+  GROUP BY hostname, user_key, ifNull(user_key, user_name)
+  HAVING events >= 1
+severity_expr: "top_severity"
+iris:
+  case_title: "Tunnel tool — {{ hostname }}/{{ actor }} ({{ tenant_id }})"
+  classification: "Command & control — protocol tunnel"
+fixtures:
+  positive:
+    why: "cloudflared opening a quick tunnel from a server to Cloudflare's edge"
+    event:
+      class_uid: 1007
+      process_name: cloudflared
+      cmd_line: "cloudflared tunnel --url http://localhost:3389"
+      hostname: app-01
+  negative:
+    - why: "an SSH local forward (-L) brings a remote port here; it exposes nothing outward"
+      event:
+        class_uid: 1007
+        process_name: ssh
+        cmd_line: "ssh -L 5432:db.internal:5432 ops@bastion.example.org"
+        hostname: app-01
+    - why: "cloudflared as a DNS-over-HTTPS proxy opens no tunnel"
+      event:
+        class_uid: 1007
+        process_name: cloudflared
+        cmd_line: "cloudflared proxy-dns --port 5053"
+        hostname: app-01
+    - why: "ngrok's own website is not its relay"
+      event:
+        class_uid: 8001
+        rule_id: win_eid_22
+        dns_query: dashboard.ngrok.com
+        hostname: ws-17
+    - why: "a word that ends in tor is not Tor"
+      event:
+        class_uid: 1007
+        process_name: monitor
+        cmd_line: "/usr/local/bin/monitor --interval 30"
+        hostname: app-01
+    - why: "a Kubernetes port-forward is not an SSH forward"
+      event:
+        class_uid: 1007
+        process_name: kubectl
+        cmd_line: "kubectl -n web port-forward svc/api 8080:80"
+        hostname: app-01

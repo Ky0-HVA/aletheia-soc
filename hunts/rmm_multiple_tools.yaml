@@ -1,0 +1,40 @@
+name: rmm_multiple_tools
+title: "Multiple remote-management tools on one host (attacker-deployed RMM)"
+hypothesis: |
+  Two or more DIFFERENT remote monitoring & management tools (AnyDesk, TeamViewer,
+  ScreenConnect, Splashtop, RustDesk…) ran on the same host in the window. RMM is
+  legitimate software, and an organisation standardises on ONE — so a stack of
+  several on a single host is the Scattered-Spider / help-desk-intrusion pattern:
+  the attacker brings their own remote-access tool (and often a second when the
+  first is blocked). One RMM tool alone is not flagged, because that is the normal
+  case; the multiplicity is the signal, so no per-tenant allow-list is needed.
+mitre_tactics:    ["TA0011"]
+mitre_techniques: ["T1219"]
+playbook:         endpoint
+schedule:         "*/30 * * * *"
+lookback_days:    7
+tenants:          ["all"]
+sql: |
+  SELECT
+    hostname,
+    -- The account of the newest row that names a person, and that person: one row's three values.
+    argMax(user_name, (keyed, time))                 AS actor,
+    argMax(user_key, (keyed, time))                  AS user_key,
+    argMax(user_key_basis, (keyed, time))            AS user_key_basis,
+    arrayDistinct(arrayFilter(x -> x != '', groupArray(extract(lowerUTF8(coalesce(nullIf(JSONExtractString(raw, 'process_name'), ''), rule_description, '')), '(anydesk|teamviewer|tvnserver|screenconnect|connectwise|atera|syncro|splashtop|sragent|rustdesk|ninjarmm|kaseya|agentmon|logmein|lmiignition|gotoassist|supremo|ultraviewer|aa_v3|remoteutilities|rutserv|pcvisit|zoho|zaservice|meshagent|action1|level\.exe|pulseway|tacticalrmm|dwagent|dwagsvc|aweray|radmin|quickassist|client32|simplehelp|remote access\.exe|bomgar|remoting_host)'))))   AS rmm_tools,
+    uniqExactIf(extract(lowerUTF8(coalesce(nullIf(JSONExtractString(raw, 'process_name'), ''), rule_description, '')), '(anydesk|teamviewer|tvnserver|screenconnect|connectwise|atera|syncro|splashtop|sragent|rustdesk|ninjarmm|kaseya|agentmon|logmein|lmiignition|gotoassist|supremo|ultraviewer|aa_v3|remoteutilities|rutserv|pcvisit|zoho|zaservice|meshagent|action1|level\.exe|pulseway|tacticalrmm|dwagent|dwagsvc|aweray|radmin|quickassist|client32|simplehelp|remote access\.exe|bomgar|remoting_host)'), extract(lowerUTF8(coalesce(nullIf(JSONExtractString(raw, 'process_name'), ''), rule_description, '')), '(anydesk|teamviewer|tvnserver|screenconnect|connectwise|atera|syncro|splashtop|sragent|rustdesk|ninjarmm|kaseya|agentmon|logmein|lmiignition|gotoassist|supremo|ultraviewer|aa_v3|remoteutilities|rutserv|pcvisit|zoho|zaservice|meshagent|action1|level\.exe|pulseway|tacticalrmm|dwagent|dwagsvc|aweray|radmin|quickassist|client32|simplehelp|remote access\.exe|bomgar|remoting_host)') != '')                   AS distinct_tools,
+    count()                                          AS executions,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM (SELECT *, user_key IS NOT NULL AS keyed FROM soc.events_all)
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 1007
+    AND match(lower(coalesce(rule_description, '')), '(anydesk|teamviewer|tvnserver|screenconnect|connectwise|atera|syncro|splashtop|sragent|rustdesk|ninjarmm|kaseya|agentmon|logmein|lmiignition|gotoassist|supremo|ultraviewer|aa_v3|remoteutilities|rutserv|pcvisit|zoho|zaservice|meshagent|action1|level\.exe|pulseway|tacticalrmm|dwagent|dwagsvc|aweray|radmin|quickassist|client32|simplehelp|remote access\.exe|bomgar|remoting_host)')
+  GROUP BY hostname
+  HAVING distinct_tools >= 2
+severity_expr: "4"
+iris:
+  case_title: "Multiple RMM tools on {{ hostname }} — {{ distinct_tools }} tools ({{ tenant_id }})"
+  classification: "Command & control — remote-access tooling"

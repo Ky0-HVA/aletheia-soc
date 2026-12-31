@@ -1,0 +1,124 @@
+name: rdp_loopback_logon
+title: "RDP logon whose source is the host itself (loopback) — RDP carried through a tunnel"
+hypothesis: |
+  A Remote Desktop logon (Security 4624, Logon Type 10 RemoteInteractive) whose Source Network
+  Address is the machine's own loopback. Nobody opens a Remote Desktop session to the computer
+  they are sitting at: the connection reached 3389 from a process ON this host, which is what a
+  port forward does (a reverse SSH/plink tunnel, chisel, ngrok, a SOCKS relay), so the real client
+  is somewhere a firewall rule on 3389 never saw (T1572 carrying T1021.001).
+
+  Primary source for the event, the type and the address: Microsoft Learn, "4624(S): An account was
+  successfully logged on" — Logon Type 10 is RemoteInteractive ("logged on to this computer remotely
+  using Terminal Services or Remote Desktop"), and Source Network Address "::1 or 127.0.0.1 means
+  localhost"
+  (learn.microsoft.com/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4624).
+  The same page's sample event is a Logon Type 2 console logon with IpAddress 127.0.0.1, which is
+  why the type is part of the test: loopback alone is every local logon.
+
+  Read from `raw`, in both places the field lands (the direct Windows shipper keeps `IpAddress` at
+  the top, Wazuh nests it as data.win.eventdata.ipAddress): the gateway leaves `src_ip` empty for a
+  loopback logon on purpose, so that 127.0.0.1 never becomes a source address that address-keyed
+  correlation, baselines and block actions would share between every host. `logon_type` is the
+  gateway's column.
+
+  Not read: TerminalServices-RemoteConnectionManager 1149 and LocalSessionManager 21/24/25 — those
+  channels are not collected. A tenant that runs a remote-desktop gateway on the desktop host itself
+  (it connects to 127.0.0.1:3389 by design) declares it in its known environment.
+mitre_tactics:    ["TA0008", "TA0011"]
+mitre_techniques: ["T1021.001", "T1572"]
+playbook:         endpoint
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    3
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time)                          AS actor,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    groupUniqArray(lower(coalesce(nullIf(JSONExtractString(raw, 'IpAddress'), ''),
+                                  JSONExtractString(raw, 'data', 'win', 'eventdata', 'ipAddress')))) AS loopback_sources,
+    groupUniqArray(coalesce(nullIf(JSONExtractString(raw, 'WorkstationName'), ''),
+                            JSONExtractString(raw, 'data', 'win', 'eventdata', 'workstationName'))) AS workstation_names,
+    count()                                          AS rdp_logons,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    -- 4624 under both names: the gateway renames a person's logon, and leaves the event id on the rest.
+    AND rule_id IN ('auth-success-windows', 'win_eid_4624')
+    AND logon_type IN ('10')
+    AND lower(coalesce(nullIf(JSONExtractString(raw, 'IpAddress'), ''),
+                       JSONExtractString(raw, 'data', 'win', 'eventdata', 'ipAddress'))) IN
+          ('127.0.0.1', '::1', '::ffff:127.0.0.1')
+  GROUP BY hostname, user_key, ifNull(user_key, user_name)
+  HAVING rdp_logons >= 1
+severity_expr: "4"
+iris:
+  case_title: "RDP logon from loopback — {{ actor }} on {{ hostname }} ({{ tenant_id }})"
+  classification: "Lateral movement — remote desktop through a tunnel"
+fixtures:
+  positive:
+    why: "a Remote Desktop logon (type 10) whose source address is the host's own loopback, as Wazuh ships it"
+    event:
+      rule_id: auth-success-windows
+      class_uid: 2004
+      logon_type: "10"
+      user_name: jdoe
+      hostname: fs-01
+      outcome: success
+      raw:
+        data:
+          win:
+            eventdata:
+              logonType: "10"
+              ipAddress: "127.0.0.1"
+              targetUserName: jdoe
+  negative:
+    - why: "Remote Desktop from another machine is ordinary administration; only a loopback source is the tunnel"
+      event:
+        rule_id: auth-success-windows
+        logon_type: "10"
+        user_name: jdoe
+        hostname: fs-01
+        src_ip: "198.51.100.7"
+        outcome: success
+        raw:
+          LogonType: 10
+          IpAddress: "198.51.100.7"
+          TargetUserName: jdoe
+    - why: "a console logon (type 2) carries 127.0.0.1 too, as Microsoft's own sample event does; it is not Remote Desktop"
+      event:
+        rule_id: auth-success-windows
+        logon_type: "2"
+        user_name: jdoe
+        hostname: fs-01
+        outcome: success
+        raw:
+          LogonType: 2
+          IpAddress: "127.0.0.1"
+          TargetUserName: jdoe
+    - why: "an IPv6 loopback on a network logon (type 3) is a local service talking to itself"
+      event:
+        rule_id: auth-success-windows-network
+        logon_type: "3"
+        user_name: jdoe
+        hostname: fs-01
+        outcome: success
+        raw:
+          LogonType: 3
+          IpAddress: "::1"
+          TargetUserName: jdoe
+    - why: "a FAILED Remote Desktop logon from loopback opened no session; password guessing is another hunt's"
+      event:
+        rule_id: auth-fail-windows
+        logon_type: "10"
+        user_name: jdoe
+        hostname: fs-01
+        outcome: failure
+        raw:
+          LogonType: 10
+          IpAddress: "127.0.0.1"
+          TargetUserName: jdoe

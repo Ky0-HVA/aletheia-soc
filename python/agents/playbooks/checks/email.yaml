@@ -1,0 +1,103 @@
+domain: email
+
+checks:
+  - id: email.message_trace
+    question: Which messages from this sender, or carrying this attachment, reached which recipients?
+    applies_to: [user, file]
+    role: any
+    needs: [mail_flow]
+    sql: |
+      SELECT rule_id, user_name, src_ip, file_hash, any(raw) AS record, count() AS messages,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 4009
+        AND {window}
+      GROUP BY rule_id, user_name, src_ip, file_hash
+      ORDER BY first_seen
+      LIMIT 200
+    reads:
+      - {fact: messages, take: sum, column: messages}
+      - {fact: recipients, take: values, column: user_name}
+    supports: "The same sender, subject or attachment across many mailboxes — the scope to purge before anything else."
+    refutes: "One message to one recipient from an established correspondent."
+    stage: TA0001
+    mechanism: initial_access.phishing_delivery
+    proof_role: precondition
+
+  - id: email.mailbox_operations
+    question: What did this mailbox do around the alert — read, send, send as another, delete, move — and from where?
+    applies_to: [user]
+    role: any
+    needs: [saas_audit]
+    sql: |
+      SELECT rule_id, src_ip, http_user_agent, count() AS operations, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND {window}
+        AND (rule_id IN ('o365-mailitemsaccessed', 'o365-send', 'o365-sendas', 'o365-sendonbehalf', 'o365-harddelete',
+                         'o365-softdelete', 'o365-movetodeleteditems', 'o365-move', 'o365-create', 'o365-update')
+          OR rule_id LIKE 'gws-gmail-%')
+      GROUP BY rule_id, src_ip, http_user_agent
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: operations, take: sum, column: operations}
+      - {fact: kinds, take: values, column: rule_id}
+      - {fact: sources, take: values, column: src_ip}
+      - {fact: sent, take: sum, column: operations, where: {rule_id: [o365-send, o365-sendas, o365-sendonbehalf]}}
+    supports: "Bulk reads from a new source, messages sent as the user to its contacts, deletions that hide the replies — a mailbox in someone else's hands."
+    refutes: "The user's own client from their usual address. Microsoft 365 and Google Workspace only."
+    stage: TA0009
+    mechanism: collection.mailbox_abuse
+    proof_role: effect
+
+  - id: email.opened_from_mail
+    question: What did this account open from its mail client — an attachment in an office application, a link in a browser, a script — and on which machine?
+    applies_to: [user]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT hostname, parent_process_name, process_name, any(cmd_line) AS command, count() AS launches,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 1007
+        AND {window}
+        AND (parent_process_name IN {list:mail_clients.process} OR cmd_line ILIKE {list:mail_clients.marker})
+      GROUP BY hostname, parent_process_name, process_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: hosts, take: values, column: hostname}
+      - {fact: programs, take: values, column: process_name}
+      - {fact: launches, take: sum, column: launches}
+    supports: "A document opened from the mail client's cache, then a shell or a script host under the office application — the payload ran (endpoint.process_launches on that host)."
+    refutes: "Documents opened and nothing started under them. A webmail download is a browser's file, not this."
+    stage: TA0002
+    mechanism: execution.mail_attachment
+    proof_role: precondition
+
+  - id: email.link_visits
+    question: Which machines and accounts reached this domain — looked it up, requested it, connected to it — and when?
+    applies_to: [domain]
+    role: any
+    needs: [network]
+    sql: |
+      SELECT hostname, src_ip, user_name, class_uid, count() AS events, min(time) AS first_seen, max(time) AS last_seen,
+             any(device_vendor) AS device_vendor, any(device_product) AS device_product, any(device_name) AS device_name
+      FROM {events}
+      WHERE {entity}
+        AND {window}
+      GROUP BY hostname, src_ip, user_name, class_uid
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: hosts, take: values, column: hostname}
+      - {fact: sources, take: values, column: src_ip}
+      - {fact: events, take: sum, column: events}
+    supports: "Recipients' machines resolving or requesting the link's domain minutes after delivery — the click; a sign-in from a new source after it is the harvest used."
+    refutes: "No machine reached it. Only the DNS, proxy and firewall records that carry the name count."
+    stage: TA0001
+    mechanism: initial_access.phishing_delivery
+    proof_role: effect

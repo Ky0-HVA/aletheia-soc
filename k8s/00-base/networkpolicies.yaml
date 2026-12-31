@@ -1,0 +1,659 @@
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: aletheia
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: aletheia
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: kube-system }
+      podSelector:
+        matchLabels: { k8s-app: kube-dns }
+    ports:
+    - { protocol: UDP, port: 53 }
+    - { protocol: TCP, port: 53 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redpanda-allow
+  namespace: aletheia
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: redpanda }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - { key: app, operator: In, values:
+            [vector-gateway, vector-sink, tora-agent, vera-agent, flink] }
+    ports:
+    - { protocol: TCP, port: 9092 }
+    - { protocol: TCP, port: 8081 }
+    - { protocol: TCP, port: 8082 }
+  - from:
+    - podSelector:
+        matchLabels: { app.kubernetes.io/name: redpanda }
+    ports:
+    - { protocol: TCP, port: 33145 }
+    - { protocol: TCP, port: 9644 }
+  egress:
+  - to:
+    - podSelector:
+        matchLabels: { app.kubernetes.io/name: redpanda }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iceberg-catalog-allowlist
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: iceberg-rest-catalog } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - { key: app, operator: In, values:
+            [clickhouse, iceberg-janitor, flink, iceberg-compaction] }
+    - podSelector:
+        matchExpressions:
+        - { key: job-name, operator: In, values: [iceberg-init] }
+    ports:
+    - { protocol: TCP, port: 8181 }
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: iceberg-pg } } }]
+    ports: [{ protocol: TCP, port: 5432 }]
+  - to:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: rook-ceph } }
+      podSelector: { matchLabels: { app: rook-ceph-rgw, rook_object_store: soc } }
+    ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iceberg-pg-allowlist
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: iceberg-pg } }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector: { matchLabels: { app: iceberg-rest-catalog } }
+    - podSelector: { matchLabels: { app: backup, component: postgres-iceberg } }
+    ports:
+    - { protocol: TCP, port: 5432 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iris-postgres-allowlist
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: iris-postgres } }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector: { matchLabels: { app: dfir-iris } }
+    - podSelector: { matchLabels: { app: backup, component: postgres-iris } }
+    ports: [{ protocol: TCP, port: 5432 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dfir-iris-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: dfir-iris } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - { key: app, operator: In, values: [tora-agent, vera-agent] }
+    ports: [{ protocol: TCP, port: 8000 }]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: iris-postgres } } }]
+    ports: [{ protocol: TCP, port: 5432 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: qdrant-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: qdrant } }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - { key: app, operator: In, values:
+            [tora-agent, vera-agent, backup, feedback-collector] }
+    ports:
+    - { protocol: TCP, port: 6333 }
+    - { protocol: TCP, port: 6334 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: clickhouse-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: clickhouse } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - { key: app, operator: In, values: [tora-agent, vera-agent] }
+    ports: [{ protocol: TCP, port: 8123 }]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: iceberg-rest-catalog } } }]
+    ports: [{ protocol: TCP, port: 8181 }]
+  - to:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: rook-ceph } }
+      podSelector: { matchLabels: { app: rook-ceph-rgw, rook_object_store: soc } }
+    ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vector-intake-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: vector-intake } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.42.0.0/16, 10.43.0.0/16] } }]
+    ports:
+    - { protocol: TCP, port: 8443 }
+    - { protocol: TCP, port: 6514 }
+    - { protocol: TCP, port: 5514 }
+    - { protocol: UDP, port: 5514 }
+  - from: [{ podSelector: { matchLabels: { app: s3-collector } } }]
+    ports: [{ protocol: TCP, port: 8444 }]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: vector-gateway } } }]
+    ports: [{ protocol: TCP, port: 6000 }]
+  - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } } }]
+    ports: [{ protocol: TCP, port: 9092 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redpanda-allow-vector-intake
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } }
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{ podSelector: { matchLabels: { app: vector-intake } } }]
+    ports: [{ protocol: TCP, port: 9092 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vector-gateway-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: vector-gateway } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - { key: app, operator: In, values:
+            [vector-agent, ch-querylog-shipper, attack-simulator,
+             intake-tls-check] }
+    ports:
+    - { protocol: TCP, port: 8088 }
+  - from: [{ podSelector: { matchLabels: { app: vector-intake } } }]
+    ports: [{ protocol: TCP, port: 6000 }]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } } }]
+    ports: [{ protocol: TCP, port: 9092 }]
+  - to:
+    - ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] }
+    ports:
+    - { protocol: TCP, port: 443 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vector-sink-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: vector-sink } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } } }]
+    ports: [{ protocol: TCP, port: 9092 }]
+  - to: [{ podSelector: { matchLabels: { app: clickhouse } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-egress
+  namespace: aletheia
+spec:
+  podSelector:
+    matchExpressions:
+    - { key: app, operator: In, values: [tora-agent, vera-agent] }
+  policyTypes: [Egress, Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - { key: app, operator: In, values: [kira-agent, cep-iris-bridge] }
+    ports: [{ protocol: TCP, port: 8080 }]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: ollama-local } } }]
+    ports: [{ protocol: TCP, port: 11434 }]
+  - to: [{ podSelector: { matchLabels: { app: clickhouse } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+  - to: [{ podSelector: { matchLabels: { app: qdrant } } }]
+    ports:
+    - { protocol: TCP, port: 6333 }
+    - { protocol: TCP, port: 6334 }
+  - to: [{ podSelector: { matchLabels: { app: dfir-iris } } }]
+    ports: [{ protocol: TCP, port: 8000 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ollama-local-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: ollama-local } }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - { key: app, operator: In, values: [tora-agent, vera-agent] }
+    ports: [{ protocol: TCP, port: 11434 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: feedback-collector-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: feedback-collector } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from: [{ podSelector: { matchLabels: { app: dfir-iris } } },
+           { podSelector: { matchLabels: { app: vera-agent } } },
+           { podSelector: { matchLabels: { app: tora-agent } } }]
+    ports: [{ protocol: TCP, port: 8080 }]
+  - from: [{ podSelector: { matchLabels: { app: tora-agent } } },
+           { podSelector: { matchLabels: { app: kira-agent } } },
+           { podSelector: { matchLabels: { app: cep-iris-bridge } } }]
+    ports: [{ protocol: TCP, port: 8081 }]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: qdrant } } }]
+    ports: [{ protocol: TCP, port: 6333 }]
+  - to: [{ podSelector: { matchLabels: { app: ollama-local } } },
+         { podSelector: { matchLabels: { app: ollama-heavy } } }]
+    ports: [{ protocol: TCP, port: 11434 }]
+  - to: [{ podSelector: { matchLabels: { app: hunt-engine } } }]
+    ports: [{ protocol: TCP, port: 8080 }]
+  - to: [{ podSelector: { matchLabels: { app: clickhouse } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+  - ports: [{ protocol: TCP, port: 6443 }, { protocol: TCP, port: 443 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hunt-engine-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: hunt-engine } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - { key: app, operator: In, values: [kira-agent, cep-iris-bridge, feedback-collector] }
+    ports: [{ protocol: TCP, port: 8080 }]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: clickhouse } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+  - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } } }]
+    ports: [{ protocol: TCP, port: 9092 }]
+  - to: [{ podSelector: { matchLabels: { app: redis } } }]
+    ports: [{ protocol: TCP, port: 6379 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: attack-simulator-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: attack-simulator } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: vector-gateway } } }]
+    ports: [{ protocol: TCP, port: 8088 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: flink-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: flink } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from: [{ podSelector: { matchLabels: { app: flink } } }]
+  - from: [{ podSelector: { matchLabels: { app: iceberg-compaction } } }]
+  - from: [{ podSelector: { matchLabels: { app: iceberg-janitor } } }]
+    ports: [{ protocol: TCP, port: 8081 }]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: flink } } }]
+  - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } } }]
+    ports: [{ protocol: TCP, port: 9092 }]
+  - to: [{ podSelector: { matchLabels: { app: iceberg-rest-catalog } } }]
+    ports: [{ protocol: TCP, port: 8181 }]
+  - to:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: rook-ceph } }
+      podSelector: { matchLabels: { app: rook-ceph-rgw, rook_object_store: soc } }
+    ports: [{ protocol: TCP, port: 8080 }]
+  - ports: [{ protocol: TCP, port: 443 }, { protocol: TCP, port: 6443 }]
+  - to:
+    - namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: kube-system }
+      podSelector:
+        matchLabels: { k8s-app: kube-dns }
+    ports:
+    - { protocol: UDP, port: 53 }
+    - { protocol: TCP, port: 53 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iceberg-compaction-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: iceberg-compaction } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: flink } } }]
+  - to: [{ podSelector: { matchLabels: { app: iceberg-rest-catalog } } }]
+    ports: [{ protocol: TCP, port: 8181 }]
+  - to:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: rook-ceph } }
+      podSelector: { matchLabels: { app: rook-ceph-rgw, rook_object_store: soc } }
+    ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: airgap-attestation-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: airgap-attestation } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: clickhouse } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iceberg-janitor-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: iceberg-janitor } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: iceberg-rest-catalog } } }]
+    ports: [{ protocol: TCP, port: 8181 }]
+  - to:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: rook-ceph } }
+      podSelector: { matchLabels: { app: rook-ceph-rgw, rook_object_store: soc } }
+    ports: [{ protocol: TCP, port: 8080 }]
+  - to: [{ podSelector: { matchLabels: { app: flink } } }]
+    ports: [{ protocol: TCP, port: 8081 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backup-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: backup } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: qdrant } } }]
+    ports: [{ protocol: TCP, port: 6333 }]
+  - to:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: rook-ceph } }
+      podSelector: { matchLabels: { app: rook-ceph-rgw, rook_object_store: soc } }
+    ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backup-iris-pg-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: backup, component: postgres-iris } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: iris-postgres } } }]
+    ports: [{ protocol: TCP, port: 5432 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backup-iceberg-pg-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: backup, component: postgres-iceberg } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: iceberg-pg } } }]
+    ports: [{ protocol: TCP, port: 5432 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backup-clickhouse-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: backup, component: clickhouse } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: clickhouse } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: storage-init-egress
+  namespace: aletheia
+spec:
+  podSelector:
+    matchExpressions:
+    - { key: job-name, operator: In, values: [iceberg-init] }
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: rook-ceph } }
+      podSelector: { matchLabels: { app: rook-ceph-rgw, rook_object_store: soc } }
+    ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iceberg-init-catalog-egress
+  namespace: aletheia
+spec:
+  podSelector:
+    matchExpressions:
+    - { key: job-name, operator: In, values: [iceberg-init] }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: iceberg-rest-catalog } } }]
+    ports: [{ protocol: TCP, port: 8181 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tls-cert-generator-egress
+  namespace: aletheia
+spec:
+  podSelector:
+    matchExpressions:
+    - { key: job-name, operator: In, values: [tls-internal-cert-generator] }
+  policyTypes: [Egress]
+  egress:
+  - ports: [{ protocol: TCP, port: 443 }, { protocol: TCP, port: 6443 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vector-intake-tls-issue-egress
+  namespace: aletheia
+spec:
+  podSelector:
+    matchExpressions:
+    - { key: job-name, operator: In, values: [vector-intake-tls-issue] }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ ipBlock: { cidr: 10.43.0.1/32 } }]
+    ports: [{ protocol: TCP, port: 443 }]
+  - to:
+    - ipBlock: { cidr: 10.0.0.0/8, except: [10.42.0.0/16, 10.43.0.0/16] }
+    - ipBlock: { cidr: 172.16.0.0/12 }
+    - ipBlock: { cidr: 192.168.0.0/16 }
+    ports: [{ protocol: TCP, port: 6443 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: intake-tls-check-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: intake-tls-check } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: vector-gateway } } }]
+    ports: [{ protocol: TCP, port: 8088 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redpanda-topic-init-egress
+  namespace: aletheia
+spec:
+  podSelector:
+    matchExpressions:
+    - { key: job-name, operator: In, values: [redpanda-topic-init] }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } } }]
+    ports: [{ protocol: TCP, port: 9092 }, { protocol: TCP, port: 9644 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redpanda-allow-topic-init
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - { key: job-name, operator: In, values: [redpanda-topic-init] }
+    ports: [{ protocol: TCP, port: 9092 }, { protocol: TCP, port: 9644 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redpanda-config-job-egress
+  namespace: aletheia
+spec:
+  podSelector:
+    matchExpressions:
+    - { key: job-name, operator: In, values: [redpanda-configuration] }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } } }]
+    ports: [{ protocol: TCP, port: 9644 }, { protocol: TCP, port: 9092 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redpanda-allow-config-job
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - { key: job-name, operator: In, values: [redpanda-configuration] }
+    ports: [{ protocol: TCP, port: 9644 }, { protocol: TCP, port: 9092 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: clickhouse-allow-audit
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: clickhouse } }
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{ podSelector: { matchLabels: { app: ch-querylog-shipper } } },
+           { podSelector: { matchLabels: { app: airgap-attestation } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ch-querylog-shipper-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: ch-querylog-shipper } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: clickhouse } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+  - to: [{ podSelector: { matchLabels: { app: vector-gateway } } }]
+    ports: [{ protocol: TCP, port: 8088 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: collectors-egress
+  namespace: aletheia
+spec:
+  podSelector:
+    matchExpressions:
+    - { key: app, operator: In, values: [vector-agent] }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: vector-gateway } } }]
+    ports: [{ protocol: TCP, port: 8088 }]
+  - ports: [{ protocol: TCP, port: 443 }, { protocol: TCP, port: 6443 }]

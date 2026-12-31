@@ -1,0 +1,77 @@
+name: ad_priv_group_addition
+title: "Privileged Active Directory group membership added"
+hypothesis: |
+  A principal was added to a highly-privileged directory group (Domain Admins,
+  Enterprise Admins, Administrators, Account/Backup/Server Operators, Domain
+  Controllers). This is the persistence step an attacker takes after gaining a
+  foothold — and the "add someone to an admin group" half of the golden-ticket
+  scenario. Detected from Windows Security 4728/4732/4756, which already reach the
+  lake as win_eid_* with the full event in `raw`. Matched on the group's RID, not
+  its localized display name, so it holds on a non-English domain.
+mitre_tactics:    ["TA0003", "TA0004"]
+mitre_techniques: ["T1098", "T1078.002"]
+playbook:         identity
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time)                          AS added_by,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    -- Each eventdata field is read in both places it lands: the direct Windows shipper keeps it at
+    -- the top of `raw`, while Wazuh nests it under data.win.eventdata (first letter lower-cased), and
+    -- the gateway snapshots `raw` before it copies any name back up.
+    coalesce(nullIf(JSONExtractString(raw, 'MemberName'), ''),
+             JSONExtractString(raw, 'data', 'win', 'eventdata', 'memberName'))     AS target_user,
+    coalesce(nullIf(JSONExtractString(raw, 'TargetUserName'), ''),
+             JSONExtractString(raw, 'data', 'win', 'eventdata', 'targetUserName')) AS group_name,
+    coalesce(nullIf(JSONExtractString(raw, 'TargetSid'), ''),
+             JSONExtractString(raw, 'data', 'win', 'eventdata', 'targetSid'))      AS group_sid,
+    count()                                          AS changes,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id IN ('win_eid_4728', 'win_eid_4732', 'win_eid_4756')
+    AND ( match(coalesce(nullIf(JSONExtractString(raw, 'TargetSid'), ''),
+                         JSONExtractString(raw, 'data', 'win', 'eventdata', 'targetSid')),
+                '-(512|518|519|544|548|549|551|516|520)$')
+       OR lowerUTF8(coalesce(nullIf(JSONExtractString(raw, 'TargetUserName'), ''),
+                             JSONExtractString(raw, 'data', 'win', 'eventdata', 'targetUserName'))) IN
+            ('domain admins','enterprise admins','schema admins','administrators',
+             'account operators','backup operators','server operators','domain controllers',
+             'dnsadmins','ban giám đốc','it admins','quản trị hệ thống') )
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), target_user, group_name, group_sid
+  HAVING changes >= 1
+severity_expr: "4"
+iris:
+  case_title: "Privileged group change — {{ target_user }} → {{ group_name }} ({{ tenant_id }})"
+  classification: "Privilege escalation"
+fixtures:
+  positive:
+    why: "membership change on a privileged group, matched by NAME rather than RID"
+    event:
+      rule_id: win_eid_4728
+      user_name: admin.svc
+      raw:
+        TargetSid: S-1-5-21-1004336348-1177238915-682003330-1177
+        TargetUserName: Domain Admins
+  negative:
+    - why: "an ordinary delegated group — neither a privileged RID nor a privileged name"
+      event:
+        rule_id: win_eid_4728
+        user_name: admin.svc
+        raw:
+          TargetSid: S-1-5-21-1004336348-1177238915-682003330-1177
+          TargetUserName: Helpdesk Operators
+    - why: "ordinary Vietnamese department group is non-privileged"
+      event:
+        rule_id: win_eid_4728
+        user_name: admin.svc
+        raw:
+          TargetSid: S-1-5-21-1004336348-1177238915-682003330-1178
+          TargetUserName: Phòng Kinh Doanh

@@ -1,0 +1,58 @@
+name: log_source_silent
+title: "A log source or an always-on machine stopped sending logs"
+hypothesis: |
+  An operational fault, not an attack: nothing arrives any more from a source that used to send, so every rule that
+  reads it is BLIND and finds nothing. The row is stored in `soc.hunt_leads` under the source `operations`: it opens no
+  case, asks no agent, and adds nothing to a risk score.
+
+  Each source is held to its own rhythm: the second longest pause between two hours with logs in the 17 days before its
+  own last log. Those days always hold two weekends, so a source that rests at weekends shows it twice, while one outage,
+  or a stray line of a dead source, is the longest pause and no rhythm. Counted back from the last log and not from now,
+  a dead source keeps its rhythm: it stays reported until it sends again, or for about 29 days, a machine taken out of
+  service too. It is silent once nothing has ARRIVED for one and a half times that pause, and for two hours at the least.
+  A source seen in fewer than 24 hours of those days has no rhythm yet and is not judged: a job that sends one hour a day
+  is UNMEASURED here. A machine is judged by itself only when it never paused for more than three hours: a laptop that
+  sleeps is no fault. It is left out while its whole source is silent, and so is a pod, whose name dies with it.
+
+  A source that rests at weekends is reported after about four days, and one that began less than 17 days ago may be at
+  its first two weekends, as any is in a longer holiday. When the lake itself takes no events every source
+  reads as silent: the platform conditions of the Telegram bot (`flink_down`, `ingest_lag`) name that one.
+operations:       true
+schedule:         "40 * * * *"
+tenants:          ["all"]
+lookback_days:    30
+sql: |
+  SELECT
+    source,
+    hostname,
+    dateDiff('minute', newest, now()) / 60 AS silent_hours,
+    pause AS usual_pause_hours,
+    longest_pause AS longest_pause_hours,
+    hours_seen,
+    first_seen,
+    last_seen
+  FROM (
+    SELECT
+      concat(ifNull(device_vendor, ''), '/', ifNull(device_product, '')) AS source,
+      -- Once for the source as a whole, once for the machine.
+      arrayJoin(arrayDistinct(['', if(ifNull(device_vendor, '') = 'k8s_pod', '', ifNull(events.hostname, ''))])) AS hostname,
+      max(ingest_ts) AS newest,
+      arrayFilter(h -> h > toUnixTimestamp(newest) - 17 * 86400,
+                  arraySort(groupUniqArray(toUnixTimestamp(toStartOfHour(ingest_ts))))) AS hours,
+      length(hours) AS hours_seen,
+      arrayReverseSort(arrayDifference(hours)) AS pauses,
+      intDiv(pauses[1], 3600) AS longest_pause,
+      intDiv(pauses[2], 3600) AS pause,
+      max(newest) OVER (PARTITION BY source) AS source_newest,
+      min(time) AS first_seen,
+      max(time) AS last_seen
+    FROM soc.events_all AS events
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND ingest_ts > now() - INTERVAL {{ lookback_days }} DAY
+      AND time > now() - INTERVAL {{ lookback_days }} + 1 DAY
+    GROUP BY source, hostname
+  )
+  WHERE hours_seen >= 24
+    AND silent_hours > greatest(2, 1.5 * pause)
+    AND (hostname = '' OR (longest_pause <= 3 AND source_newest > now() - INTERVAL 2 HOUR))
+severity_expr: "2"

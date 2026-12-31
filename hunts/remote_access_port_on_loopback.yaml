@@ -1,0 +1,135 @@
+name: remote_access_port_on_loopback
+title: "A machine's own remote access port reached from inside it, or handed to a forwarder"
+hypothesis: |
+  Remote Desktop, SSH and VNC are reached from another machine. When the connection to that port comes from the machine
+  itself (127.0.0.1, ::1), a program on it carries somebody else's session: the end of a reverse tunnel. The other half
+  is the command that builds it, which names the port, or WinRM's, on the loopback address: `… --url tcp://localhost:3389`,
+  `… -R 13389:127.0.0.1:3389`. Neither half reads the name of the tool or of its relay, so a renamed client and a
+  private relay are the same to it. `tunnel_tool_use` knows the tools by name and `rdp_loopback_logon` reads the logon
+  such a session ends in; this one works where the logon is not collected, and for ports other than 3389.
+
+  Severity 3 the first time in two weeks, and 2, a lead, when the same was seen before on this host: a connection to
+  this port, or this very command line. The connections and each command line are findings of their own, so a port checked
+  every minute says nothing about a command that hands it out.
+  Who does this by right: a monitoring agent that checks its own SSH port every minute, an administrator whose
+  `ssh -L` forward ends on the server's own desktop, a gateway installed on the desktop host, a script that prepares WinRM
+  on localhost. One row cannot tell them from an intruder. `ssh -L` typed on this host is left out, since it opens a
+  port of another machine here. A connection to its own port 445 or WinRM port is not read: Windows makes both by itself.
+
+  BLIND where the sensor does not record loopback connections (many Sysmon configurations leave them out) and the
+  command names only the port number.
+mitre_tactics:    ["TA0011"]
+mitre_techniques: ["T1572", "T1090.001"]
+playbook:         endpoint
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    hostname,
+    port,
+    command,
+    argMaxIf(user_name, time, in_window)       AS actor,
+    argMaxIf(user_key, time, in_window)        AS user_key,
+    minIf(user_key_basis, in_window)           AS user_key_basis,
+    countIf(in_window)                         AS events,
+    -- The same command, or a connection, in the two weeks before the first event of this finding.
+    min(time) < minIf(time, in_window)         AS seen_before,
+    {{ provenance }},
+    minIf(time, in_window)                     AS first_seen,
+    maxIf(time, in_window)                     AS last_seen
+  FROM (
+    SELECT
+      hostname, user_name, user_key, user_key_basis, cmd_line, time,
+      ({{ window }})                           AS in_window,
+      -- The finding names the events of its window alone.
+      if(in_window, e.raw, '')                 AS raw,
+      if(in_window, e.event_id, '')            AS event_id,
+      ( -- Sysmon writes the IPv6 loopback in full.
+        match(coalesce(dst_ip, ''), '^(127\\.|::ffff:127\\.|(::|0:0:0:0:0:0:0:)1$)')
+        AND dst_port IN (22, 3389, 5900)
+      ) AS port_opened,
+      ( match(lower(coalesce(cmd_line, '')),
+              '(localhost|127\\.0\\.0\\.1|\\[::1\\]):(22|3389|5900|5985|5986)([^0-9]|$)')
+        -- `ssh -L` takes [address:]port:host:port. A relay whose -L means "listen" takes a URL there.
+        AND NOT (match(coalesce(cmd_line, ''),
+              '(^|\\s)-[a-zA-Z]*L\\s*(/?[^\\s/=])*(localhost|127\\.0\\.0\\.1|\\[::1\\]):(22|3389|5900|5985|5986)([^0-9]|$)'))
+      ) AS port_given,
+      ( match(coalesce(cmd_line, ''),
+              '(^|\\s)-[a-zA-Z]*R\\s*\\S*(localhost|127\\.0\\.0\\.1|\\[::1\\]):(22|3389|5900|5985|5986)([^0-9]|$)')
+      ) AS port_sent_back,
+      if(port_given OR port_sent_back, cmd_line, '') AS command,
+      if(port_opened, toString(dst_port), arrayStringConcat(
+         extractAll(lower(coalesce(cmd_line, '')), '(?:localhost|127\\.0\\.0\\.1|\\[::1\\]):(22|3389|5900|5985|5986)(?:[^0-9]|$)'), ', ')) AS port
+    FROM soc.events_all AS e
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND (time > now() - INTERVAL 15 DAY OR ({{ window }}))
+      AND class_uid IN (1007, 4001)
+      AND coalesce(hostname, '') != ''
+  )
+  WHERE port_opened OR port_given OR port_sent_back
+  GROUP BY hostname, port, command
+  HAVING events >= 1
+severity_expr: "2 if seen_before else 3"
+iris:
+  case_title: "Remote access port {{ port }} reached from the machine itself — {{ hostname }} ({{ tenant_id }})"
+  classification: "Command & control — protocol tunnel"
+fixtures:
+  positive:
+    why: "the machine's Remote Desktop port opened from its own loopback, no program named"
+    event:
+      class_uid: 4001
+      hostname: app-01
+      src_ip: "127.0.0.1"
+      dst_ip: "127.0.0.1"
+      dst_port: 3389
+  also:
+    - why: "a client under another name hands the Remote Desktop port to its relay"
+      event:
+        class_uid: 1007
+        process_name: edgeconn
+        cmd_line: "edgeconn tunnel --no-autoupdate --url tcp://localhost:3389"
+        hostname: app-01
+    - why: "a reverse forward of the same port, by a renamed SSH client"
+      event:
+        class_uid: 1007
+        process_name: svchelp.exe
+        cmd_line: "svchelp.exe -N -R 13389:127.0.0.1:3389 ops@203.0.113.9"
+        hostname: fs-01
+    - why: "a renamed relay whose -L means listen: what follows it is this host's port, sent away"
+      event:
+        class_uid: 1007
+        process_name: netsync
+        cmd_line: "netsync -L=rtcp://:13389/127.0.0.1:3389 -F=socks5://203.0.113.9:1080"
+        hostname: app-01
+    - why: "a local forward typed first does not hide the reverse forward beside it"
+      event:
+        class_uid: 1007
+        process_name: svchelp.exe
+        cmd_line: "svchelp.exe -L 9000:localhost:22 -R 13389:localhost:3389 ops@203.0.113.9"
+        hostname: fs-01
+  negative:
+    - why: "an SSH local forward opens another machine's desktop here; it hands out nothing of this host"
+      event:
+        class_uid: 1007
+        process_name: ssh
+        cmd_line: "ssh -N -L 13389:localhost:3389 ops@jump.example.org"
+        hostname: ws-17
+    - why: "an application published through a tunnel is its own port, not a way to administer the host"
+      event:
+        class_uid: 1007
+        process_name: cloudflared
+        cmd_line: "cloudflared tunnel --url http://localhost:8080"
+        hostname: app-01
+    - why: "a longer port number that begins with one of these"
+      event:
+        class_uid: 1007
+        process_name: node
+        cmd_line: "node server.js --listen 127.0.0.1:22801"
+        hostname: app-01
+    - why: "Remote Desktop to another machine is administration"
+      event:
+        class_uid: 4001
+        hostname: ws-17
+        dst_ip: "198.51.100.20"
+        dst_port: 3389

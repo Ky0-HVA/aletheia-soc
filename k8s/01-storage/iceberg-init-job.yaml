@@ -1,0 +1,348 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: iceberg-init
+  namespace: aletheia
+spec:
+  ttlSecondsAfterFinished: 86400
+  backoffLimit: 3
+  template:
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser:    1000
+        fsGroup:      1000
+        seccompProfile: { type: RuntimeDefault }
+      restartPolicy: Never
+      initContainers:
+      - name: wait-catalog
+        image: busybox:1.37
+        env:
+        - { name: CATALOG_URI, value: "http://iceberg-rest-catalog.aletheia.svc.cluster.local:8181" }
+        command:
+        - sh
+        - -c
+        - |
+          n=0
+          until wget -qO- "$CATALOG_URI/healthz" >/dev/null 2>&1; do
+            n=$((n+2))
+            if [ "$n" -ge 240 ]; then
+              echo "[wait-catalog] GAVE UP after ${n}s — $CATALOG_URI/healthz never answered."
+              echo "[wait-catalog] the probe, unmuted:"
+              wget -S -T 5 -O /dev/null "$CATALOG_URI/healthz" 2>&1 | tail -6
+              exit 1
+            fi
+            sleep 2
+          done
+      - name: wait-s3
+        image: busybox:1.37
+        env:
+        - { name: S3_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+        command:
+        - sh
+        - -c
+        - |
+          n=0
+          until wget -S -q -T 5 -O /dev/null "$S3_ENDPOINT/" 2>&1 | grep -q 'HTTP/'; do
+            n=$((n+2))
+            if [ "$n" -ge 240 ]; then
+              echo "[wait-s3] GAVE UP after ${n}s — $S3_ENDPOINT returned no HTTP status line at all."
+              echo "[wait-s3] the probe, unmuted:"
+              wget -S -T 5 -O /dev/null "$S3_ENDPOINT/" 2>&1 | tail -6
+              exit 1
+            fi
+            sleep 2
+          done
+      containers:
+      - name: ddl
+        image: aletheia-soc/agents:v0.1.0
+        imagePullPolicy: IfNotPresent
+        env:
+        - { name: CATALOG_URI, value: "http://iceberg-rest-catalog.aletheia.svc.cluster.local:8181" }
+        - { name: S3_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+        - { name: CATALOG_REST_BEARER_TOKEN, valueFrom: { secretKeyRef: { name: iceberg-catalog-token, key: token } } }
+        - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-writer-credentials, key: access-key } } }
+        - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-writer-credentials, key: secret-key } } }
+        - { name: AWS_REGION, value: us-east-1 }
+        - { name: ICEBERG_INIT_REPAIR, value: "0" }
+        - { name: ICEBERG_INIT_RESPEC, value: "0" }
+        command: ["bash","-c"]
+        args:
+        - |
+          set -e
+          python <<'PY'
+          import os
+          from pyiceberg.catalog import load_catalog
+          from pyiceberg.schema import Schema
+          from pyiceberg.types import (NestedField, StringType, LongType,
+                                       TimestampType, MapType)
+          from pyiceberg.partitioning import PartitionSpec, PartitionField
+          from pyiceberg.transforms import DayTransform, IdentityTransform
+
+          cat_cfg = {
+              "uri":                  os.environ["CATALOG_URI"],
+              "s3.endpoint":          os.environ["S3_ENDPOINT"],
+              "s3.access-key-id":     os.environ["AWS_ACCESS_KEY_ID"],
+              "s3.secret-access-key": os.environ["AWS_SECRET_ACCESS_KEY"],
+              "s3.path-style-access": "true",
+              "s3.region":            "us-east-1",
+          }
+          if os.environ.get("CATALOG_REST_BEARER_TOKEN"):
+              cat_cfg["token"] = os.environ["CATALOG_REST_BEARER_TOKEN"]
+          cat = load_catalog("aletheia", **cat_cfg)
+          REPAIR = os.environ.get("ICEBERG_INIT_REPAIR", "0") == "1"
+          # RESPEC — one-shot, opt-in migration when the partition spec above changed.
+          # `table_exists` would otherwise keep the old spec forever. Drops the CATALOG
+          # entries only (objects are not purged) and recreates both tables.
+          RESPEC = os.environ.get("ICEBERG_INIT_RESPEC", "0") == "1"
+
+          def _resolves(ident):
+              """True if the catalog entry resolves to live metadata in S3.
+              A missing metadata.json (janitor over-delete / volume loss) raises —
+              that is the catalog↔S3 mismatch the gated repair recovers from."""
+              try:
+                  cat.load_table(ident)
+                  return True
+              except Exception as e:
+                  print(f"[repair] {ident} does NOT resolve: {e!r}")
+                  return False
+
+          NS = "soc"
+          if NS not in [n[0] for n in cat.list_namespaces()]:
+              cat.create_namespace(NS)
+              print(f"[init] namespace {NS} created")
+
+          schema = Schema(
+              NestedField(1,  "tenant_id",     StringType(),    required=True),
+              NestedField(2,  "org_id",        StringType(),    required=False),
+              NestedField(3,  "event_id",      StringType(),    required=True),
+              NestedField(4,  "time",          TimestampType(), required=True),
+              NestedField(5,  "category_uid",  LongType(),      required=False),
+              NestedField(6,  "class_uid",     LongType(),      required=False),
+              NestedField(7,  "activity_id",   LongType(),      required=False),
+              NestedField(8,  "severity_id",   LongType(),      required=False),
+              NestedField(9,  "src_ip",        StringType(),    required=False),
+              NestedField(10, "dst_ip",        StringType(),    required=False),
+              NestedField(11, "hostname",      StringType(),    required=False),
+              NestedField(12, "user_name",     StringType(),    required=False),
+              NestedField(13, "rule_id",       StringType(),    required=False),
+              NestedField(14, "rule_description", StringType(), required=False),
+              NestedField(15, "raw",           StringType(),    required=False),
+              NestedField(16, "metadata",      MapType(101, StringType(), 102, StringType()), required=False),
+              # When the platform RECEIVED the event, distinct from when it happened. A customer
+              # onboards with a backfill (old logs, `time` far in the past, ingest_ts = now) and
+              # then runs live (time ≈ ingest_ts). Without this the lake cannot tell the two apart,
+              # measure detection lag, or answer "what arrived in the last 24h" during a backfill.
+              # Nullable: rows written before this column existed read back as NULL.
+              NestedField(17, "ingest_ts",     TimestampType(), required=False),
+              # Fields the gateway has always emitted and the lake has never stored. Until now a
+              # hunt or a forensic read had to dig them out of `raw` — a String holding the vendor's
+              # own JSON, whose shape differs per vendor — or match on `rule_description`, which is
+              # prose. That is why the process hunts read process detail out of a description field.
+              # Nullable, so rows written before the column existed read back NULL — a
+              # `parent_process_name IS NULL` means "not recorded", never "no parent".
+              NestedField(18, "process_name",        StringType(), required=False),
+              NestedField(19, "process_pid",         StringType(), required=False),
+              NestedField(20, "parent_process_name", StringType(), required=False),
+              NestedField(21, "parent_pid",          StringType(), required=False),
+              NestedField(22, "cmd_line",            StringType(), required=False),
+              NestedField(23, "session_id",          StringType(), required=False),
+              # Web request detail — the entry vector for an exploited service. Without url_path and
+              # url_query a SharePoint/IIS investigation cannot see WHICH request landed.
+              NestedField(24, "http_method",     StringType(), required=False),
+              NestedField(25, "url_path",        StringType(), required=False),
+              NestedField(26, "url_query",       StringType(), required=False),
+              NestedField(27, "http_referer",    StringType(), required=False),
+              NestedField(28, "http_user_agent", StringType(), required=False),
+              # The persistence surface — Sysmon registry (12/13/14), file (11/23/26),
+              # image load (7), DNS (22) and WMI (19/20/21). These events already
+              # reached the lake; their content sat inside `raw` under a per-vendor
+              # path, so no autostart, WMI or DLL-hijack hunt could be written.
+              NestedField(29, "reg_key",         StringType(), required=False),
+              NestedField(30, "reg_value",       StringType(), required=False),
+              NestedField(31, "file_path",       StringType(), required=False),
+              NestedField(32, "image_loaded",    StringType(), required=False),
+              NestedField(33, "dns_query",       StringType(), required=False),
+              NestedField(34, "wmi_target",      StringType(), required=False),
+              # Connection detail + every indicator the event mentions. `indicators` is a joined
+              # STRING (space-joined), not a list: read a value as a member of
+              # splitByChar(' ', ifNull(indicators, '')). Appended at the end so no existing field id moves — the sink
+              # binds four of its declarations POSITIONALLY.
+              NestedField(35, "dst_port",        LongType(),   required=False),
+              NestedField(36, "src_port",        LongType(),   required=False),
+              NestedField(37, "protocol",        StringType(), required=False),
+              NestedField(38, "indicators",      StringType(), required=False),
+              # The machine's full name, beside the short one. Appended for the same reason as
+              # the block above: no existing field id may move.
+              NestedField(39, "fqdn",            StringType(), required=False),
+              # Who acted on whom, from where, with what outcome (5W1H). Appended for the same
+              # reason: no existing field id moves. `_evolve` adds them to a table that predates them.
+              NestedField(40, "actor_user",         StringType(), required=False),
+              NestedField(41, "actor_domain",       StringType(), required=False),
+              NestedField(42, "actor_uid",          StringType(), required=False),
+              NestedField(43, "target_user",        StringType(), required=False),
+              NestedField(44, "target_domain",      StringType(), required=False),
+              NestedField(45, "target_uid",         StringType(), required=False),
+              NestedField(46, "logon_type",         StringType(), required=False),
+              NestedField(47, "auth_protocol",      StringType(), required=False),
+              NestedField(48, "src_hostname",       StringType(), required=False),
+              NestedField(49, "dst_hostname",       StringType(), required=False),
+              NestedField(50, "direction",          StringType(), required=False),
+              NestedField(51, "device_vendor",      StringType(), required=False),
+              NestedField(52, "device_product",     StringType(), required=False),
+              NestedField(53, "device_name",        StringType(), required=False),
+              NestedField(54, "outcome",            StringType(), required=False),
+              NestedField(55, "http_status",        LongType(),   required=False),
+              NestedField(56, "process_hash",       StringType(), required=False),
+              NestedField(57, "file_hash",          StringType(), required=False),
+              NestedField(58, "process_path",       StringType(), required=False),
+              NestedField(59, "original_file_name", StringType(), required=False),
+              NestedField(60, "parent_cmd_line",    StringType(), required=False),
+              NestedField(61, "app_name",           StringType(), required=False),
+              NestedField(62, "bytes_in",           LongType(),   required=False),
+              NestedField(63, "bytes_out",          LongType(),   required=False),
+              # Identity and typed observables. The obs_* columns are
+              # joined like `indicators`: one value per space-separated token.
+              NestedField(64, "user_key",           StringType(), required=False),
+              NestedField(65, "user_key_basis",     StringType(), required=False),
+              NestedField(66, "session_issuer",     StringType(), required=False),
+              NestedField(67, "obs_ip",             StringType(), required=False),
+              NestedField(68, "obs_hostname",       StringType(), required=False),
+              NestedField(69, "obs_url",            StringType(), required=False),
+              NestedField(70, "obs_hash",           StringType(), required=False),
+              NestedField(71, "obs_email",          StringType(), required=False),
+              # The reporting machine's own address (OCSF device.ip).
+              NestedField(72, "device_ip",          StringType(), required=False),
+              # The id a source gives every record of one request (OCSF metadata.correlation_uid).
+              NestedField(73, "correlation_uid",    StringType(), required=False),
+              # A session's length in seconds, and the process an injection or a process
+              # access acted on (OCSF actor → process, E0): the row's process is the actor.
+              NestedField(74, "duration",           LongType(),   required=False),
+              NestedField(75, "target_process",     StringType(), required=False),
+              # Who the client is when its address is withheld (OCSF src_endpoint.uid): a deception sensor's
+              # keyed pseudonym, which the gateway also derives for WAF and web records.
+              NestedField(76, "src_uid",            StringType(), required=False),
+          )
+          # identity(tenant_id), not bucket(): a bucket MIXES tenants so it prunes nothing,
+          # and only LINEAR transforms let pyiceberg add_files() infer partition values —
+          # which the janitor needs to promote files into the archive. Bucket only pays off
+          # at ~millions of distinct keys; a SOC has 10s-100s of tenants. Identity also gives
+          # per-tenant lifecycle (offboard/GDPR = drop partition).
+          # Move event_day → HourTransform once one tenant-day exceeds ~1 TB.
+          spec = PartitionSpec(
+              PartitionField(source_id=1, field_id=1000,
+                             transform=IdentityTransform(), name="tenant_id"),
+              PartitionField(source_id=4, field_id=1001,
+                             transform=DayTransform(),      name="event_day"),
+          )
+
+          common_props = {
+              "format-version":                "2",
+              "write.distribution-mode":       "hash",
+              "write.target-file-size-bytes":  "134217728",
+              # zstd, not snappy. Snappy is the historical Parquet default and was chosen when CPU was
+              # the scarce resource; for OCSF log data — highly repetitive JSON in `raw` — zstd at its
+              # default level is typically 30-50% smaller for comparable read throughput, and this
+              # archive is retained for WORM_RETAIN_DAYS. The codec is recorded PER FILE in the Parquet
+              # footer, so this applies to new writes only and existing snappy files stay readable by
+              # both ClickHouse and the compaction rewrite; no migration is implied.
+              "write.parquet.compression-codec": "zstd",
+              # The sink commits once per checkpoint, so the table accumulates a metadata.json per
+              # commit — roughly 1440/day at a 60s interval, none of which Iceberg removes on its own.
+              # Left unbounded that is both a growing S3 listing cost and the ingredient in the failure
+              # this platform has already hit: a catalog pointing at a metadata.json the object store no
+              # longer has. Keeping a bounded history makes time-travel and rollback still possible
+              # while giving the janitor a fixed-size surface instead of an ever-growing one.
+              "write.metadata.delete-after-commit.enabled": "true",
+              "write.metadata.previous-versions-max":       "100",
+          }
+
+          def _evolve(fqn):
+              """Bring an existing table up to the schema AND the properties above, without touching
+              its data.
+
+              Iceberg ADD COLUMN is metadata-only — no rewrite, and rows written before the column
+              existed read back NULL. Idempotent: a column already present is skipped. This is what
+              lets the WORM archive gain a column without violating its immutability.
+
+              Properties are converged for the same reason and it is not a detail: `common_props` is
+              only passed to `create_table`, so on every cluster whose tables already exist a change
+              here would have been written, reviewed, deployed — and silently never applied. That is
+              exactly the ISM-retention bug this platform already shipped once: a policy that attaches
+              at creation only, with nothing back-filling the rest. Setting a property is a metadata
+              commit, so it is as safe on the archive as add_column."""
+              try:
+                  t = cat.load_table(fqn)
+                  have = {f.name for f in t.schema().fields}
+                  want = [f for f in schema.fields if f.name not in have]
+                  if want:
+                      with t.update_schema() as us:
+                          for f in want:
+                              us.add_column(f.name, f.field_type, required=False)
+                      print(f"[evolve] {fqn} += {[f.name for f in want]} (metadata-only, no rewrite)")
+                  t = cat.load_table(fqn)
+                  drift = {k: v for k, v in common_props.items() if t.properties.get(k) != v}
+                  if drift:
+                      with t.transaction() as tx:
+                          tx.set_properties(**drift)
+                      for k, v in sorted(drift.items()):
+                          print(f"[evolve] {fqn} property {k}: "
+                                f"{t.properties.get(k, '<unset>')} → {v}")
+              except Exception as e:
+                  print(f"[evolve] FAILED on {fqn}: {e}")
+                  raise
+
+          # ── HOT table — staging bucket (mutable, compactable). Self-healable.
+          hot = "soc.events"
+          hot_loc = "s3://soc-staging/warehouse/events"
+          if cat.table_exists(hot):
+              if RESPEC:
+                  print(f"[respec] dropping + recreating {hot} with the current partition spec")
+                  cat.drop_table(hot)
+                  cat.create_table(hot, schema=schema, partition_spec=spec,
+                      location=hot_loc, properties=common_props)
+                  print(f"[respec] {hot} recreated → {hot_loc}")
+              elif REPAIR and not _resolves(hot):
+                  # Catalog points at a metadata.json that no longer exists in S3.
+                  # Drop the stale catalog entry + recreate — HOT ONLY. The WORM
+                  # archive (soc.events_archive) is NEVER touched.
+                  print(f"[repair] dropping + recreating HOT {hot} (archive untouched)")
+                  cat.drop_table(hot)
+                  cat.create_table(hot, schema=schema, partition_spec=spec,
+                      location=hot_loc, properties=common_props)
+                  print(f"[repair] {hot} recreated → {hot_loc}")
+              else:
+                  print(f"[init] table {hot} already exists")
+                  _evolve(hot)
+          else:
+              cat.create_table(hot, schema=schema, partition_spec=spec,
+                  location=hot_loc, properties=common_props)
+              print(f"[init] table {hot} created → {hot_loc}")
+
+          # ── COLD table — vault bucket (WORM at object level).
+          archive_props = dict(common_props,
+              # Disable per-file randomized paths so add_files() keeps the
+              # same key layout the janitor copied from staging. This makes
+              # promotion idempotent (head_object → skip if exists).
+              **{"write.object-storage.enabled": "false"})
+          cold = "soc.events_archive"
+          if cat.table_exists(cold) and RESPEC:
+              # Catalog entry only — the WORM objects already in soc-vault are NOT purged.
+              print(f"[respec] dropping + recreating {cold} with the current partition spec")
+              cat.drop_table(cold)
+              cat.create_table(cold, schema=schema, partition_spec=spec,
+                  location="s3://soc-vault/warehouse/events_archive",
+                  properties=archive_props)
+              print(f"[respec] {cold} recreated")
+          elif not cat.table_exists(cold):
+              cat.create_table(cold, schema=schema, partition_spec=spec,
+                  location="s3://soc-vault/warehouse/events_archive",
+                  properties=archive_props)
+              print(f"[init] table {cold} created → s3://soc-vault/warehouse/events_archive")
+          else:
+              print(f"[init] table {cold} already exists")
+              _evolve(cold)
+
+          print("[init] DUAL-TABLE bootstrap complete.")
+          PY

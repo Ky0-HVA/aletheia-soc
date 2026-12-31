@@ -1,0 +1,95 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vector-gateway
+  namespace: aletheia
+  labels: { app: vector-gateway, role: ingest-normalizer }
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector: { matchLabels: { app: vector-gateway } }
+  template:
+    metadata:
+      labels: { app: vector-gateway, role: ingest-normalizer }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector: { matchLabels: { app: vector-gateway } }
+      terminationGracePeriodSeconds: 75
+      initContainers:
+      - name: wait-redpanda
+        image: busybox:1.37
+        command: ["sh","-c","until nc -z redpanda 9092; do sleep 2; done"]
+      containers:
+      - name: vector
+        image: timberio/vector:0.58.0-distroless-libc
+        args: ["--config", "/etc/vector/vector.yaml", "--watch-config", "--watch-config-method", "poll", "--watch-config-poll-interval-seconds", "15"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: false
+          capabilities: { drop: ["ALL"] }
+        env:
+        - { name: VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION, value: "true" }
+        - { name: KAFKA_USER, valueFrom: { secretKeyRef: { name: aletheia-kafka-credentials, key: username } } }
+        - { name: KAFKA_PASS, valueFrom: { secretKeyRef: { name: aletheia-kafka-credentials, key: password } } }
+        - { name: GATEWAY_TRUSTED_PROXY_CIDRS, value: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" }
+        - { name: GATEWAY_TENANT_DOMAINS, valueFrom: { configMapKeyRef: { name: aletheia-tenant-domains, key: domains, optional: true } } }
+        - { name: SQS_QUEUE_URL, valueFrom: { configMapKeyRef: { name: vector-gateway-env, key: SQS_QUEUE_URL, optional: true } } }
+        - { name: AWS_REGION,    valueFrom: { configMapKeyRef: { name: vector-gateway-env, key: AWS_REGION, optional: true } } }
+        - { name: SQS_AK, valueFrom: { secretKeyRef: { name: vector-sqs-credentials, key: access-key, optional: true } } }
+        - { name: SQS_SK, valueFrom: { secretKeyRef: { name: vector-sqs-credentials, key: secret-key, optional: true } } }
+        ports:
+        - { containerPort: 8088, name: webhook }
+        - { containerPort: 6000, name: intake }
+        - { containerPort: 8686, name: api }
+        volumeMounts:
+        - { name: config, mountPath: /etc/vector }
+        - { name: data,   mountPath: /var/lib/vector }
+        - { name: aletheia-ca, mountPath: /etc/ssl/aletheia-ca, readOnly: true }
+        readinessProbe:
+          httpGet: { path: /health, port: 8686 }
+          initialDelaySeconds: 5
+        livenessProbe:
+          httpGet: { path: /health, port: 8686 }
+          initialDelaySeconds: 30
+        resources:
+          requests: { memory: 512Mi, cpu: 200m }
+          limits:   { memory: 2Gi,   cpu: 1500m }
+      volumes:
+      - { name: config,      configMap: { name: vector-gateway-config } }
+      - { name: data,        emptyDir: {} }
+      - { name: aletheia-ca,  configMap: { name: aletheia-ca-bundle } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: vector-gateway, namespace: aletheia }
+spec:
+  selector: { app: vector-gateway }
+  ports:
+  - { name: webhook, port: 8088, targetPort: 8088 }
+  - { name: intake,  port: 6000, targetPort: 6000 }
+  - { name: api,     port: 8686, targetPort: 8686 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: vector-gateway, namespace: aletheia }
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: vector-gateway } }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: vector-gateway-env, namespace: aletheia }
+data:
+  AWS_REGION:    "us-east-1"
+  SQS_QUEUE_URL: ""

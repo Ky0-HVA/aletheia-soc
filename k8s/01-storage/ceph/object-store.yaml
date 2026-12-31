@@ -1,0 +1,64 @@
+apiVersion: ceph.rook.io/v1
+kind: CephObjectStore
+metadata:
+  name: soc
+  namespace: rook-ceph
+spec:
+  metadataPool:
+    replicated: { size: 1, requireSafeReplicaSize: false }
+  dataPool:
+    replicated: { size: 1, requireSafeReplicaSize: false }
+  preservePoolsOnDelete: true
+  gateway:
+    port: 80
+    instances: 1
+    resources: { requests: { cpu: 140m, memory: 448Mi }, limits: { cpu: 950m, memory: 1664Mi } }
+---
+apiVersion: ceph.rook.io/v1
+kind: CephObjectStoreUser
+metadata:
+  name: soc-admin
+  namespace: rook-ceph
+spec:
+  store: soc
+  displayName: soc-admin
+  keys:
+  - accessKeyRef: { name: object-store-admin-credentials, key: access-key }
+    secretKeyRef: { name: object-store-admin-credentials, key: secret-key }
+---
+apiVersion: ceph.rook.io/v1
+kind: CephObjectStoreUser
+metadata:
+  name: soc-writer
+  namespace: rook-ceph
+spec:
+  store: soc
+  displayName: soc-writer
+  keys:
+  - accessKeyRef: { name: object-store-writer-credentials, key: access-key }
+    secretKeyRef: { name: object-store-writer-credentials, key: secret-key }
+---
+apiVersion: ceph.rook.io/v1
+kind: CephObjectStoreUser
+metadata:
+  name: soc-janitor
+  namespace: rook-ceph
+spec:
+  store: soc
+  displayName: soc-janitor
+  keys:
+  - accessKeyRef: { name: object-store-janitor-credentials, key: access-key }
+    secretKeyRef: { name: object-store-janitor-credentials, key: secret-key }
+---
+apiVersion: ceph.rook.io/v1
+kind: CephObjectStoreUser
+metadata:
+  name: soc-reader
+  namespace: rook-ceph
+spec:
+  store: soc
+  displayName: soc-reader
+  opMask: [read]
+  keys:
+  - accessKeyRef: { name: object-store-reader-credentials, key: access-key }
+    secretKeyRef: { name: object-store-reader-credentials, key: secret-key }

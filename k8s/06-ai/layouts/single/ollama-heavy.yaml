@@ -1,0 +1,71 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama-heavy
+  namespace: aletheia
+  labels: { app: ollama-heavy, component: llm-reasoning, aletheia.io/ai-layout: single }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: ollama-heavy } }
+  template:
+    metadata:
+      labels: { app: ollama-heavy, component: llm-reasoning }
+    spec:
+      runtimeClassName: nvidia
+      tolerations:
+      - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+      initContainers:
+      - name: pull-model
+        image: ollama/ollama:0.40.16
+        command: ["sh", "/opt/aletheia/pull-model.sh"]
+        env:
+        - { name: OLLAMA_MODEL, value: "qwen3:14b" }
+        - { name: EMBED_MODEL,  value: "bge-m3" }
+        - { name: TRIAGE_MODEL, value: "qwen2.5:7b-instruct-q4_K_M" }
+        - { name: OLLAMA_HOST,  value: "0.0.0.0:11434" }
+        - { name: OLLAMA_MODELS, value: "/models" }
+        - { name: NVIDIA_VISIBLE_DEVICES,     valueFrom: { configMapKeyRef: { name: ollama-gpu, key: ollama-heavy } } }
+        - { name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility" }
+        volumeMounts:
+        - { name: data, mountPath: /root/.ollama }
+        - { name: models, mountPath: /models }
+        - { name: pull-script, mountPath: /opt/aletheia, readOnly: true }
+      containers:
+      - name: ollama
+        image: ollama/ollama:0.40.16
+        env:
+        - { name: OLLAMA_HOST, value: "0.0.0.0:11434" }
+        - { name: OLLAMA_MODELS, value: "/models" }
+        - { name: OLLAMA_KEEP_ALIVE, value: "30m" }
+        - { name: OLLAMA_NUM_PARALLEL, value: "5" }
+        - { name: OLLAMA_MAX_LOADED_MODELS, value: "3" }
+        - { name: OLLAMA_FLASH_ATTENTION, value: "false" }
+        - { name: NVIDIA_VISIBLE_DEVICES,     valueFrom: { configMapKeyRef: { name: ollama-gpu, key: ollama-heavy } } }
+        - { name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility" }
+        ports: [ { containerPort: 11434, name: http } ]
+        volumeMounts:
+        - { name: data, mountPath: /root/.ollama }
+        - { name: models, mountPath: /models }
+        readinessProbe:
+          httpGet: { path: /api/tags, port: 11434 }
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        livenessProbe:
+          httpGet: { path: /api/tags, port: 11434 }
+          initialDelaySeconds: 60
+          periodSeconds: 30
+        resources:
+          requests: { cpu: "500m", memory: "6Gi" }
+          limits:   { cpu: "4000m", memory: "24Gi" }
+      volumes:
+      - { name: data, hostPath: { path: /var/lib/aletheia/ollama-heavy, type: DirectoryOrCreate } }
+      - { name: models, hostPath: { path: /var/lib/aletheia/ollama-models, type: DirectoryOrCreate } }
+      - { name: pull-script, configMap: { name: ollama-pull-script } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: ollama-heavy, namespace: aletheia, labels: { aletheia.io/ai-layout: single } }
+spec:
+  selector: { app: ollama-heavy }
+  ports: [ { name: http, port: 11434, targetPort: 11434 } ]

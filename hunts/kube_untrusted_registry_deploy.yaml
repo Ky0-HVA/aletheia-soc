@@ -1,0 +1,113 @@
+name: kube_untrusted_registry_deploy
+title: "K8s workload deployed from unpinned or insecure internal registry"
+hypothesis: |
+  A workload template or pod created or updated outside kube-system references
+  an unpinned `:latest` tag or an unauthenticated insecure registry endpoint
+  without a `@sha256:` image digest. Because Admission image-verification is
+  bypassed when unpinned tags are accepted, supply-chain substitution replaces
+  benign application containers without digest verification.
+mitre_tactics:    ["TA0001", "TA0002"]
+mitre_techniques: ["T1195.002", "T1610"]
+playbook:         container
+schedule:         "35 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    user_name,
+    user_key,
+    user_key_basis,
+    src_ip,
+    rule_id,
+    JSONExtractString(raw, 'objectRef', 'namespace')     AS namespace,
+    JSONExtractString(raw, 'objectRef', 'name')          AS workload,
+    coalesce(JSONExtractString(raw, 'sim_run_id'), '')   AS sim_run_id,
+    coalesce(JSONExtractString(raw, 'sim_scenario'), '') AS sim_scenario,
+    time,
+    time AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND match(rule_id, '^(create|update|patch):(pods|deployments|daemonsets|statefulsets|jobs|cronjobs)$')
+    AND outcome = 'success'
+    AND NOT (JSONExtractString(raw, 'objectRef', 'namespace') IN ('kube-system', 'range-telemetry'))
+    AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+    AND user_name NOT LIKE 'system:node:%'
+    AND NOT (user_name IN ('system:kube-controller-manager'))
+    AND raw NOT ILIKE '%@sha256:%'
+    AND ( raw ILIKE '%poor-registry%'
+       OR raw ILIKE '%:5000/%'
+       OR raw ILIKE '%:latest"%' )
+  -- keep single-row structure for fixture parity
+severity_expr: "4"
+fixtures:
+  positive:
+    why: "non-system identity deploys from unauthenticated internal registry with unpinned tag"
+    event:
+      rule_id: "create:deployments"
+      outcome: "success"
+      user_name: "system:serviceaccount:default:purple-registry-sa"
+      hostname: "k3s-cp"
+      raw:
+        objectRef:
+          namespace: "default"
+          name: "purple-reg-app"
+          resource: "deployments"
+        requestObject:
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: "app"
+                    image: "poor-registry.default.svc.cluster.local:5000/shop-app:latest"
+  negative:
+    - why: "digest-pinned workload image complies with immutable supply-chain lock"
+      event:
+        rule_id: "create:deployments"
+        outcome: "success"
+        user_name: "system:serviceaccount:default:purple-registry-sa"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            namespace: "default"
+            name: "purple-ctrl-pinned"
+            resource: "deployments"
+          requestObject:
+            spec:
+              template:
+                spec:
+                  containers:
+                    - name: "app"
+                      image: "busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
+    - why: "read-only deployment lookup is not a workload write"
+      event:
+        rule_id: "get:deployments"
+        outcome: "success"
+        user_name: "system:serviceaccount:default:purple-registry-sa"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            namespace: "default"
+            name: "purple-reg-app"
+            resource: "deployments"
+    - why: "system workloads in kube-system are managed outside application tenants"
+      event:
+        rule_id: "create:deployments"
+        outcome: "success"
+        user_name: "system:serviceaccount:kube-system:helm-controller"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            namespace: "kube-system"
+            name: "coredns"
+            resource: "deployments"
+          requestObject:
+            spec:
+              template:
+                spec:
+                  containers:
+                    - name: "coredns"
+                      image: "rancher/mirrored-coredns-coredns:latest"
+iris:
+  case_title: "K8s unpinned/untrusted registry deploy — {{ namespace }}/{{ workload }} by {{ user_name }} ({{ tenant_id }})"
+  classification: "Supply chain compromise"

@@ -1,0 +1,183 @@
+category: container
+description: Kubernetes workload alerts (a spec asking for the node, an unpinned or untrusted registry image deploy, a CronJob persistence write, an exec into a host-level pod, a pod burst, a runtime verdict inside a container, binary drop into executable paths, or pod traffic to a mining pool or cloud metadata).
+investigation_phases:
+  - id: 1
+    name: "Entity Graph"
+    todo: "Map the workload, its pods, the node they run on, the image digest/tag lineage, and the identities that wrote or exec'd into it"
+    checks: ["container.host_spec_writes", "container.deployment_context_drift"]
+    evidence: "Alert workload/pod/namespace/node, Kubernetes audit writer identity, image registry/tag, and sibling container/cloud alerts in 24h."
+    if_found: "Lock the workload, pods, host node, and deploying writer identity into case scope."
+    if_empty: "If workload identity cannot be resolved from audit or hunt rows, mark workload resolution `BLIND` and pivot by node hostname/IP."
+  - id: 2
+    name: "Exposure + entry point"
+    todo: "Establish who deployed the workload or opened an interactive shell (`exec`), from where, and whether the image/writer has an operator baseline"
+    checks: ["container.exec_into", "container.operator_exec_baseline", "container.image_and_cron_writes", "container.image_lineage_baseline"]
+    evidence: "K8s audit `pods/exec` request URI + user/source IP, Deployment/DaemonSet/CronJob spec mutations, and 30d writer/image baseline."
+    if_found: "Add the writer principal, untrusted registry/image, CronJob persistence, and exec source IP to scope."
+    if_empty: "Exec or spec changes that match an established operator/CI baseline (`container.operator_exec_baseline`, `container.image_lineage_baseline`) support benign operations only: narrow scope when `container.exec_into` commands and `container.image_and_cron_writes` answered non-BLIND with no host access, untrusted image or unpinned digest, or a `known_env` entry's `confirm` checks passed."
+  - id: 3
+    name: "Privilege escalation"
+    todo: "Check what the pod spec asks of the node: `privileged: true`, hostPID/hostIPC/hostNetwork, hostPath root mounts, or runtime socket mounts"
+    checks: ["container.host_spec_writes", "container.host_spec_rewritten", "container.deployment_context_drift", "container.new_writers"]
+    evidence: "Pod securityContext flags, hostPath mounts, new RBAC/deployer writers, and diff vs prior Deployment revision."
+    if_found: "Flag immediate node-escape risk; expand scope to every node scheduled with the privileged pod and audit `container.new_writers`."
+    if_empty: "If pod runs non-privileged with read-only rootfs and no host namespaces/sockets (audit source present), container isolation held at spec level."
+  - id: 4
+    name: "Escape to the node"
+    todo: "Inspect runtime sensor verdicts (Falco/Tetragon/EDR) inside the pods and on the host node: shells, binary drops to `/usr/bin`, secret reads, or namespace/mount calls"
+    checks: ["container.runtime_alerts", "container.suspicious_exec_or_secret_harvest"]
+    evidence: "Runtime syscalls/process trees, dropped ELF binaries, `/var/run/secrets` or host credential reads, and host node hostname."
+    if_found: "Expand scope from container to underlying Linux node (`endpoint` branch / node compromise) and schedule node re-imaging."
+    if_empty: "If runtime sensors ran healthy on the node with 0 escape/binary-drop/credential-read hits, scope stays bounded to the pod/namespace."
+  - id: 5
+    name: "Resource impact"
+    todo: "Check what the workload did after start: cloud metadata (`169.254.169.254`) credential theft, mining pools (CoreDNS/egress), or pod replica burst"
+    checks: ["container.metadata_requests", "container.miner_output"]
+    evidence: "IMDS HTTP requests, CoreDNS queries for mining pools, stdout stratum logs, and outbound connection bursts (`network` fan-out)."
+    if_found: "Open `cloud` branch on metadata credential access, add C2/mining pool IOCs, and rotate node/IMDS IAM credentials."
+    if_empty: "If IMDS, DNS, and runtime egress show 0 metadata/miner activity (sensors healthy), impact is contained to workload startup/activity."
+  - id: 6
+    name: "Synthesis"
+    todo: "Verdict + MITRE map + IOCs + timeline; state clearly whether host-node escape occurred and whether K8s audit or runtime sensor was BLIND"
+    checks: ["container.host_spec_writes", "container.exec_into", "container.runtime_alerts", "container.metadata_requests"]
+    evidence: "Correlated deploy/exec audit trail, runtime escape telemetry, and IMDS/egress impact on the affected nodes."
+    if_found: "Execute 7-phase containment from pod isolation and node cordoning up to IAM/node rebuild."
+    if_empty: "Close benign only when runtime telemetry (`container.runtime_alerts`, `container.suspicious_exec_or_secret_harvest`) answered non-BLIND with 0 hits AND the DevOps/SRE work is confirmed by its change ticket, the owner or a `known_env` entry's `confirm` checks; the deploy/exec baseline supports that reading but never closes the case alone."
+response_tasks:
+  - id: preserve-container-runtime-evidence
+    action: "capture pod describe/YAML, container logs, ephemeral debug checkpoint, and K8s audit events before deleting or isolating pods"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation of volatile container filesystem and logs"
+    auto_execute: false
+  - id: contain-isolate-workload
+    action: "isolate the workload's pods from the network and cordon their node, after capturing the pods"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: service
+    service_impact: "the workload stops serving, and nothing new is scheduled on the node"
+    precautions:
+      - "Read container.runtime_alerts for the node first, and capture each pod (its logs and a debug copy) before isolating it"
+    auto_execute: false
+  - id: notify-container-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify cluster platform SRE, workload owners, and cloud IAM team if IMDS or service-account tokens were accessed"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "notification only; aligns node drain, re-imaging, and token revocation"
+    precautions:
+      - "Include exact namespace, pod, image digest, and affected node hostnames"
+    auto_execute: false
+  - id: eradicate-remove-workload-access
+    action: "delete the attacker's workloads and what they were granted; re-image a node a pod escaped to"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: service
+    service_impact: "the deleted workloads end, and a re-imaged node's pods are rescheduled elsewhere"
+    precautions:
+      - "Export each workload's spec and its writers' calls (container.host_spec_writes) before deleting it"
+      - "Confirm with the workload's owner that none is a sanctioned agent"
+    auto_execute: false
+  - id: verify-container-clean-state
+    action: "verify 0 rogue CronJobs/DaemonSets, pinned signed images active, clean runtime sensor status, and rotated IMDS/SA tokens over 24h"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only cluster verification"
+    auto_execute: false
+  - id: recover-restore-workload
+    action: "restore the workload from its known-good spec without host access, and uncordon the node"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: service
+    service_impact: "a restored spec can take away host access a legitimate agent needs"
+    precautions:
+      - "Diff the current spec against the last known-good before restoring it"
+    auto_execute: false
+  - id: lessons-record-container
+    action: "record root cause, admission control gap, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: false
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; this is the incident record"
+    auto_execute: false
+checklist:
+  - "Check `container.host_spec_writes` and `container.deployment_context_drift` for hostPID/hostNetwork/hostPath mounts, unpinned or untrusted registries, and CronJob persistence (`container.image_and_cron_writes`)"
+  - "Verify `container.exec_into` request URI commands and deployer/exec identity against `container.operator_exec_baseline` and `container.image_lineage_baseline`"
+  - "Inspect `container.runtime_alerts` and `container.suspicious_exec_or_secret_harvest` for dropped binaries in `/usr/bin`, staging in `/tmp`, or node credential/socket reads"
+  - "Check `container.metadata_requests` for cloud IMDS (`169.254.169.254`) access indicating IAM credential harvesting from inside the pod"
+  - "Check `container.miner_output` (CoreDNS lookups and stdout) for cryptomining pools or unauthorized C2 egress"
+  - "Determine whether container isolation held (pod-only scope) or broke to the underlying node (requires node cordon/re-image and `cloud` token rotation)"
+decision_logic: |
+  IF container.runtime_alerts or suspicious_exec_or_secret_harvest shows host-node escape, dropped binaries, or container.metadata_requests stole IMDS credentials:
+    VERDICT = CONFIRMED_CONTAINER_COMPROMISE · isolate pods, cordon/re-image node, rotate cloud/SA credentials
+  ELSE IF unbaselined hostPath/privileged spec or untrusted CronJob/image was deployed by new_writers or exploited via exec_into:
+    VERDICT = CONFIRMED_WORKLOAD_ABUSE · quarantine workload and revoke deployer RBAC/tokens
+  ELSE IF runtime telemetry answered non-BLIND with 0 anomalies AND the SRE troubleshooting or pinned CI deployment is confirmed by a `known_env` entry's `confirm` checks or by the customer (a change ticket alone confirms nothing; operator_exec_baseline / image_lineage_baseline support this, never decide it alone):
+    VERDICT = BENIGN_SANCTIONED_WORKLOAD_OP
+  ELSE:
+    VERDICT = HOLD_FOR_REVIEW · verify deployment ticket with cluster SRE and inspect unmeasured runtime sensor coverage
+expected_outcomes:
+  benign:
+    - "Sanctioned DaemonSet security/monitoring agent (Falco, node-exporter, CNI) with established `image_lineage_baseline` and approved host access"
+    - "SRE non-privileged `kubectl exec` diagnostic session matching `operator_exec_baseline` and change ticket"
+  malicious:
+    - "Exploited web pod or attacker `kubectl exec` dropping binaries, hitting `169.254.169.254`, or spawning a privileged hostPath breakout pod"
+    - "Unpinned/untrusted public-registry image deployed alongside a CronJob backdoor and mining-pool CoreDNS lookups"
+  ambiguous_needs_context:
+    - "Privileged debug container launched during an outage without a linked SRE ticket — confirm caller identity and command URI before eviction"
+common_mistakes:
+  - "Deleting the malicious pod immediately before preserving container logs, deployed spec YAML, and runtime alerts — destroys volatile evidence"
+  - "Killing only a ReplicaSet pod while leaving the Deployment, CronJob, or stolen IMDS IAM role active"
+  - "Treating a container breach as contained to Kubernetes without checking IMDS metadata requests (`cloud` branch) or host-node persistence"
+escalate_if:
+  - "Privileged pod or runtime telemetry indicates breakout to the worker/control-plane Linux node"
+  - "Cloud metadata endpoint (`169.254.169.254`) or `kube-system` secrets were queried from the container"
+  - "Untrusted image or unauthorized deployer bypassed admission controllers into production namespaces"
+time_budget:
+  total_minutes: 40
+  per_check:
+    container.host_spec_writes: 6
+    container.exec_into: 6
+    container.runtime_alerts: 8
+    container.suspicious_exec_or_secret_harvest: 7
+    container.metadata_requests: 6
+    container.miner_output: 7
+tora_hints:
+  - "Was this workload written with host access or unpinned registry/CronJob persistence before the window (`container.image_lineage_baseline`), by the same writer, or is the spec new?"
+  - "Who opened a shell in its pods, and which commands does the request URI carry — or is this non-privileged operator troubleshooting / image layer inspection with a prior baseline?"
+  - "What did the runtime sensor see inside the pods (including binary drops under `/usr/bin` or staging under `/tmp`), and on which node?"
+  - "Did the pods reach the node's credentials, the metadata endpoint or a mining pool (via stdout or CoreDNS lookups)?"
+scope:
+  pivot: ""
+checks:
+  - container.host_spec_writes
+  - container.host_spec_rewritten
+  - container.exec_into
+  - container.operator_exec_baseline
+  - container.runtime_alerts
+  - container.metadata_requests
+  - container.miner_output
+  - container.new_writers
+  - container.deployment_context_drift
+  - container.image_and_cron_writes
+  - container.image_lineage_baseline
+  - container.suspicious_exec_or_secret_harvest
+branches:
+  - when: {check: container.runtime_alerts, fact: hits, above: 0}
+    open: endpoint
+    entries: {fact: nodes, kind: host}
+    why: "The runtime sensor saw activity inside the workload's pods: the node they ran on is where an escape lands."
+  - when: {check: container.image_and_cron_writes, fact: risky_specs, above: 0}
+    open: persistence
+    why: "The workload was deployed from an unpinned or untrusted registry or scheduled as a CronJob: check cluster persistence."
+  - when: {check: container.metadata_requests, fact: lines, above: 0}
+    open: cloud
+    why: "The workload's pods named the instance-metadata service: the node role's keys may be taken. The cloud checks follow the accounts the case names; the role itself is in no pod line, so its use stays UNKNOWN until the analyst names it."

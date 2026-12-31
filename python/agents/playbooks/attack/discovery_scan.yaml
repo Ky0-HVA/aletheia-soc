@@ -1,0 +1,186 @@
+category: discovery_scan
+description: Discovery and scanning — what ran before the scan, the tool by name and by command structure, the services and targets probed and which answered, packet capture beside it, and what the source did to the targets next.
+stages: [TA0007]
+checks:
+  - endpoint.command_timeline
+  - discovery_scan.scan_tool
+  - tool.binaries
+  - tool.downloads
+  - discovery_scan.reach
+  - discovery_scan.services_probed
+  - discovery_scan.targets
+  - discovery_scan.capture
+  - lateral_movement.logons_from_address
+  - lateral_movement.logons_from_host
+  - network.admin_out
+investigation_phases:
+  - id: 1
+    name: "Pre-Scan Trigger & Tool"
+    todo: "Review what ran on the source before the scan in time order, and inspect the scanner tool by process name, built-with binary features, download origin, and flags"
+    checks: ["endpoint.command_timeline", "discovery_scan.scan_tool", "tool.binaries", "tool.downloads"]
+    evidence: "Pre-scan shell history/process tree, tool hash/flags (`nmap -sS`/`--rate`/CIDR), compiled tool features, and download trail."
+    if_found: "Anchor source host, downloaded scanner binary, and triggering user/parent process into scope (unless sanctioned scanner KE matches)."
+    if_empty: "If scan came from firewall/IDS without host process logs (`BLIND`), pivot from IP owner/DHCP and host role."
+  - id: 2
+    name: "Probed Services & Crown Targets"
+    todo: "Map probed ports (`services_probed`), responsive services (`reach`), and whether crown jewels (DC, DB, backup, hypervisor) were hit"
+    checks: ["discovery_scan.services_probed", "discovery_scan.reach", "discovery_scan.targets"]
+    evidence: "Target IP:port pairs, SYN/ACK answered ports vs refused sweeps, crown-jewel host hits, and KE scanner declarations."
+    if_found: "Differentiate urgent precise targeting (few open crown ports -> immediate isolation + raise band) from broad noisy port sweep."
+    if_empty: "If probed targets match an authorized scanner KE within its scheduled maintenance window and 0 post-scan follow-ons, narrow toward benign."
+  - id: 3
+    name: "Packet Capture & Sniffing"
+    todo: "Check for passive packet capture tools (`tcpdump`, `tshark`, `dumpcap`, `windump`, `pktmon`, `netsh trace`, `Responder`) or promiscuous interfaces"
+    checks: ["discovery_scan.capture"]
+    evidence: "Capture binary/CLI execution, `.pcap`/`.etl` artifacts, LLMNR/NBT-NS responder processes, and NIC promiscuous flags."
+    if_found: "Open `credential_access` immediately: packet capture / Responder captures live credentials on the wire."
+    if_empty: "If host process/capture telemetry ran clean (`0 rows`), no active wire-sniffing capture was seen."
+  - id: 4
+    name: "Post-Scan Lateral Follow-On"
+    todo: "Trace every target that then received a logon or outbound admin session from the scanning source"
+    checks: ["lateral_movement.logons_from_address", "lateral_movement.logons_from_host", "network.admin_out"]
+    evidence: "Type 3/10 logons, explicit creds (4648), and new SSH/WinRM/RDP/SMB peers contacted after responsive probe hits."
+    if_found: "Open `lateral_movement` immediately and add every contacted target host and credential to urgent containment."
+    if_empty: "If 0 follow-on logons/admin connections occurred (auth + NetFlow non-BLIND), threat stopped at reconnaissance."
+  - id: 5
+    name: "Synthesis"
+    todo: "Verdict (urgent targeted scan vs broad sweep vs sanctioned scanner), scanned/answered targets, capture exposure, and follow-on scope"
+    checks: ["discovery_scan.scan_tool", "discovery_scan.targets", "discovery_scan.capture", "lateral_movement.logons_from_host"]
+    evidence: "Correlated tool provenance, `scan_urgency` classification, crown-jewel exposure, and post-scan logons."
+    if_found: "Isolate precise/malicious scanner immediately or block crown-service access for recon while preserving tool & download trail."
+    if_empty: "Confirm `BENIGN_ENV` only when tool matches documented KE scanner registration AND follow-on/capture checks are clean non-BLIND."
+checklist:
+  - "What ran on the source before the scan, in time order"
+  - "The scan tool: by its process name, the name it was built with, and the command's structure (nmap-style -sS -p- -T4, --rate, CIDR targets) — a renamed or recompiled tool keeps its flags"
+  - "The services probed (each port named by the port → service map) and which answered; the targets, and whether a domain controller, database, backup or hypervisor is among them"
+  - "Packet capture on the source (tcpdump, tshark, dumpcap, windump, pktmon, netsh trace, Responder) or a promiscuous interface"
+  - "Targets that then received a logon or a remote execution from the source"
+  - "Urgency by code (checks.scan_urgency): precise → raise the band and isolate now; a sweep → normal priority, follow it"
+tora_hints:
+  - "What executed on the source right before scanning started, and how did the scanner arrive (`tool.downloads`, `tool.binaries`)?"
+  - "Did the scan run as a precise target-service probe on crown jewels (DC/DB/backup/hypervisor) or a broad subnet sweep?"
+  - "Were any packet capture tools or `Responder` running alongside the scan (`discovery_scan.capture`)?"
+  - "Did any target accept a logon (`lateral_movement.logons_from_host`) or admin session (`network.admin_out`) after responding?"
+decision_logic: |
+  IF discovery_scan.capture (packet sniffing/Responder) OR lateral_movement.logons_from_* / network.admin_out followed the scan:
+    VERDICT = CONFIRMED_POST_SCAN_MOVEMENT · isolate source immediately, rotate sniffed subnet creds, open lateral_movement
+  ELSE IF unapproved scanner hit crown targets with precise open-port probes (`scan_tool` / `tool.downloads` non-KE):
+    VERDICT = CONFIRMED_UNAUTHORIZED_RECON · isolate urgent scanner and trace delivery vector
+  ELSE IF the scanner is declared (KE) AND its `confirm` checks passed or the customer confirmed it AND capture, logons after the scan and tool downloads were read non-BLIND with nothing found:
+    VERDICT = BENIGN_DECLARED_SCANNER
+  ELSE:
+    VERDICT = HOLD_FOR_REVIEW · verify tool owner with IT/security team before blocking admin/scanner traffic
+expected_outcomes:
+  benign:
+    - "Declared corporate Qualys/Nessus/OpenVAS scanner registered in KE probing within its authorized schedule"
+    - "Documented NetOps diagnostic check (`nmap` / `tshark`) authorized for troubleshooting"
+  malicious:
+    - "Renamed offensive binary (`tool.binaries` matching masscan/nmap flags) probing port 445/1433/3389 on DCs and databases followed by logons"
+    - "Workstation running `Responder` or `pktmon` capture alongside internal service discovery"
+  ambiguous_needs_context:
+    - "IT admin workstation running an ad-hoc subnet scan without a visible KE registration or ticket"
+common_mistakes:
+  - "Ignoring a renamed scanner binary because process name isn't `nmap` (check `tool.binaries` and CLI flag shape)"
+  - "Treating a noisy broad sweep and a surgical crown-jewel pre-exploit probe with the same slow triage priority"
+  - "Deleting the scanner without preserving its download source and target answer list"
+escalate_if:
+  - "Scan targeted domain controllers, databases, backups, or hypervisors precisely and received answers"
+  - "Packet capture (`Responder`/`tcpdump`/`pktmon`) was active alongside internal discovery"
+  - "Post-scan logons or outbound admin connections reached scanned targets"
+time_budget:
+  total_minutes: 30
+  per_check:
+    endpoint.command_timeline: 5
+    discovery_scan.scan_tool: 5
+    discovery_scan.services_probed: 4
+    discovery_scan.targets: 4
+    discovery_scan.capture: 6
+    lateral_movement.logons_from_host: 6
+branches:
+  - when: {check: lateral_movement.logons_from_address, fact: targets, above: 0}
+    open: lateral_movement
+    why: "After the scan the source logged on to other hosts: the move follows the scan."
+  - when: {check: lateral_movement.logons_from_host, fact: targets, above: 0}
+    open: lateral_movement
+    why: "After the scan the host logged on to, or handed credentials to, other hosts."
+  - when: {check: network.admin_out, fact: new_peers, above: 0}
+    open: lateral_movement
+    why: "The source opened admin-protocol sessions to peers new in its baseline."
+  - when: {check: discovery_scan.capture, fact: hits, above: 0}
+    open: credential_access
+    why: "Traffic was captured or names were poisoned beside the scan: credentials and hashes in transit are the prize — which accounts were used next."
+response_tasks:
+  - id: preserve-discovery_scan-evidence
+    action: "capture the scanner binary/script, CLI args, pcap/capture files, and target response logs before removing tools or isolating"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation of recon tooling and output captures"
+    auto_execute: false
+  - id: contain-isolate-urgent-scanner
+    action: "when the scan is urgent (precise), isolate the source now and raise the case's priority band"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: single_host
+    service_impact: "the source loses the network"
+    precautions:
+      - "A sanctioned scanner (KE) is not an incident — check the declaration first"
+    auto_execute: false
+  - id: contain-block-recon-source
+    action: "when it is recon (a sweep), block the source from crown services and watch what it reaches next"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: single_host
+    service_impact: "the source cannot reach the crown services; the rest of its traffic is kept to watch"
+    auto_execute: false
+  - id: notify-discovery_scan-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify host/service owners, NetOps, and owners of probed crown-jewel assets (DC/DB/backup) of confirmed probe scope"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "notification only; confirms legitimate scanner registration or triggers hardening"
+    precautions:
+      - "Check KE authorized scanner list before issuing internal incident alerts for declared scanners"
+    auto_execute: false
+  - id: eradicate-remove-scanner
+    action: "remove the scanner and any capture tool from the source, and the way it arrived (tool.downloads)"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: single_host
+    service_impact: "none for the user unless the tool is part of their work"
+    precautions:
+      - "Collect the tool and its download trail before removing them"
+    auto_execute: false
+  - id: verify-discovery_scan-clean-state
+    action: "verify 0 rogue scanner binaries, 0 promiscuous/capture adapters, and clean internal port fan-out over 24h"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only host and NetFlow verification"
+    auto_execute: false
+  - id: recover-return-source
+    action: "return the source to service once its tools and their delivery are gone"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: single_host
+    service_impact: "the source's network returns"
+    precautions:
+      - "Verify scanner delivery path, capture tools, and promiscuous adapters are cleared before lifting isolation"
+    auto_execute: false
+  - id: lessons-segment-declare-scanners
+    action: "block workstations from server admin ports, declare estate scanners (KE), and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: network
+    service_impact: "admin access from workstations ends"
+    precautions:
+      - "Make sure administrators have a jump host before closing the admin ports"
+    auto_execute: false

@@ -1,0 +1,61 @@
+name: idp_canary_username_probe
+title: "Placeholder usernames tried before real ones from one source — an automated sign-in probe"
+hypothesis: |
+  Autonomous attack tooling (Unit 42, ARTEX, 2026-11-11) tries placeholder accounts first to learn
+  how the sign-in or reset flow answers (test@example.com, admin@example.org, a run of hex such as
+  deadbeef…), then real accounts. A placeholder name that fails sign-in from an address that also
+  tries at least one other account in the window is that probe. A person mistyping does not type
+  `@example.com`; a monitoring probe uses one declared account and is the tuning this hunt expects.
+  The row states what the target did: `failures` counts the refused sign-ins, `successes` the tried
+  accounts that signed in from the same address at or after a refusal. With no success every action
+  was refused, and the case ranks as an attempt the target turned away.
+mitre_tactics:    ["TA0006", "TA0043"]
+mitre_techniques: ["T1110", "T1589.001"]
+playbook:         identity
+schedule:         "*/15 * * * *"
+lookback_days:    1
+tenants:          ["all"]
+sql: |
+  SELECT
+    src_ip,
+    anyIf(user_name, NOT canary)                               AS principal,
+    groupUniqArrayIf(user_name, canary)                        AS canary_accounts,
+    groupUniqArrayIf(user_name, NOT canary)                    AS real_accounts,
+    countIf(canary)                                            AS canary_attempts,
+    count()                                                    AS failures,
+    uniqExactIf(user_name, s.signed_in_at >= time)             AS successes,
+    minIf(time, canary)                                        AS first_canary_at,
+    {{ provenance }},
+    min(time)                                                  AS first_seen,
+    max(time)                                                  AS last_seen
+  FROM (
+    SELECT src_ip, user_name, time, raw, event_id,
+           match(lowerUTF8(user_name),
+                 '(@example\\.(com|org|net)$)|(^(test|testuser|admin|administrator|user|demo|guest|foo|bar)[0-9]*$)|(deadbeef)|(^[0-9a-f]{24,}$)') AS canary
+    FROM soc.events_all
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND {{ window }}
+      AND class_uid = 3002
+      AND outcome = 'failure'
+      AND src_ip IS NOT NULL
+      AND coalesce(user_name, '') != ''
+  ) AS f
+  LEFT JOIN (
+    SELECT src_ip, user_name, max(time) AS signed_in_at
+    FROM soc.events_all
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND {{ window }}
+      AND class_uid = 3002
+      AND outcome = 'success'
+      AND src_ip IS NOT NULL
+      AND coalesce(user_name, '') != ''
+    GROUP BY src_ip, user_name
+  ) AS s USING (src_ip, user_name)
+  GROUP BY src_ip
+  HAVING canary_attempts > 0
+     AND length(real_accounts) >= 1
+     AND first_canary_at <= max(time)
+severity_expr: "4"
+iris:
+  case_title: "Sign-in probe with placeholder accounts — {{ src_ip }} ({{ tenant_id }})"
+  classification: "Credential access — automated account probing"

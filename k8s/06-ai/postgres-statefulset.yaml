@@ -1,0 +1,37 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: iris-postgres
+  namespace: aletheia
+  labels: { app: iris-postgres }
+spec:
+  serviceName: iris-postgres
+  replicas: 1
+  selector: { matchLabels: { app: iris-postgres } }
+  template:
+    metadata:
+      labels: { app: iris-postgres }
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:17.12-alpine
+        env:
+        - { name: POSTGRES_USER,     valueFrom: { secretKeyRef: { name: iris-pg-credentials, key: username } } }
+        - { name: POSTGRES_PASSWORD, valueFrom: { secretKeyRef: { name: iris-pg-credentials, key: password } } }
+        - { name: POSTGRES_DB,       value: iris_db }
+        - { name: PGDATA,            value: /var/lib/postgresql/data/pgdata }
+        ports: [ { containerPort: 5432, name: pg } ]
+        volumeMounts:
+        - { name: pgdata, mountPath: /var/lib/postgresql/data }
+        readinessProbe:
+          exec: { command: ["pg_isready","-U","iris","-d","iris_db"] }
+          initialDelaySeconds: 10
+        resources:
+          requests: { memory: 128Mi, cpu: 100m }
+          limits:   { memory: 1Gi,   cpu: 500m }
+  volumeClaimTemplates:
+  - metadata: { name: pgdata }
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: local-path
+      resources: { requests: { storage: 10Gi } }

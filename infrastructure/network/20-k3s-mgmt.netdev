@@ -1,0 +1,7 @@
+# /etc/systemd/network/20-k3s-mgmt.netdev
+# Dummy interface providing a stable k3s control-plane IP that survives
+# WAN/Wi-Fi changes. k3s binds to __K3S_MGMT_ADDR__ regardless of host's
+# primary NIC state.
+[NetDev]
+Name=k3s-mgmt
+Kind=dummy

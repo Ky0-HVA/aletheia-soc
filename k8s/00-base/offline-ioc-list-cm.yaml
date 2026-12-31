@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: offline-ioc-list
+  namespace: aletheia
+  labels: { aletheia.io/owner: runtime }
+data:
+  offline-ioc-list.txt: |
+    # Replace via the monthly offline upload.
+    #
+    # These three are RFC 5737 / RFC 2606 reserved for documentation: they route nowhere and can
+    # never collide with a real customer indicator, so they are safe to ship as a seed and are
+    # what the `threat_intel_ioc` purple-team scenario fires against.
+    192.0.2.10
+    203.0.113.42
+    evil.example.com

@@ -1,0 +1,46 @@
+# ── Secrets — NEVER commit (real values live only on disk / in the cluster) ──
+.env
+.env.*
+!.env.example
+k8s/00-base/secrets.yaml
+k8s/00-base/site.env
+
+# ── Build artifacts ──
+flink-jobs/target/
+**/__pycache__/
+*.py[cod]
+*.class
+*.jar
+
+# ── OS / editor cruft ──
+.DS_Store
+*.swp
+*.swo
+*~
+*.log
+*.orig
+*.bak
+
+# ── Local scratch ──
+/tmp/
+# The compiled Sigma rule file is generated.
+.aletheia-sigma/
+# Content bundles built by `make content-bundle`; the tree's sources are what is committed.
+.aletheia-content/
+# Separated SOP, Playbook, Rule and meta JSON contracts built by the portal-contracts generator for the SOC Portal.
+.aletheia-portal/
+.code-sha.built
+.code-sha.building
+.content-baseline.built
+# Every lab reading and lab state: the last sweep injected (`last-run`), the sweep tracer's arm snapshots and traces
+# (`sim-trace/`), lab snapshots, GPU notes and anything written there by hand. Synced back with the working
+# tree, never committed, never exported.
+/lab-out/
+# What the platform's own read-only tools keep between runs (normalisation-health, push-raw-logs).
+/.aletheia-out/
+# Temporary work of any session: drafts, test inputs and outputs, notes that name real hosts. Never committed.
+/.scratch/
+
+# A held-out answer key never enters the repository; the grader reads it beside the evidence.
+**/answer-key*.json
+.build-prev-ids

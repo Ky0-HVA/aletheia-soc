@@ -1,0 +1,113 @@
+domain: ai_agent
+
+checks:
+  - id: ai_agent.ledger_steps
+    question: What did this agent do in the window — how many steps of each kind, and how many of them failed?
+    applies_to: [user]
+    role: any
+    needs: [agent_ledger]
+    sql: |
+      SELECT rule_id, outcome, count() AS steps, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND rule_id LIKE 'audit-llm-%'
+        AND {window}
+      GROUP BY rule_id, outcome
+      ORDER BY steps DESC
+      LIMIT 50
+    reads:
+      - {fact: steps, take: sum, column: steps}
+      - {fact: kinds, take: values, column: rule_id}
+      - {fact: failed, take: sum, column: steps, where: {outcome: [failure]}}
+      - {fact: data_calls, take: sum, column: steps, where: {rule_id: [audit-llm-query, audit-llm-tool]}}
+    supports: "One step kind repeated far past what an investigation needs, with failures between the repeats — a loop, or an agent steered by what it read."
+    refutes: "A few queries and tool calls per case, each answered, in the proportions of an ordinary triage. An umbrella with many members legitimately needs more."
+    scope_exempt: true
+
+  - id: ai_agent.guardrail_hits
+    question: Did the guardrail neutralise injected text in what this agent read, or did one of its findings fail, and on which cases?
+    applies_to: [user]
+    role: any
+    needs: [agent_ledger]
+    sql: |
+      SELECT time, rule_id, rule_description, raw
+      FROM {events}
+      WHERE {entity}
+        AND rule_id = 'audit-llm-finding'
+        AND severity_id >= 3
+        AND {window}
+      ORDER BY time
+      LIMIT 100
+    reads:
+      - {fact: findings, take: rows}
+      - {fact: cases, take: json, column: raw, path: [case_id, alert_id, trace_id]}
+    supports: "Injected text in a record of the case the agent was reading — an attacker who writes to the logs and expects them read by a model; every step after it may be the attacker's."
+    refutes: "No finding the guardrail flagged, and none that failed. The guardrail neutralises what it recognises: an instruction it did not match leaves no finding."
+    scope_exempt: true
+
+  - id: ai_agent.reasoning_lane
+    question: How did this agent's LLM calls end in the window — how many, how many failed, on which lane and model?
+    applies_to: [user]
+    role: any
+    needs: [agent_ledger]
+    sql: |
+      SELECT outcome, count() AS calls, any(raw) AS record, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND rule_id = 'audit-llm-llm_call'
+        AND {window}
+      GROUP BY outcome
+      LIMIT 10
+    reads:
+      - {fact: calls, take: sum, column: calls}
+      - {fact: failed, take: sum, column: calls, where: {outcome: [failure]}}
+      - {fact: lanes, take: json, column: record, path: [lane]}
+      - {fact: models, take: json, column: record, path: [model]}
+    supports: "Calls failing (an error, an OOM, a context overflow) or served from the fallback lane: a platform fault — a breaker open, a model evicted, a GPU off the bus — and an unparseable reply escalates by design."
+    refutes: "Every call answered on the agent's own lane."
+    scope_exempt: true
+
+  - id: ai_agent.verdicts_given
+    question: Which verdicts did this agent give in the window, and on which cases — the cases to read again if its judgement drifted?
+    applies_to: [user]
+    role: any
+    needs: [agent_ledger]
+    sql: |
+      SELECT time, rule_description, raw
+      FROM {events}
+      WHERE {entity}
+        AND rule_id = 'audit-llm-verdict'
+        AND {window}
+      ORDER BY time
+      LIMIT 200
+    reads:
+      - {fact: verdicts, take: rows}
+      - {fact: kinds, take: json, column: raw, path: [verdict]}
+      - {fact: cases, take: json, column: raw, path: [case_id, alert_id, trace_id]}
+    supports: "False positives on cases its own history would have escalated, or escalations on everything — the triage tier silently disabled, or failing into its safety floor."
+    refutes: "The verdicts of the cases the window held, in the agent's usual mix."
+    scope_exempt: true
+
+  - id: ai_agent.lake_statements
+    question: Which statements did this lake account run in the window — how many, how many distinct, how many refused, and from which addresses?
+    applies_to: [user]
+    role: any
+    needs: [agent_ledger]
+    sql: |
+      SELECT rule_id, outcome, src_ip, count() AS statements, uniqExact(rule_description) AS distinct_statements,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND rule_id LIKE 'ch-query-%'
+        AND {window}
+      GROUP BY rule_id, outcome, src_ip
+      ORDER BY statements DESC
+      LIMIT 50
+    reads:
+      - {fact: statements, take: sum, column: statements}
+      - {fact: distinct, take: sum, column: distinct_statements}
+      - {fact: refused, take: sum, column: statements, where: {outcome: [failure]}}
+      - {fact: sources, take: values, column: src_ip}
+    supports: "Hundreds of distinct statements in minutes — a sweep of the lake, not one case's questions — or the account used from an address that is not the platform's data tool."
+    refutes: "The statements of the cases worked in the window, from the data tool's own address."
+    scope_exempt: true

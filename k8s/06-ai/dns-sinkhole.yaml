@@ -1,0 +1,57 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: dns-sinkhole-config, namespace: aletheia }
+data:
+  dnsmasq.conf: |
+    # Resolve only cluster.local and Tailscale MagicDNS via real upstream.
+    server=/svc.cluster.local/10.43.0.10
+    server=/cluster.local/10.43.0.10
+    server=/ts.net/100.100.100.100
+    # Everything else: NXDOMAIN.
+    address=/#/
+    no-resolv
+    no-poll
+    no-hosts
+    log-queries
+    log-facility=-
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dns-sinkhole
+  namespace: aletheia
+  labels: { app: dns-sinkhole, component: air-gap }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: dns-sinkhole } }
+  template:
+    metadata:
+      labels: { app: dns-sinkhole, component: air-gap }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser:    100
+        fsGroup:      100
+      containers:
+      - name: dnsmasq
+        image: docker.io/4km3/dnsmasq:2.90-r3
+        args: ["-d", "-C", "/etc/dnsmasq/dnsmasq.conf"]
+        ports:
+        - { containerPort: 53, name: dns-udp, protocol: UDP }
+        - { containerPort: 53, name: dns-tcp, protocol: TCP }
+        volumeMounts:
+        - { name: cfg, mountPath: /etc/dnsmasq }
+        resources:
+          requests: { memory: 32Mi, cpu: 50m }
+          limits:   { memory: 128Mi, cpu: 200m }
+      volumes:
+      - { name: cfg, configMap: { name: dns-sinkhole-config } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: dns-sinkhole, namespace: aletheia }
+spec:
+  selector: { app: dns-sinkhole }
+  ports:
+  - { name: dns-udp, port: 53, targetPort: 53, protocol: UDP }
+  - { name: dns-tcp, port: 53, targetPort: 53, protocol: TCP }

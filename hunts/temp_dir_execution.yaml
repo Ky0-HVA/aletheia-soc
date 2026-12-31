@@ -1,0 +1,115 @@
+name: temp_dir_execution
+title: "Process execution from a temp / world-writable directory"
+hypothesis: |
+  Legitimate software rarely executes binaries out of /tmp, /var/tmp, /dev/shm, an anonymous memory
+  file (memfd) or %TEMP%. Malware droppers and living-off-the-land stagers frequently do, and a
+  binary deleted from disk while it runs has removed the file a responder would collect.
+  Process-launch events whose IMAGE sits there, or whose interpreter runs a script from there, are
+  execution-stage candidates.
+
+  Read on the image, not anywhere in the command line: `process_path` (every process mapper fills
+  it), else the first token of `cmd_line` or of `rule_description` (image + command line). A temp
+  path as an ARGUMENT — `cp report.pdf /tmp/`, `tar xf /tmp/a.tgz` — is not execution from it.
+  Kept out: RPM's scriptlets (`/bin/sh /var/tmp/rpm-tmp.*`), a system binary replaced by an
+  upgrade while it ran (`/usr/sbin/sshd (deleted)`), inline code that only names a temp path. An
+  installer the tenant runs from /tmp is declared in its known environment.
+mitre_tactics:    ["TA0002"]
+mitre_techniques: ["T1059", "T1036", "T1070.004"]
+playbook:         endpoint
+schedule:         "0 */4 * * *"
+tenants:          ["all"]
+lookback_days:    3
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    rule_description,
+    groupUniqArray(kind) AS kinds,
+    count()   AS launches,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM (
+    SELECT
+      hostname, user_name, user_key, user_key_basis, rule_description, time, raw, event_id,
+      -- The image itself in a temp directory: Linux temp roots and memfd anchored at the start,
+      -- Windows temp anywhere in the path (Falcon writes \Device\HarddiskVolumeN\…, not C:\…).
+      ( match(lower(coalesce(process_path, '')),
+              '^(/tmp/|/var/tmp/|/dev/shm/|/?memfd:)|\\\\(windows\\\\temp|users\\\\[^\\\\]+\\\\appdata\\\\local\\\\temp)\\\\|^([a-z]:|\\\\device\\\\harddiskvolume[0-9]+)\\\\temp\\\\')
+        OR match(lower(coalesce(cmd_line, '')),
+              '^\\s*"?(/tmp/|/var/tmp/|/dev/shm/|/?memfd:|([a-z]:|\\\\device\\\\harddiskvolume[0-9]+)\\\\(windows\\\\temp|temp|users\\\\[^\\\\]+\\\\appdata\\\\local\\\\temp)\\\\)')
+        OR match(lower(coalesce(rule_description, '')),
+              '^\\s*"?(/tmp/|/var/tmp/|/dev/shm/|/?memfd:|([a-z]:|\\\\device\\\\harddiskvolume[0-9]+)\\\\(windows\\\\temp|temp|users\\\\[^\\\\]+\\\\appdata\\\\local\\\\temp)\\\\)')
+      ) AS image_temp,
+      -- An interpreter running a script file from there. Its flags may sit between, but not -c/-e/-r
+      -- (inline code, which only NAMES a path) — PowerShell's -ExecutionPolicy/-ep are let through.
+      ( match(lower(coalesce(cmd_line, '')),
+              '^\\s*"?(\\S*[/\\\\])?((ba|da|z|k)?sh|python[0-9.]*|perl|ruby|php[0-9.]*|node|powershell|pwsh|cscript|wscript)(\\.exe)?"?(\\s+(-[abd-qs-z]\\S*|-ex\\S*|-ep|--\\S+|bypass|unrestricted|remotesigned|hidden))*\\s+"?(/tmp/|/var/tmp/|/dev/shm/|([a-z]:|\\\\device\\\\harddiskvolume[0-9]+)\\\\(windows\\\\temp|temp|users\\\\[^\\\\]+\\\\appdata\\\\local\\\\temp)\\\\)')
+        AND NOT (match(lower(coalesce(cmd_line, '')), '/var/tmp/rpm-tmp\\.'))
+      ) AS script_temp,
+      -- The running image's file is gone — outside the system directories a package upgrade replaces.
+      ( match(lower(coalesce(process_path, '')), ' \\(deleted\\)$')
+        AND NOT (match(lower(coalesce(process_path, '')), '^/(usr|bin|sbin|lib|lib64|opt|snap)/'))
+      ) AS deleted_image,
+      multiIf(image_temp, 'image_temp', script_temp, 'script_temp', deleted_image, 'deleted_image', '') AS kind
+    FROM soc.events_all
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND {{ window }}
+      AND class_uid = 1007
+  )
+  WHERE image_temp OR script_temp OR deleted_image
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), rule_description
+  HAVING launches >= 1
+severity_expr: "4"
+iris:
+  case_title: "Temp-dir execution — {{ hostname }}/{{ actor }} ({{ tenant_id }})"
+  classification: "Execution"
+fixtures:
+  positive:
+    why: "a binary executed out of a hidden directory under /tmp"
+    event:
+      class_uid: 1007
+      process_name: payload.elf
+      process_path: /tmp/.x/payload.elf
+      cmd_line: "/tmp/.x/payload.elf -d"
+      rule_description: "/tmp/.x/payload.elf /tmp/.x/payload.elf -d"
+  negative:
+    - why: "Roaming is not Local\\Temp — an installed app updating itself"
+      event:
+        class_uid: 1007
+        process_name: update.exe
+        process_path: "C:\\Users\\jane\\AppData\\Roaming\\Teams\\update.exe"
+        rule_description: "C:\\Users\\jane\\AppData\\Roaming\\Teams\\update.exe --processStart Teams.exe"
+    - why: "a path that merely starts with /tmp is not the /tmp/ directory"
+      event:
+        class_uid: 1007
+        process_name: reader
+        process_path: /tmpfsmount/bin/reader
+        rule_description: "/tmpfsmount/bin/reader"
+    - why: "a temp path as an argument is not execution from it"
+      event:
+        class_uid: 1007
+        process_name: cp
+        process_path: /usr/bin/cp
+        cmd_line: "cp /home/ana/report.pdf /tmp/"
+        rule_description: "/usr/bin/cp cp /home/ana/report.pdf /tmp/"
+    - why: "inline shell code that names a temp path runs no file from it"
+      event:
+        class_uid: 1007
+        process_name: bash
+        process_path: /usr/bin/bash
+        cmd_line: "bash -c tar xf /tmp/a.tgz -C /srv"
+    - why: "RPM runs every package scriptlet from /var/tmp/rpm-tmp.*"
+      event:
+        class_uid: 1007
+        process_name: sh
+        process_path: /usr/bin/sh
+        cmd_line: "/bin/sh /var/tmp/rpm-tmp.Ab12Cd 1"
+    - why: "a daemon whose binary an upgrade replaced while it ran"
+      event:
+        class_uid: 1007
+        process_name: sshd
+        process_path: "/usr/sbin/sshd (deleted)"
+        cmd_line: "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups"

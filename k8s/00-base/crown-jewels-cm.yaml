@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aletheia-crown-jewels
+  namespace: aletheia
+  labels: { aletheia.io/owner: runtime }
+data:
+  lab.txt: |
+    # Tenant `lab`.  <asset_id> : <role> [: note]
+    # e.g.  saa-prod-01 : swift_payment : Alliance Access, message release
+    # e.g.  hmi-line3   : ot_scada      : bottling line 3 HMI

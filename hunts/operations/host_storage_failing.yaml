@@ -1,0 +1,83 @@
+name: host_storage_failing
+title: "A host reports a full disk or failing storage"
+hypothesis: |
+  An operational fault, not an attack: a disk that is full, or that answers with I/O errors again and again, stops the
+  services on it, and the agents that send its logs with them. The row is stored in `soc.hunt_leads` under the source
+  `operations`: it opens no case, asks no agent, and adds nothing to the host's risk score. The endpoint playbook reads
+  the same lines when a log was cleared (`endpoint.storage_failures`): a full disk is the ordinary reason to clear one.
+
+  One report of a full disk is enough, since a monitor repeats it only every few hours. A disk error counts from ten lines
+  in a day: a single retried read is ordinary. Only what the machine itself writes is read, as in the playbook's check. A
+  host whose system log is not collected reports nothing here.
+operations:       true
+schedule:         "25 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    hostname,
+    if(rule_id = 'win_eid_1104' OR match(lower(raw),
+         'no space left on device|file ?system (is )?full|partition usage reached|is at or near capacity|not enough space on the disk|nodehasdiskpressure|freediskspacefailed'),
+       'the disk or a log is full', 'the disk fails to read or write') AS fault,
+    any(rule_description) AS report,
+    count()   AS lines,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND ifNull(hostname, '') != ''
+    AND rule_id IN ('win_eid_1104', 'win_eid_2013', 'win_eid_482', 'win_eid_7_system', 'win_eid_11_system', 'win_eid_51', 'win_eid_55', '531', '1007', 'linux_syslog')
+    AND match(lower(raw), '"(appname|program_name)":"(kernel|systemd|systemd-journald|rsyslogd|syslog-ng|kubelet)"|"channel":"(system|application|security)"|"full_log":"ossec: output: ')
+    AND (rule_id = 'win_eid_1104' OR match(lower(raw),
+      'no space left on device|file ?system (is )?full|partition usage reached|is at or near capacity|not enough space on the disk|nodehasdiskpressure|freediskspacefailed|i/o error|has a bad block|during a paging operation|detected a controller error|file system structure on (the disk|volume)|ext4-fs error|metadata i/o'))
+  GROUP BY hostname, fault
+  HAVING lines >= if(fault = 'the disk or a log is full', 1, 10)
+severity_expr: "2"
+fixtures:
+  positive:
+    why: "the logger could not write: the disk is full"
+    event:
+      class_uid: 1007
+      hostname: srv-files-02
+      rule_id: linux_syslog
+      rule_description: "write /var/log/syslog: No space left on device"
+      raw: '{"appname":"rsyslogd","message":"write /var/log/syslog: No space left on device"}'
+  also:
+    - why: "the same line through a Wazuh agent"
+      event:
+        class_uid: 2004
+        hostname: srv-files-02
+        rule_id: "1007"
+        rule_description: "File system full."
+        raw: '{"full_log":"Aug  3 11:00:00 srv-files-02 kernel: write failed: No space left on device","predecoder":{"hostname":"srv-files-02","program_name":"kernel"}}'
+    - why: "Windows says a drive is nearly full"
+      event:
+        class_uid: 0
+        hostname: srv-files-02
+        rule_id: win_eid_2013
+        rule_description: "The C: disk is at or near capacity.  You may need to delete some files."
+        raw: '{"Channel":"System","EventID":2013,"Message":"The C: disk is at or near capacity.  You may need to delete some files."}'
+  negative:
+    - why: "sshd repeats the name a stranger typed"
+      event:
+        class_uid: 1007
+        hostname: srv-files-02
+        rule_id: linux_syslog
+        rule_description: "Connection closed by invalid user no space left on device 203.0.113.9 port 22 [preauth]"
+        raw: '{"appname":"sshd","message":"Connection closed by invalid user no space left on device 203.0.113.9 port 22 [preauth]"}'
+    - why: "a web request brings its own User-Agent"
+      event:
+        class_uid: 4002
+        hostname: srv-files-02
+        rule_id: http_200
+        rule_description: "GET /"
+        raw: '{"http_user_agent":"No space left on device","message":"GET /"}'
+    - why: "a command that prints the text is no report"
+      event:
+        class_uid: 1007
+        hostname: srv-files-02
+        rule_id: win_eid_4688
+        cmd_line: "echo No space left on device"
+        raw: '{"cmd_line":"echo No space left on device"}'

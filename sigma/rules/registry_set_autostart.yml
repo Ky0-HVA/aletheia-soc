@@ -1,0 +1,38 @@
+title: Autostart Registry Value Written
+id: 018a81ca-5269-4353-adbe-e4a23c30b8d7
+status: test
+description: |
+  A value written under one of the registry autostart locations — Run keys, Winlogon, Image File
+  Execution Options, AppInit_DLLs, LSA packages, print monitors, the network provider order. Nearly
+  every commodity and hands-on-keyboard backdoor leaves one. The realtime counterpart of the
+  `registry_autostart_persistence` hunt.
+author: Aletheia SOC
+date: 2026-10-04
+tags:
+  - attack.persistence
+  - attack.privilege-escalation
+  - attack.t1547.001
+  - attack.t1547.004
+  - attack.t1547.005
+  - attack.t1546.010
+  - attack.t1546.012
+logsource:
+  category: registry_set
+  product: windows
+detection:
+  selection:
+    TargetObject|contains:
+      - '\CurrentVersion\Run'
+      - '\CurrentVersion\Policies\Explorer\Run'
+      - '\Winlogon\Shell'
+      - '\Winlogon\Userinit'
+      - '\Image File Execution Options\'
+      - '\AppInit_DLLs'
+      - '\Lsa\Security Packages'
+      - '\Lsa\Notification Packages'
+      - '\Print\Monitors\'
+      - '\NetworkProvider\Order'
+  condition: selection
+falsepositives:
+  - Software that registers itself to start at logon
+level: medium

@@ -1,0 +1,68 @@
+name: web_automated_recon
+title: "Automated client mapping a web app's recon + API surface"
+hypothesis: |
+  An automated, LLM-driven attacker (the GTG-1002 shape) reads a web app's own
+  map before it attacks — robots.txt, the sitemap, the OpenAPI/Swagger spec, a
+  JavaScript bundle, a GraphQL endpoint — at high cadence from one address, and
+  it does so with a scripting library's user agent rather than a browser's. A
+  request to one of those discovery surfaces from a scripted/tool client is that
+  orientation phase. A real search-engine crawler or an authorised uptime
+  monitor reads the same paths but announces a declared bot/monitor agent, which
+  this excludes, so what is left is automation nobody declared.
+mitre_tactics:    ["TA0043"]
+mitre_techniques: ["T1595"]
+playbook:         public_service
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    src_ip,
+    hostname,
+    http_user_agent,
+    count()   AS hits,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 4002
+    AND url_path IS NOT NULL
+    -- A discovery surface: the site's own map and contract, read before the endpoints it names.
+    AND ( url_path ILIKE '%robots.txt%' OR url_path ILIKE '%sitemap%' OR url_path ILIKE '%openapi%'
+       OR url_path ILIKE '%swagger%' OR url_path ILIKE '%/.well-known/%' OR url_path ILIKE '%graphql%'
+       OR url_path ILIKE '%.bundle.js%' )
+    -- A scripting library / tool client, not a browser and not a declared crawler or monitor. Read
+    -- the request's own `http_user_agent`, never text an agent writes elsewhere.
+    AND match(lower(http_user_agent),
+        'python-requests|python-httpx|python-urllib|go-http-client|libwww-perl|curl/|wget/|okhttp|node-fetch|axios|scrapy|aiohttp|httpclient')
+  GROUP BY src_ip, hostname, http_user_agent
+  HAVING hits >= 1
+severity_expr: "4 if hits >= 5 else 3"
+iris:
+  case_title: "Automated web recon — {{ src_ip }} → {{ hostname }} ({{ tenant_id }})"
+  classification: "Reconnaissance"
+fixtures:
+  positive:
+    why: "a scripted client reading the OpenAPI contract — automation mapping the API surface"
+    event:
+      class_uid: 4002
+      url_path: "/openapi.json"
+      http_user_agent: "python-requests/2.32.3"
+  negative:
+    - why: "a search-engine crawler reads robots.txt too, but from a declared bot agent"
+      event:
+        class_uid: 4002
+        url_path: "/robots.txt"
+        http_user_agent: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+    - why: "a scripted client hitting a health endpoint is an authorised monitor, not recon of the map"
+      event:
+        class_uid: 4002
+        url_path: "/health"
+        http_user_agent: "python-requests/2.32.3"
+    - why: "a browser requesting the sitemap is an ordinary visitor"
+      event:
+        class_uid: 4002
+        url_path: "/sitemap.xml"
+        http_user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"

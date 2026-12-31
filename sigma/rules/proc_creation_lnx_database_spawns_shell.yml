@@ -1,0 +1,74 @@
+title: Database Server Started a Shell or Script Interpreter on Linux
+id: c41d9a27-85be-4f60-b3a8-6e1f20d7954c
+status: test
+description: |
+  A database server process started a shell or a general script interpreter. A database engine
+  answers queries and has no such work of its own, so one event is enough. The ways in are COPY
+  FROM PROGRAM, a user-defined function, a loaded module, or an exploit of the engine.
+  Sources: only a sensor that reports the parent process can feed this rule (Falco, Tetragon).
+  Linux audit and syslog exec records carry the parent's pid and no parent name, so on a host with
+  only those the rule is BLIND: no match there is not a finding of "none". Falco sends an event only
+  when one of its own rules matches, so what Falco leaves out is not seen here either.
+author: Aletheia SOC
+date: 2026-12-29
+tags:
+  - attack.persistence
+  - attack.execution
+  - attack.t1505.001
+  - attack.t1059.004
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_parent_name:
+    ParentImage|endswith:
+      - '/postgres'
+      - '/postmaster'
+      - '/mysqld'
+      - '/mariadbd'
+      - '/mongod'
+      - '/redis-server'
+      - '/oracle'
+      - '/extproc'
+  selection_parent_oracle:
+    ParentCommandLine|re|i: '^(\S*/)?oracle(_[0-9]+_|[a-z0-9_]+\s+\((LOCAL|DESCRIPTION)=)'
+  selection_child_name:
+    Image|endswith:
+      - '/sh'
+      - '/bash'
+      - '/dash'
+      - '/ash'
+      - '/zsh'
+      - '/ksh'
+      - '/busybox'
+      - '/python'
+      - '/python2'
+      - '/python3'
+      - '/perl'
+      - '/ruby'
+      - '/php'
+      - '/node'
+      - '/lua'
+      - '/tclsh'
+  selection_child_versioned:
+    Image|re|i: '/(python|perl|ruby|php|lua|tclsh)[0-9][0-9.]*$'
+  filter_postgres_parent:
+    ParentImage|endswith:
+      - '/postgres'
+      - '/postmaster'
+  filter_postgres_own_line:
+    CommandLine|re|i:
+      - '^(/(usr/)?bin/)?(ba|da)?sh -c ["'']?locale -a["'']?\s*$'
+      - '^(/(usr/)?bin/)?(ba|da)?sh -c ["'']?(test ! -f [\w./"''-]+ && )?(/(usr/)?bin/)?cp (-[a-z]+ )?["'']?pg_(wal|xlog)/([0-9a-f]{24}(\.partial|\.[0-9a-f]{8}\.backup)?|[0-9a-f]{8}\.history)["'']? [\w./"''-]+\s*$'
+      - '^(/(usr/)?bin/)?(ba|da)?sh -c ["'']?(/(usr/)?bin/)?cp (-[a-z]+ )?[\w./"''-]*/([0-9a-f]{24}(\.partial|\.[0-9a-f]{8}\.backup)?|[0-9a-f]{8}\.history)["'']? ["'']?pg_(wal|xlog)/RECOVERY(XLOG|HISTORY)["'']*\s*$'
+      - '^(/(usr/)?bin/)?(ba|da)?sh -c ["'']?(/usr/(local/)?bin/)?(pgbackrest (--stanza=[\w.-]+ )?archive-push|wal-g wal-push) ["'']?[\w./-]*pg_(wal|xlog)/([0-9a-f]{24}(\.partial|\.[0-9a-f]{8}\.backup)?|[0-9a-f]{8}\.history)["'']*\s*$'
+  filter_galera_parent:
+    ParentImage|endswith:
+      - '/mysqld'
+      - '/mariadbd'
+  filter_galera_own_line:
+    CommandLine|re|i: '^(/(usr/)?bin/)?(ba|da)?sh -c ["'']?(/usr/bin/)?wsrep_sst_[a-z0-9_-]+( [^;&|`$<>()\r\n]*)?$'
+  condition: 1 of selection_parent_* and 1 of selection_child_* and not all of filter_postgres_* and not all of filter_galera_*
+falsepositives:
+  - Another archiver or a site's own archive script. Declare it as a tenant fact with a check that confirms it; do not widen this rule.
+level: critical

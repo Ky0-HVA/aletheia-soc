@@ -1,0 +1,130 @@
+name: system_binary_masquerade
+title: "A Windows system binary name running from outside the Windows system directories"
+hypothesis: |
+  A process was created whose image NAME is one of Windows' own session and service binaries
+  (`svchost.exe`, `lsass.exe`, `services.exe`, `csrss.exe`, `rundll32.exe` …) while its image PATH is
+  not `<drive>:\Windows\System32`, `SysWOW64` or a `WinSxS` component directory (`explorer.exe`: the
+  Windows directory itself). Those names are what an analyst and a process list skip over, so
+  malware takes the name and runs from a user profile, `ProgramData`, a temp directory or a share
+  (`T1036.005`). The name is the claim and the path is the evidence, and both sit on one event.
+
+  Sources: Sysmon Event ID 1 "Process creation" (learn.microsoft.com/sysinternals/downloads/sysmon;
+  the image path is its `Image` field) and Security Event ID 4688, whose `NewProcessName` is the
+  "full path and the name of the executable for the new process" and whose own monitoring
+  recommendations name a process "not in a standard folder (for example, not in System32 or Program
+  Files)" (learn.microsoft.com, "4688(S): A new process has been created"). The gateway writes the
+  path whole into `process_path` and its lowercased basename into `process_name` on both the direct
+  Windows path and Wazuh `eventchannel` (`data.win.eventdata.image` / `.newProcessName`), so the
+  hunt reads the two columns and compares case-insensitively.
+
+  Only binaries that live DIRECTLY in System32/SysWOW64 are listed (`wmiprvse.exe`, under
+  `System32\wbem`, is not). A row with no path, or a path with no backslash, is not judged. Benign
+  neighbours a tenant declares in its known environment: an in-place OS upgrade staging a second
+  Windows tree (`$WINDOWS.~BT`), a container layer or offline image mounted under another directory.
+mitre_tactics:    ["TA0005"]
+mitre_techniques: ["T1036.005"]
+playbook:         endpoint
+schedule:         "0 */2 * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time)                               AS actor,
+    user_key,
+    min(user_key_basis)                                   AS user_key_basis,
+    process_name,
+    process_path,
+    argMax(coalesce(parent_process_name, ''), time)       AS parent,
+    argMax(coalesce(cmd_line, ''), time)                  AS last_cmd_line,
+    argMax(coalesce(process_hash, ''), time)              AS last_process_hash,
+    count()                                               AS launches,
+    {{ provenance }},
+    min(time)                                             AS first_seen,
+    max(time)                                             AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 1007
+    AND process_name IN ('svchost.exe', 'lsass.exe', 'services.exe', 'csrss.exe', 'smss.exe',
+                         'winlogon.exe', 'wininit.exe', 'lsm.exe', 'lsaiso.exe', 'explorer.exe',
+                         'taskhostw.exe', 'taskhost.exe', 'spoolsv.exe', 'rundll32.exe',
+                         'regsvr32.exe', 'dllhost.exe', 'conhost.exe', 'sihost.exe',
+                         'fontdrvhost.exe', 'dwm.exe', 'userinit.exe', 'logonui.exe',
+                         'runtimebroker.exe')
+    -- A Windows path was reported: without one there is nothing to compare the name with.
+    AND match(coalesce(process_path, ''), '\\\\')
+    -- <drive>:, \Device\HarddiskVolumeN (Falcon, some Sysmon rows), \SystemRoot and the \??\ prefix
+    -- (smss, csrss at boot); then the directory the binary ships in, with nothing below it.
+    AND NOT (match(lower(coalesce(process_path, '')),
+                   '^(\\\\\\?\\?\\\\)?(([a-z]:|\\\\device\\\\harddiskvolume[0-9]+)\\\\windows|\\\\systemroot)\\\\(explorer\\.exe|(system32|syswow64|winsxs\\\\[^\\\\]+)\\\\[^\\\\]+)$'))
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), process_name, process_path
+  HAVING launches >= 1
+severity_expr: "4"
+iris:
+  case_title: "System binary name outside System32 — {{ process_name }} at {{ process_path }} on {{ hostname }} ({{ tenant_id }})"
+  classification: "Defense evasion — masquerading"
+fixtures:
+  positive:
+    why: "svchost.exe started from a user profile, not from System32"
+    event:
+      class_uid: 1007
+      rule_id: win_eid_1
+      hostname: ws-014
+      user_name: jane
+      process_name: svchost.exe
+      process_path: "C:\\Users\\jane\\AppData\\Roaming\\svchost.exe"
+      cmd_line: "C:\\Users\\jane\\AppData\\Roaming\\svchost.exe -k netsvcs"
+  negative:
+    - why: "the real svchost.exe; the path is written in the case Windows reports it, the match is not case-sensitive"
+      event:
+        class_uid: 1007
+        rule_id: win_eid_4688
+        process_name: svchost.exe
+        process_path: "C:\\WINDOWS\\system32\\svchost.exe"
+    - why: "the 32-bit rundll32.exe in SysWOW64 is a system directory too"
+      event:
+        class_uid: 1007
+        rule_id: win_eid_1
+        process_name: rundll32.exe
+        process_path: "C:\\Windows\\SysWOW64\\rundll32.exe"
+    - why: "explorer.exe ships in the Windows directory itself"
+      event:
+        class_uid: 1007
+        rule_id: win_eid_4688
+        process_name: explorer.exe
+        process_path: "C:\\Windows\\explorer.exe"
+    - why: "a sensor that reports the NT device path names the same System32"
+      event:
+        class_uid: 1007
+        process_name: lsass.exe
+        process_path: "\\Device\\HarddiskVolume3\\Windows\\System32\\lsass.exe"
+    - why: "smss.exe is reported under \\SystemRoot at boot"
+      event:
+        class_uid: 1007
+        rule_id: win_eid_4688
+        process_name: smss.exe
+        process_path: "\\SystemRoot\\System32\\smss.exe"
+    - why: "a WinSxS component copy run by servicing is the shipped binary"
+      event:
+        class_uid: 1007
+        rule_id: win_eid_1
+        process_name: dllhost.exe
+        process_path: "C:\\Windows\\WinSxS\\amd64_microsoft-windows-com-surrogate_31bf3856ad364e35_10.0.19041.1_none_0123456789abcdef\\dllhost.exe"
+    - why: "a name that is not a system binary is not this hunt's, wherever it runs"
+      event:
+        class_uid: 1007
+        rule_id: win_eid_1
+        process_name: update.exe
+        process_path: "C:\\Users\\jane\\AppData\\Roaming\\Teams\\update.exe"
+    - why: "not a process launch: Sysmon names the acting image on file and network events too"
+      event:
+        class_uid: 1001
+        rule_id: win_eid_11
+        process_name: svchost.exe
+        process_path: "C:\\Users\\jane\\AppData\\Roaming\\svchost.exe"
+    - why: "no path reported, so the name alone is not judged"
+      event:
+        class_uid: 1007
+        rule_id: win_eid_4688
+        process_name: svchost.exe

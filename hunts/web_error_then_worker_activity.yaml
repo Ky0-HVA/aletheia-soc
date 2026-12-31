@@ -1,0 +1,171 @@
+name: web_error_then_worker_activity
+title: "A server error, then the web worker started a process or something wrote under the web root"
+hypothesis: |
+  A server error around an attack request is often the only trace of the request
+  that worked: the exploit throws, and the worker has already done what it was
+  told. So a 5xx means something when the same machine's worker then starts a
+  process or a file then appears under its web root, within fifteen minutes.
+
+  `webserver_exploited_to_shell` and `webshell_or_startup_file_write` read named
+  shells and server-page extensions on their own, with no error needed. This reads
+  what they leave out: any child of the worker but its compiler, and any write under
+  the root (a `.dll` in `bin`, a config, an archive for staging), neither of which
+  says anything alone, on a host that had just answered with a server error.
+
+  The sequence reads one machine: the host a row names, else the machine its own
+  address is bound to in `soc.ip_bindings`. An IIS log with no `s-computername` and
+  no binding keeps its address and meets no Sysmon row, so it raises nothing here.
+
+  Under a general runtime (java, node, gunicorn, uwsgi) a child is a build step or
+  an npm script far more often than an exploit, so there the child counts only when
+  its own command is one an application has no reason to run
+  (`webserver_exploited_to_shell` states the list). auditd and Linux syslog name no
+  parent process: a Linux host with only those shows the web-root half alone.
+mitre_tactics:    ["TA0001", "TA0002"]
+mitre_techniques: ["T1190"]
+playbook:         public_service
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    3
+sql: |
+  SELECT
+    server                                                   AS hostname,
+    anyIf(client, server_error)                              AS src_ip,
+    countIf(server_error)                                    AS server_errors,
+    countIf(worker_child OR runtime_child)                   AS worker_children,
+    countIf(webroot_write)                                   AS webroot_writes,
+    windowFunnel(900)(at, ifNull(server_error, 0), ifNull(worker_child OR runtime_child OR webroot_write, 0)) AS steps,
+    groupUniqArrayIf(20)(evidence, server_error)             AS errors_seen,
+    uniqExactIf(evidence, worker_child OR runtime_child OR webroot_write) AS distinct_activity_seen,
+    groupUniqArrayIf(20)(evidence, worker_child OR runtime_child OR webroot_write) AS activity_seen,
+    {{ provenance }},
+    minIf(time, server_error)                                AS first_seen,
+    -- The time of the activity, so a later error on a busy site does not read as a new finding.
+    maxIf(time, worker_child OR runtime_child OR webroot_write) AS last_seen
+  FROM (
+    SELECT
+      time,
+      raw,
+      event_id,
+      coalesce(src_ip, '') AS client,
+      toDateTime(assumeNotNull(time)) AS at,
+      lowerUTF8(coalesce(nullIf(hostname, ''), nullIf(b.device_key, ''), device_ip, '')) AS who,
+      if(match(who, '^[0-9.]+$'), who, splitByChar('.', who)[1]) AS server,
+      ( match(coalesce(toString(http_status), ''), '^50[0-4]$') ) AS server_error,
+      ( match(lower(coalesce(parent_process_name, '')), '(^|[/\\\\])(w3wp|httpd|apache2|nginx|tomcat[0-9]*|php-(fpm|cgi)[0-9.]*)(\\.exe)?$')
+        -- The worker compiling a page, a server starting its own workers or log pipe, PHP's mail().
+        AND NOT (match(lowerUTF8(coalesce(process_name, '')), '^(csc|vbc|cvtres|conhost|aspnet_compiler|httpd|apache2|nginx|rotatelogs|php-(fpm|cgi)[0-9.]*)(\\.exe)?$'))
+        AND NOT (match(lower(coalesce(cmd_line, '')), '^(/bin/)?sh\\s+-c\\s+["\\x27]?(/usr/s?bin/|/usr/lib/)?(sendmail|msmtp)\\s+-t(\\s+-i)?(\\s+-f\\s*[a-z0-9.+@=_-]+)?["\\x27]?\\s*$'))
+      ) AS worker_child,
+      ( match(lower(coalesce(parent_process_name, '')), '(^|[/\\\\])(java|node|nodejs|gunicorn|uwsgi)(\\.exe)?$')
+        AND match(lower(coalesce(cmd_line, '')), '(^|-l?c\\s+["\\x27]?|/c\\s+["\\x27]?|[;|&]\\s*)([a-z]:)?([/\\\\][^\\s"\\x27]*[/\\\\])?(whoami|id(\\s+-a)?|net1?(\\.exe)?["\\x27]?\\s+(user|group|localgroup)|nltest|cat\\s+/etc/(passwd|shadow))(\\.exe)?(\\s+/\\S+)*\\s*([0-9]?>|["\\x27;|&]|$)|(curl|wget)\\s([^;|&]*(\\s|//))?[0-9]{1,3}(\\.[0-9]{1,3}){3}[:/][^;|&]*(\\|\\s*(sudo\\s+)?((ba|da|z)?sh\\b|(python[0-9.]*|perl)(\\s+-\\s|(\\s+-)?\\s*([0-9]?>|["\\x27;|&]|$)))|(;|&&)\\s*(sudo\\s+)?chmod\\s)|base64\\s+(-d|-di|--decode)\\b[^;&]*\\|\\s*(ba|da|z)?sh\\b|\\{echo,[a-z0-9+/=]+\\}\\|\\{base64,(-d|--decode)\\}|>&\\s*/dev/(tcp|udp)/|certutil(\\.exe)?["\\x27]?\\s[^;|&]*urlcache|(iex|invoke-expression)\\b.*downloadstring')
+      ) AS runtime_child,
+      ( match(coalesce(rule_id, ''), '^(win_eid_11|fim-(added|modified))$')
+        AND ( positionCaseInsensitive(coalesce(file_path, ''), 'inetpub\\wwwroot') > 0
+           OR positionCaseInsensitive(coalesce(file_path, ''), '\\layouts\\') > 0
+           OR positionCaseInsensitive(coalesce(file_path, ''), 'microsoft shared\\web server extensions') > 0
+           OR positionCaseInsensitive(coalesce(file_path, ''), 'tomcat\\webapps') > 0
+           OR positionCaseInsensitive(coalesce(file_path, ''), '/var/www') > 0 )
+      ) AS webroot_write,
+      concat(coalesce(rule_description, ''), ' ', coalesce(file_path, '')) AS evidence
+    FROM soc.events_all
+    LEFT JOIN (SELECT tenant_id AS bound_tenant, ip AS bound_ip, argMax(device_key, last_seen) AS device_key
+               FROM soc.ip_bindings GROUP BY bound_tenant, bound_ip) AS b
+      ON b.bound_tenant = tenant_id AND b.bound_ip = device_ip
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND {{ window }}
+      AND class_uid IN (4002, 1007, 0, 8001, 2004, 1001)
+  )
+  WHERE server_error OR worker_child OR runtime_child OR webroot_write
+  GROUP BY server
+  HAVING steps = 2 AND server != ''
+severity_expr: "4"
+iris:
+  case_title: "Server error, then worker activity — {{ hostname }} ({{ tenant_id }})"
+  classification: "Initial Access"
+fixtures:
+  positive:
+    why: "an IIS 500, then the worker starts a tool no shell list names and writes a module under the web root"
+    event:
+      class_uid: 4002
+      http_status: 500
+      http_method: POST
+      url_path: "/app/upload.ashx"
+      hostname: web01
+    then:
+      - class_uid: 1007
+        rule_id: win_eid_1
+        parent_process_name: w3wp.exe
+        process_name: appcmd.exe
+        hostname: web01
+      - class_uid: 0
+        rule_id: win_eid_11
+        file_path: 'C:\inetpub\wwwroot\bin\update.dll'
+        process_name: w3wp.exe
+        hostname: web01
+  negative:
+    - why: "a client's 404: the page is not there, and nothing broke"
+      event:
+        class_uid: 4002
+        http_status: 404
+        url_path: "/wp-login.php"
+    - why: "the worker compiling a page, as ASP.NET does"
+      event:
+        class_uid: 1007
+        rule_id: win_eid_1
+        parent_process_name: w3wp.exe
+        process_name: csc.exe
+        hostname: web01
+    - why: "Apache starting one of its own workers"
+      event:
+        class_uid: 1007
+        parent_process_name: httpd
+        process_name: httpd
+        hostname: web-01
+    - why: "IIS starting PHP for a request, its own FastCGI child"
+      event:
+        class_uid: 1007
+        rule_id: win_eid_1
+        parent_process_name: w3wp.exe
+        process_name: php-cgi.exe
+        hostname: web02
+    - why: "PHP's mail() hands every message to sendmail through a shell"
+      event:
+        class_uid: 1007
+        parent_process_name: php-fpm8.2
+        process_name: sh
+        cmd_line: "sh -c /usr/sbin/sendmail -t -i -fshop@example.org"
+        hostname: web-02
+    - why: "a Node.js application converting an upload: an ordinary child of a runtime"
+      event:
+        class_uid: 1007
+        parent_process_name: node
+        process_name: sh
+        cmd_line: "sh -c convert /srv/app/in.png -resize 200x200 /srv/app/out.png"
+        hostname: web-03
+    - why: "an administrator's own process: no web worker is its parent"
+      event:
+        class_uid: 1007
+        rule_id: win_eid_1
+        parent_process_name: explorer.exe
+        process_name: appcmd.exe
+        hostname: web01
+    - why: "ASP.NET writing its compiled page outside the web root"
+      event:
+        class_uid: 0
+        rule_id: win_eid_11
+        file_path: 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\Temporary ASP.NET Files\root\5a1d3c2b\App_Web_x3k2.dll'
+        process_name: w3wp.exe
+        hostname: web01
+    - why: "a read of a file under the web root: no write"
+      event:
+        class_uid: 1001
+        rule_id: win_eid_4663
+        file_path: 'C:\inetpub\wwwroot\web.config'
+        hostname: web01
+    - why: "the worker's name on a record that is no process or file event"
+      event:
+        class_uid: 4001
+        parent_process_name: w3wp.exe
+        process_name: appcmd.exe
+        hostname: web01

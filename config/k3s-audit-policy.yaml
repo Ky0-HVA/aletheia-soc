@@ -1,0 +1,84 @@
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: ["RequestReceived", "ResponseStarted"]
+rules:
+- level: None
+  users: ["system:kube-scheduler", "system:kube-controller-manager", "system:apiserver"]
+- level: None
+  userGroups: ["system:nodes"]
+- level: None
+  resources:
+  - group: ""
+    resources: ["events"]
+- level: None
+  verbs: ["get", "list", "watch"]
+  resources:
+  - group: ""
+    resources: ["nodes", "nodes/status", "pods/status", "endpoints",
+                "componentstatuses", "leases"]
+- level: None
+  resources:
+  - group: "coordination.k8s.io"
+    resources: ["leases"]
+- level: None
+  nonResourceURLs: ["/healthz*", "/readyz*", "/livez*", "/version", "/metrics", "/openapi/*"]
+
+- level: Metadata
+  resources:
+  - group: ""
+    resources: ["secrets", "configmaps"]
+
+- level: Request
+  verbs: ["create", "update", "patch", "delete"]
+  resources:
+  - group: "rbac.authorization.k8s.io"
+    resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+- level: Request
+  resources:
+  - group: ""
+    resources: ["pods/exec", "pods/attach", "pods/portforward"]
+- level: Request
+  verbs: ["create", "update", "patch"]
+  resources:
+  - group: ""
+    resources: ["serviceaccounts", "serviceaccounts/token"]
+- level: Request
+  verbs: ["create", "update", "patch"]
+  resources:
+  - group: "admissionregistration.k8s.io"
+    resources:
+    - "mutatingwebhookconfigurations"
+    - "validatingwebhookconfigurations"
+    - "validatingadmissionpolicies"
+    - "validatingadmissionpolicybindings"
+- level: Request
+  verbs: ["create", "update", "patch"]
+  resources:
+  - group: "certificates.k8s.io"
+    resources: ["certificatesigningrequests", "certificatesigningrequests/approval"]
+
+- level: Request
+  verbs: ["create", "update", "patch"]
+  resources:
+  - group: ""
+    resources: ["pods", "pods/ephemeralcontainers"]
+  - group: "apps"
+    resources: ["deployments", "daemonsets", "statefulsets", "replicasets"]
+  - group: "batch"
+    resources: ["jobs", "cronjobs"]
+
+- level: Metadata
+  verbs: ["create", "update", "patch", "delete"]
+  resources:
+  - group: ""
+    resources: ["pods", "services", "persistentvolumeclaims"]
+  - group: "apps"
+    resources: ["deployments", "daemonsets", "statefulsets", "replicasets"]
+  - group: "batch"
+    resources: ["jobs", "cronjobs"]
+  - group: "networking.k8s.io"
+    resources: ["networkpolicies", "ingresses"]
+
+- level: Metadata
+  omitStages: ["RequestReceived", "ResponseStarted"]
+

@@ -1,0 +1,86 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: flink-jobmanager
+  namespace: aletheia
+  labels: { app: flink, component: jobmanager }
+spec:
+  serviceName: flink-jobmanager
+  replicas: 1
+  selector: { matchLabels: { app: flink, component: jobmanager } }
+  template:
+    metadata:
+      labels: { app: flink, component: jobmanager }
+    spec:
+      serviceAccountName: flink
+      containers:
+      - name: jobmanager
+        image: flink:2.2.1-java17
+        args: ["jobmanager"]
+        env:
+        - name: JOB_MANAGER_RPC_ADDRESS
+          value: flink-jobmanager
+        - name: FLINK_PROPERTIES
+          value: |
+            jobmanager.rpc.address: flink-jobmanager
+            jobmanager.memory.process.size: 3328m
+            jobmanager.memory.jvm-metaspace.size: 512m
+            jobmanager.memory.jvm-overhead.min: 192m
+            jobmanager.memory.jvm-overhead.max: 192m
+            parallelism.default: 1
+            classloader.check-leaked-classloader: false
+            restart-strategy.type: exponential-delay
+            restart-strategy.exponential-delay.initial-backoff: 10 s
+            restart-strategy.exponential-delay.max-backoff: 5 min
+            restart-strategy.exponential-delay.backoff-multiplier: 2.0
+            restart-strategy.exponential-delay.reset-backoff-threshold: 1 h
+            restart-strategy.exponential-delay.attempts-before-reset-backoff: 12
+            state.backend.type: rocksdb
+            state.checkpoints.dir: s3://soc-checkpoints/cluster
+            state.savepoints.dir: s3://soc-checkpoints/savepoints
+            high-availability.type: kubernetes
+            high-availability.cluster-id: aletheia-flink-rgw
+            kubernetes.cluster-id: aletheia-flink-rgw
+            kubernetes.namespace: aletheia
+            high-availability.storageDir: s3://soc-checkpoints/ha
+            s3.endpoint: http://rook-ceph-rgw-soc.rook-ceph.svc.cluster.local
+            s3.path.style.access: true
+            execution.checkpointing.interval: 60000
+            execution.checkpointing.mode: EXACTLY_ONCE
+            execution.checkpointing.timeout: 900000
+            execution.checkpointing.min-pause: 30000
+            execution.checkpointing.max-concurrent-checkpoints: 1
+        - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-writer-credentials, key: access-key } } }
+        - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-writer-credentials, key: secret-key } } }
+        - { name: AWS_REGION, value: us-east-1 }
+        - { name: ENABLE_BUILT_IN_PLUGINS, value: "flink-s3-fs-presto-2.2.1.jar" }
+        ports:
+        - { containerPort: 6123, name: rpc }
+        - { containerPort: 6124, name: blob }
+        - { containerPort: 8081, name: ui }
+        volumeMounts:
+        - { name: flink-state, mountPath: /opt/flink/state }
+        - { name: jobs,        mountPath: /jobs }
+        - { name: aletheia-ca,  mountPath: /etc/ssl/aletheia-ca, readOnly: true }
+        readinessProbe: { httpGet: { path: /overview, port: 8081 }, initialDelaySeconds: 30 }
+        livenessProbe:  { httpGet: { path: /overview, port: 8081 }, initialDelaySeconds: 60, periodSeconds: 30 }
+        resources:
+          requests: { memory: 3328Mi, cpu: 500m }
+          limits:   { memory: 4160Mi, cpu: 2000m }
+      volumes:
+      - { name: jobs, persistentVolumeClaim: { claimName: flink-jobs-pvc } }
+      - { name: aletheia-ca, configMap: { name: aletheia-ca-bundle, optional: true } }
+  volumeClaimTemplates:
+  - metadata: { name: flink-state }
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: local-path
+      resources: { requests: { storage: 10Gi } }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: flink-jobs-pvc, namespace: aletheia }
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources: { requests: { storage: 1Gi } }

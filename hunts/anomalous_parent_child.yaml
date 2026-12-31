@@ -1,0 +1,124 @@
+name: anomalous_parent_child
+title: "A trusted process spawned a shell it has never spawned before"
+hypothesis: |
+  A process that IS established on this host (it ran during the baseline period)
+  spawned a shell, script host or execution-proxy child it has NEVER spawned
+  before. This is the supply-chain activation tell: SUNBURST's malice came from
+  `solarwinds.businesslayerhost.exe` — a trusted, signed, expected service — the
+  moment it first spawned a shell. The signature is legitimate and the binary is
+  expected, so the only observable is behavioural: a KNOWN parent doing a NEW
+  thing.
+
+  Requiring the parent to be established excludes the cold-start flood (on a fresh
+  deployment every pair is "new"); only a known parent with a first-ever shell
+  child fires.
+
+  An install is context, never an alert by itself: a package manager runs what the
+  package says, in shells, so a developer's first install is the first shell under
+  node or ruby. A shell belongs to an install when it and the process that started it
+  both began within ten minutes of an install run of the same account on the host, or that
+  process is the run. When every shell of the pair belongs to one, the row is a lead
+  (severity 2): stored, no case. One shell that does not makes it a finding: the shell of a
+  server that was already running, one typed in a terminal that was already open, one more
+  than ten minutes after the run, one with no account or no pid, one whose starter began on
+  the day before. Not told apart: a server or terminal the same account starts right after
+  the install, for the rest of those ten minutes. What an install's line does beyond
+  installing is `package_install_hook_egress`.
+
+  Neither name is a lake column: the child comes from `raw`
+  (`ImageFileName` / `Image`) or the head of `rule_description`, the parent from
+  `ParentProcessName` (4688) / `ParentImage` (Sysmon). Both are reduced to a basename.
+mitre_tactics:    ["TA0002"]
+mitre_techniques: ["T1059"]
+playbook:         endpoint
+schedule:         "0 */2 * * *"
+lookback_days:    7
+tenants:          ["all"]
+sql: |
+  -- ONE PASS over the table: baseline and live window are two CONDITIONS on the same scan rather
+  -- than two scans correlated by a subquery. Across 90 days of an Iceberg-backed table the
+  -- correlated form was read three times over, and it was the only hunt in the set shaped that way.
+  SELECT hostname, parent, child, user_name, user_key, user_key_basis, spawns, first_seen, last_seen, sim_run_id, sim_scenario, install_only
+  FROM (
+    SELECT
+      hostname,
+      parent,
+      child,
+      -- The account of the newest row that names a person, and that person: one row's three values.
+      argMax(user_name, (keyed, time))                           AS user_name,
+      argMax(user_key, (keyed, time))                            AS user_key,
+      argMax(user_key_basis, (keyed, time))                      AS user_key_basis,
+      countIf(in_win)                                            AS spawns,
+      minIf(time, in_win)                                        AS first_seen,
+      maxIf(time, in_win)                                        AS last_seen,
+      arrayFilter(x -> x != '', groupUniqArray(run_ev))          AS sim_run_id,
+      arrayFilter(x -> x != '', groupUniqArray(scen_ev))         AS sim_scenario,
+      countIf(in_base)                                           AS base_n,
+      -- Every shell of the pair in the window belongs to an install.
+      (countIf(in_win AND NOT by_install) = 0)                   AS install_only,
+      -- The parent's baseline activity on this host across ALL its children: what makes it
+      -- "established". Grouping is per triple, so this has to reach across the sibling groups.
+      sum(countIf(in_base)) OVER (PARTITION BY hostname, parent)  AS parent_base_n
+    FROM (
+      SELECT
+        hostname,
+        user_name,
+        user_key,
+        user_key_basis,
+        user_key IS NOT NULL AS keyed,
+        time,
+        coalesce(JSONExtractString(raw, 'sim_run_id'), '')   AS run_ev,
+        coalesce(JSONExtractString(raw, 'sim_scenario'), '') AS scen_ev,
+        replaceRegexpOne(lowerUTF8(coalesce(nullIf(parent_process_name, ''), nullIf(JSONExtractString(raw, 'parent_process_name'), ''), nullIf(JSONExtractString(raw, 'ParentImage'), ''), '')), '^.*[\\/]', '') AS parent,
+        lowerUTF8(coalesce(nullIf(process_name, ''), nullIf(JSONExtractString(raw, 'process_name'), ''), '')) AS child,
+        -- The shell list is written against the EXPRESSION, not the `child` alias: it reads `raw`,
+        -- and here `raw` is a column of the table being scanned.
+        (({{ window }})
+         AND lowerUTF8(coalesce(nullIf(process_name, ''), nullIf(JSONExtractString(raw, 'process_name'), ''), ''))
+             IN ('cmd.exe','powershell.exe','pwsh.exe','wscript.exe','cscript.exe',
+                 'mshta.exe','rundll32.exe','regsvr32.exe','bash','sh','dash',
+                 'python','python3','perl','ruby','nc','ncat')) AS in_win,
+        -- An install started it: it and the process that started it both began within ten minutes of an install run.
+        (in_win AND coalesce(e.time BETWEEN i.installed_at AND i.installed_at + INTERVAL 10 MINUTE, 0)) AS by_install,
+        (time >= now() - INTERVAL 90 DAY
+         AND time <  now() - INTERVAL {{ lookback_days }} DAY) AS in_base
+      FROM soc.events_all AS e
+      LEFT JOIN (
+        -- What the same account began on the host within ten minutes of an install run, the run itself included: by its pid, name
+        -- and day, so that a pid used again is another launch, with the latest run before it (ASOF). One text in three hunts.
+        SELECT l.host AS begun_host, l.launch AS begun, max(r.run_at) AS installed_at, argMax(r.run_line, r.run_at) AS install_line
+        FROM (
+          SELECT coalesce(hostname, '') AS host, coalesce(user_name, '') AS account, assumeNotNull(time) AS began_at,
+                 concat(coalesce(process_pid, ''), '|', lowerUTF8(coalesce(process_name, '')), '|', toString(toDate(began_at))) AS launch
+          FROM soc.events_all
+          WHERE tenant_id = '{{ tenant_id }}' AND class_uid = 1007 AND {{ window }} AND coalesce(user_name, '') != '' AND coalesce(process_pid, '') != ''
+        ) AS l
+        ASOF INNER JOIN (
+          SELECT coalesce(hostname, '') AS run_host, coalesce(user_name, '') AS run_account, assumeNotNull(time) AS run_at, coalesce(cmd_line, '') AS run_line
+          FROM soc.events_all
+          WHERE tenant_id = '{{ tenant_id }}' AND class_uid = 1007 AND {{ window }}
+            -- In a lambda, or the offline row model reads the pattern as what this hunt looks for.
+            AND arrayExists(x -> match(x, '^((\\x22[^\\x22]*[/\\\\]|\\S*[/\\\\])?(node|ruby|bash|sh|python[0-9.]*)(\\.exe)?\\x22?(\\s+-\\S+(\\s+[^-\\s]\\S*)?)*?\\s+)?(\\x22[^\\x22]*[/\\\\]|\\S*[/\\\\])?(((npm(-cli\\.js|\\.cmd)?|pnpm(\\.c?js|\\.cmd)?|yarn(-[0-9.]+\\.cjs|\\.js|\\.cmd)?|node-gyp(\\.js)?|pip[0-9.]*(\\.exe)?|gem|cargo|brew(\\.rb|\\.sh)?|dnf|yum)\\x22?(\\s+-\\S+(\\s+[^-\\s]\\S*)?)*?\\s+(install|i|ci|add|update|upgrade|reinstall|rebuild)|apt(-get)?(\\s+--?[^s\\s-]\\S*(\\s+[^-\\s]\\S*)?)*?\\s+(install|reinstall|(full-|dist-)?upgrade)|(npx(-cli\\.js|\\.cmd)?|postinstall\\.rb)\\x22?)(\\s|$)|yarn(-[0-9.]+\\.cjs|\\.js|\\.cmd)?\\x22?(\\s+--?[^\\s\\-vh]\\S*)*$)'), [lowerUTF8(coalesce(cmd_line, ''))])
+        ) AS r ON r.run_host = l.host AND r.run_account = l.account AND l.began_at >= r.run_at
+        WHERE l.began_at <= r.run_at + INTERVAL 10 MINUTE
+        GROUP BY begun_host, begun
+      ) AS i ON i.begun_host = e.hostname AND i.begun = concat(coalesce(e.parent_pid, ''), '|', lowerUTF8(coalesce(e.parent_process_name, '')), '|', coalesce(toString(toDate(e.time)), ''))
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND class_uid = 1007
+        -- Both sides in one scan. The shell filter is NOT here: a parent counts as established by
+        -- any baseline child, so narrowing the scan to shells would erase the evidence that makes
+        -- it established.
+        AND ((time >= now() - INTERVAL 90 DAY
+              AND time <  now() - INTERVAL {{ lookback_days }} DAY)
+             OR ({{ window }}))
+    )
+    WHERE parent != ''
+    GROUP BY hostname, parent, child
+  )
+  WHERE spawns > 0        -- a shell spawn inside the live window
+    AND base_n = 0        -- this parent has never spawned this child before
+    AND parent_base_n > 0 -- but the parent itself ran during the baseline
+severity_expr: "2 if install_only else 5"
+iris:
+  case_title: "First-ever shell spawn — {{ parent }} → {{ child }} on {{ hostname }} ({{ tenant_id }})"
+  classification: "Execution — possible supply-chain activation"

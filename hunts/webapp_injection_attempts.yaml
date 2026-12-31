@@ -1,0 +1,128 @@
+name: webapp_injection_attempts
+title: "Web-application injection attempts (SQLi / XSS / traversal / SSRF to cloud metadata)"
+hypothesis: |
+  HTTP activity carrying injection signatures (SQLi, XSS, path traversal,
+  command injection) against a public app is exploitation of a public-facing
+  service. A src_ip landing many such requests is a targeted actor or scanner.
+
+  A parameter that sends the app to the cloud metadata address is the same act:
+  the app, not the client, may read that address, and what it answers holds the
+  machine's own credentials (SSRF). A parameter that names a loopback address is
+  not read: every native app's sign-in returns to one.
+
+  `answered` (2xx) and `refused` (4xx) are counted apart. An attempt that was
+  refused is an attack without impact; `answered_requests` names those to open
+  first. The tenant's own web scanner is declared in its known environment with
+  this hunt in its scope; the bridge reads it on the alert.
+mitre_tactics:    ["TA0001"]
+mitre_techniques: ["T1190"]
+playbook:         public_service
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    src_ip,
+    hostname,
+    count()   AS attempts,
+    countIf(http_status >= 200 AND http_status < 300) AS answered,
+    countIf(http_status >= 400 AND http_status < 500) AS refused,
+    uniqExact(rule_description) AS distinct_requests,
+    groupUniqArray(20)(rule_description) AS requests,
+    groupUniqArrayIf(20)(rule_description, http_status >= 200 AND http_status < 300) AS answered_requests,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 4002
+    -- Decoded to the end: a proxy or a filter in front may decode once more than the app, so a request is sent encoded
+    -- twice or more. `%25`, the code of the percent sign, is folded however often it repeats, and `%u002e` is the IIS
+    -- form of `%2e`. A `%` that starts no code is written as its own, since the decoder skips what follows one, and the
+    -- second decoding reads a code whose digits were encoded. `%00` is read on the raw text, because decoding turns it
+    -- into the NUL it encodes.
+    AND ( match(lower(decodeURLComponent(decodeURLComponent(replaceRegexpAll(
+            replaceRegexpAll(rule_description, '(?i)%(25)*(u00)?', '%'), '(?i)%([^0-9a-f]|[0-9a-f][^0-9a-f])', '%25\\1')))),
+          '(union(\\s|\\+|\\(|/\\*\\*/|all|distinct)+select|<script|onerror=|/etc/passwd|\\.\\.[/\\\\]+\\.\\.[/\\\\]|xp_cmdshell|sqlmap|/bin/bash)')
+       OR match(rule_description, '%(25)*00')
+          -- The metadata address as the host of a URL inside the request, in each form a resolver takes for 169.254.169.254
+          -- (dotted, 3, 2 or 1 numbers; decimal, hex, octal; inside IPv6), its other addresses (container credentials,
+          -- Alibaba, IPv6) and names, or the path only it serves. `metadata` and `instance-data` are path words too: read
+          -- only right after a scheme or a separator, on port 80. Not the address alone, which a search may ask for,
+          -- nor a request TO it (`GET http://169.254.169.254/`): that is a line of a forward proxy, and a cloud SDK behind it.
+       OR match(lower(decodeURLComponent(decodeURLComponent(replaceRegexpAll(
+            replaceRegexpAll(rule_description, '(?i)%(25)*(u00)?', '%'), '(?i)%([^0-9a-f]|[0-9a-f][^0-9a-f])', '%25\\1')))),
+          '(?s)(^|: )[a-z]+ (([a-z]+://[^/ ]+)?/.*)?([:/\\\\][/\\\\]([^/\\\\\\s]*@)?((\\[[0-9a-f:]*:)?((169|0+251|0x0*a9)\\.((254|0+376|0x0*fe)\\.((169|0+251|0x0*a9)\\.(254|0+376|0x0*fe)|43518|0x0*a9fe|0+124776)|16689662|0x0*fea9fe|0+77524776)|2852039166|0x0*a9fea9fe|0+25177524776|169\\.254\\.170\\.(2|23)|100\\.100\\.100\\.200)([^0-9a-z]|$)|\\[([0-9a-f:]*:a9fe:a9fe|fd00:0*ec2:[0:]*254|fd20:0*ce:[0:]*254)\\]|(metadata(\\.google\\.internal|\\.goog|\\.tencentyun\\.com)|instance-data\\.ec2\\.internal)\\.?([^0-9a-z.-]|$))|[:=?&,("][/\\\\]{2,}([^/\\\\\\s]*@)?(metadata|instance-data)\\.?(:(0*80)?)?([^0-9a-z.:_-]|$)|/latest/meta-data([^0-9a-z._-]|$)|/computemetadata/v1|/metadata/identity/oauth2/token)') )
+  GROUP BY src_ip, hostname
+  HAVING attempts >= 3
+severity_expr: "5 if attempts >= 20 and refused < attempts else 4"
+iris:
+  case_title: "Webapp injection — {{ src_ip }} → {{ hostname }} ({{ tenant_id }})"
+  classification: "Initial access"
+fixtures:
+  positive:
+    why: "a UNION SELECT in a page parameter, three times from one client to one server — the hunt's floor"
+    repeat: 3
+    event:
+      class_uid: 4002
+      src_ip: 203.0.113.77
+      hostname: shop01
+      http_method: GET
+      url_path: /products.aspx
+      rule_description: 'GET /products.aspx?id=1+union+select+null,username,password+from+users-- -> 500'
+  also:
+    - why: "an image proxy told to fetch the cloud metadata service, the address written as one number"
+      event:
+        class_uid: 4002
+        src_ip: 203.0.113.77
+        hostname: shop01
+        rule_description: 'GET /image?url=http://2852039166/latest/user-data&w=64'
+    - why: "a climb out of the web root with Windows separators"
+      event:
+        class_uid: 4002
+        src_ip: 203.0.113.77
+        hostname: shop01
+        rule_description: 'GET /download?file=..\..\web.config'
+  negative:
+    - why: "a search for the words: `select` and `union` in a query string, not the injection's grammar"
+      event:
+        class_uid: 4002
+        src_ip: 198.51.100.20
+        hostname: shop01
+        rule_description: 'GET /search.aspx?q=how+to+select+a+trade+union -> 200'
+    - why: "a parameter that points to the site's own domain, on a path that says metadata"
+      event:
+        class_uid: 4002
+        src_ip: 198.51.100.20
+        hostname: shop01
+        rule_description: 'GET /image?url=https://www.example.com/metadata/logo.png&w=64'
+    - why: "a path joined with one slash too many: what follows is a word of the path, not a host"
+      event:
+        class_uid: 4002
+        src_ip: 198.51.100.20
+        hostname: shop01
+        rule_description: 'GET /api//metadata?v=1'
+    - why: "a page whose query holds an encoded slash, encoded twice by the app that built the link"
+      event:
+        class_uid: 4002
+        src_ip: 198.51.100.20
+        hostname: shop01
+        rule_description: 'GET /login?next=%252Fhome%252Fitems'
+    - why: "a native app's sign-in returning to its own loopback listener"
+      event:
+        class_uid: 4002
+        src_ip: 198.51.100.20
+        hostname: shop01
+        rule_description: 'GET /authorize?redirect_uri=http://127.0.0.1:53211/&state=1'
+    - why: "a cloud SDK that asks its own metadata service through a forward proxy: the address is the target, not a parameter"
+      event:
+        class_uid: 4002
+        src_ip: 10.0.20.17
+        hostname: proxy01
+        rule_description: 'GET http://169.254.169.254/latest/meta-data/'
+    - why: "the attack text on a record that is not an HTTP request: an agent's own lake query quoting it"
+      event:
+        class_uid: 6003
+        user_name: vera
+        rule_description: "SELECT count() FROM events WHERE rule_description ILIKE '%union+select%'"

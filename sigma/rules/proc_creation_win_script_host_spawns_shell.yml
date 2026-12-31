@@ -1,0 +1,87 @@
+title: Script Host Started a Shell, or an Office Program Started a Loader
+id: 4eec3f55-4a5e-4915-894c-7e15c9423729
+status: test
+description: |
+  The pairs that both an attacker and ordinary work produce: a script host (mshta, wscript,
+  cscript) starting a shell, another script host or a download tool, as a logon script does and as
+  a dropped script does; and an Office program or PDF reader starting rundll32 or python, as a
+  print or open-with handler and a spreadsheet add-in do and as a macro loading a DLL does; or
+  starting wmic, schtasks or msiexec, as opening an installer from a mail does and as a macro that
+  launches through WMI or leaves a scheduled task does. One
+  such event does not tell them apart, so this rule adds to the entity's score and raises no alert
+  by itself. The pairs that are outside the parent's role altogether are raised at once by
+  `proc_creation_win_office_spawns_shell.yml`.
+author: Aletheia SOC
+date: 2026-12-29
+tags:
+  - attack.execution
+  - attack.t1059
+  - attack.t1218
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_host_parent:
+    ParentImage|endswith:
+      - '\mshta.exe'
+      - '\wscript.exe'
+      - '\cscript.exe'
+  selection_any_child:
+    - Image|endswith:
+        - '\cmd.exe'
+        - '\powershell.exe'
+        - '\pwsh.exe'
+        - '\wscript.exe'
+        - '\cscript.exe'
+        - '\mshta.exe'
+        - '\regsvr32.exe'
+        - '\certutil.exe'
+        - '\bitsadmin.exe'
+        - '\curl.exe'
+        - '\msdt.exe'
+        - '\rundll32.exe'
+        - '\python.exe'
+    - OriginalFileName:
+        - 'Cmd.Exe'
+        - 'PowerShell.EXE'
+        - 'pwsh.dll'
+        - 'wscript.exe'
+        - 'cscript.exe'
+        - 'MSHTA.EXE'
+        - 'REGSVR32.EXE'
+        - 'CertUtil.exe'
+        - 'bitsadmin.exe'
+        - 'curl.exe'
+        - 'msdt.exe'
+        - 'RUNDLL32.EXE'
+        - 'python.exe'
+  selection_office_parent:
+    ParentImage|endswith:
+      - '\winword.exe'
+      - '\excel.exe'
+      - '\powerpnt.exe'
+      - '\outlook.exe'
+      - '\onenote.exe'
+      - '\msaccess.exe'
+      - '\mspub.exe'
+      - '\visio.exe'
+      - '\eqnedt32.exe'
+      - '\acrord32.exe'
+      - '\acrobat.exe'
+  selection_loader_child:
+    - Image|endswith:
+        - '\rundll32.exe'
+        - '\python.exe'
+        - '\wmic.exe'
+        - '\schtasks.exe'
+        - '\msiexec.exe'
+    - OriginalFileName:
+        - 'RUNDLL32.EXE'
+        - 'python.exe'
+        - 'wmic.exe'
+        - 'schtasks.exe'
+        - 'msiexec.exe'
+  condition: (selection_host_parent and selection_any_child) or (selection_office_parent and selection_loader_child)
+falsepositives:
+  - Logon and administration scripts; print and open-with handlers; spreadsheet add-ins that run python; an installer opened from a mail.
+level: high

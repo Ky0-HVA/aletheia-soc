@@ -1,0 +1,55 @@
+name: ai_agent_verdict_rate_shift
+title: "AI agent's verdict mix departed from its own baseline (suppressed or inflated escalations)"
+hypothesis: |
+  One of the platform's own agents is deciding differently than it has historically
+  decided, measured against ITSELF rather than a fixed threshold. Two directions, both
+  worth a look:
+
+    * ESCALATE share COLLAPSES — the agent is now calling real detections false
+      positives. A prompt-injected or degraded agent that returns FP for everything is
+      indistinguishable from a quiet estate, and it silently disables the whole triage
+      tier.
+    * ESCALATE share SPIKES — the reasoning lane is failing into the safety floor (an
+      unparseable LLM reply escalates by design), so analysts drown while the real
+      cause is a broken model lane, not an attack wave.
+
+  Baseline-relative by construction: the last 24h of an agent's verdicts against its
+  previous 7 days, with volume floors so a quiet day cannot trip it.
+mitre_tactics:    ["TA0005"]
+mitre_techniques: ["T1562"]
+playbook:         ai_agent
+schedule:         "23 */6 * * *"
+tenants:          ["sys"]
+lookback_days:    8
+sql: |
+  WITH v AS (
+    SELECT
+      user_name                                  AS agent,
+      time,
+      upper(JSONExtractString(raw, 'verdict'))    AS verdict
+    FROM soc.events_all
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND {{ window }}
+      AND rule_id = 'audit-llm-verdict'
+      AND user_name != ''
+  )
+  SELECT
+    agent,
+    countIf(time >  now() - INTERVAL 1 DAY)                                        AS recent_verdicts,
+    countIf(time <= now() - INTERVAL 1 DAY)                                        AS baseline_verdicts,
+    round(100.0 * countIf(verdict = 'ESCALATE' AND time >  now() - INTERVAL 1 DAY)
+          / nullIf(countIf(time >  now() - INTERVAL 1 DAY), 0), 1)                 AS recent_escalate_pct,
+    round(100.0 * countIf(verdict = 'ESCALATE' AND time <= now() - INTERVAL 1 DAY)
+          / nullIf(countIf(time <= now() - INTERVAL 1 DAY), 0), 1)                 AS baseline_escalate_pct,
+    round(recent_escalate_pct - baseline_escalate_pct, 1)                          AS shift_pct_points,
+    min(time)                                                                      AS first_seen,
+    max(time)                                                                      AS last_seen
+  FROM v
+  GROUP BY agent
+  HAVING recent_verdicts   >= 20
+     AND baseline_verdicts >= 50
+     AND abs(shift_pct_points) >= 25
+severity_expr: "4 if (shift_pct_points >= 40 or shift_pct_points <= -40) else 3"
+iris:
+  case_title: "AI agent {{ agent }} — verdict mix shifted {{ shift_pct_points }} points vs its own baseline (sys)"
+  classification: "Platform self-monitoring — anomalous agent activity"

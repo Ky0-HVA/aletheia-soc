@@ -1,0 +1,64 @@
+name: ransomware_anti_recovery
+title: "Ransomware anti-recovery — shadow copies / backups / boot recovery destroyed"
+hypothesis: |
+  Volume shadow copies, backups or the Windows boot-recovery configuration were
+  deleted or disabled. This is the step ransomware runs in the seconds BEFORE it
+  encrypts, so the victim cannot roll back — `vssadmin delete shadows`,
+  `wmic shadowcopy delete`, `wbadmin delete catalog`, `bcdedit /set recoveryenabled no`.
+  These commands are almost never legitimate on a production host, so a single
+  match is a high-confidence "encryption is imminent — isolate now" signal, not a
+  hunt for a pattern. Matched on `cmd_line`, argument-order tolerant.
+mitre_tactics:    ["TA0040"]
+mitre_techniques: ["T1490", "T1489"]
+playbook:         endpoint
+schedule:         "*/15 * * * *"
+lookback_days:    7
+tenants:          ["all"]
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time)                          AS actor,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    arrayDistinct(groupArray(lowerUTF8(coalesce(nullIf(JSONExtractString(raw, 'process_name'), ''), ''))))          AS binaries,
+    any(rule_description)                             AS example_command,
+    count()                                          AS destructive_ops,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 1007
+    AND ( match(lower(coalesce(rule_description, '')), 'vssadmin.{0,20}delete.{0,20}shadow')
+       OR match(lower(coalesce(rule_description, '')), 'vssadmin.{0,20}resize.{0,30}shadowstorage')
+       OR match(lower(coalesce(rule_description, '')), 'wmic.{0,20}shadowcopy.{0,20}delete')
+       OR match(lower(coalesce(rule_description, '')), 'shadowcopy.{0,20}(delete|remove-wmiobject)')
+       OR match(lower(coalesce(rule_description, '')), 'wbadmin.{0,20}delete.{0,20}(catalog|backup|systemstatebackup)')
+       OR match(lower(coalesce(rule_description, '')), 'bcdedit.{0,60}recoveryenabled.{0,5}no')
+       OR match(lower(coalesce(rule_description, '')), 'bcdedit.{0,60}bootstatuspolicy.{0,20}ignoreallfailures') )
+  GROUP BY hostname, user_key, ifNull(user_key, user_name)
+  HAVING destructive_ops >= 1
+severity_expr: "5"
+iris:
+  case_title: "Ransomware anti-recovery on {{ hostname }} — ISOLATE NOW ({{ tenant_id }})"
+  classification: "Impact — inhibit system recovery (pre-encryption)"
+fixtures:
+  positive:
+    why: "shadow copies deleted — the step immediately before encryption"
+    event:
+      process_name: vssadmin.exe
+      rule_description: "vssadmin.exe delete shadows /all /quiet"
+  negative:
+    - why: "listing shadow copies is what a backup check does"
+      event:
+        process_name: vssadmin.exe
+        rule_description: "vssadmin.exe list shadows"
+    - why: "reading the boot configuration is not disabling recovery"
+      event:
+        process_name: bcdedit.exe
+        rule_description: "bcdedit.exe /enum"
+    - why: "wbadmin reporting status, not deleting a catalog"
+      event:
+        process_name: wbadmin.exe
+        rule_description: "wbadmin.exe get status"

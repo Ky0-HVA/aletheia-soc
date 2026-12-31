@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata: { name: flink-jobmanager, namespace: aletheia }
+spec:
+  selector: { app: flink, component: jobmanager }
+  ports:
+  - { name: rpc,  port: 6123, targetPort: 6123 }
+  - { name: blob, port: 6124, targetPort: 6124 }
+  - { name: ui,   port: 8081, targetPort: 8081 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: flink-taskmanager, namespace: aletheia }
+spec:
+  clusterIP: None
+  selector: { app: flink, component: taskmanager }
+  ports:
+  - { name: data, port: 6121, targetPort: 6121 }
+  - { name: rpc,  port: 6122, targetPort: 6122 }

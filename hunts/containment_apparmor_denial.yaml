@@ -1,0 +1,65 @@
+name: containment_apparmor_denial
+title: "Host AppArmor MAC denial or hypervisor isolation zone drop"
+hypothesis: |
+  A confined hypervisor workload or isolated guest triggered an AppArmor Mandatory Access
+  Control denial (`apparmor-denied`) or a host nftables zone drop (`nftables-zone-drop`).
+  Even though the boundary blocked the attempt, repeated denials or cross-zone drop
+  prefixes signal a workload probing outside its sandbox or network isolation tier. Reads
+  `rule_id`, `outcome`, `hostname`, `process_name`, `file_path`, `src_ip`, `dst_ip`, and `dst_port`.
+mitre_tactics:    ["TA0004"]
+mitre_techniques: ["T1611"]
+playbook:         endpoint
+schedule:         "*/15 * * * *"
+lookback_days:    1
+tenants:          ["all"]
+sql: |
+  SELECT
+    hostname,
+    rule_id,
+    any(process_name)                                          AS process_name,
+    any(file_path)                                             AS file_path,
+    any(src_ip)                                                AS src_ip,
+    any(dst_ip)                                                AS dst_ip,
+    any(dst_port)                                              AS dst_port,
+    any(cmd_line)                                              AS cmd_line,
+    count()                                                    AS hits,
+    {{ provenance }},
+    min(time)                                                  AS first_seen,
+    max(time)                                                  AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id IN ('apparmor-denied', 'nftables-zone-drop')
+    AND outcome = 'blocked'
+    AND coalesce(hostname, '') != ''
+  GROUP BY hostname, rule_id
+  HAVING hits >= 1
+severity_expr: "4 if hits >= 10 else 3"
+iris:
+  case_title: "Host containment block ({{ rule_id }}) on {{ hostname }} ({{ tenant_id }})"
+  classification: "Privilege Escalation — confinement or isolation boundary denial"
+fixtures:
+  positive:
+    why: "host kernel or auditd reported a blocked AppArmor denial on kvm-host-01"
+    event:
+      class_uid: 1007
+      hostname: "kvm-host-01"
+      rule_id: "apparmor-denied"
+      outcome: "blocked"
+      process_name: "qemu-system-x86"
+      file_path: "/etc/shadow"
+  negative:
+    - why: "routine Linux audit execve success is neither a denial nor blocked"
+      event:
+        class_uid: 1007
+        hostname: "kvm-host-01"
+        rule_id: "execve"
+        outcome: "success"
+        process_name: "virsh"
+    - why: "ordinary sshd authentication failure does not match containment denial rules"
+      event:
+        class_uid: 3002
+        hostname: "kvm-host-01"
+        rule_id: "auth-fail-linux"
+        outcome: "failure"
+        src_ip: "198.51.100.40"

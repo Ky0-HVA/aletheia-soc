@@ -1,0 +1,336 @@
+category: public_service
+description: >-
+  An exposed service was attacked. Written by ROLE in the chain, not by product: the same twelve
+  questions answer SharePoint, Confluence, Exchange, Citrix, Fortinet, Jenkins, Tomcat or a bespoke
+  app, because what changes between them is the CVE and the process name, not the shape of what
+  follows. Each phase names the log that answers it, so a phase with no evidence is either a stage
+  that did not happen or a source that is not collected — and those are different findings.
+investigation_phases:
+  - id: 1
+    name: "Exposure + entry point"
+    todo: >-
+      Which service, version and endpoint was hit, and is it reachable from outside? Read the
+      requests BEFORE the successful one: a 4xx/404 burst then one 200/500 with an anomalous body
+      size is exploitation after enumeration. Distinguish the traps of a deception sensor
+      from real production servers: NEVER promote or isolate a decoy sensor as an internal host.
+      LOGS: web/reverse-proxy access log (url_path, http_method, http_user_agent, src_ip; the status
+      and size only in its raw line), WAF, load-balancer, or deception-trap JSON (`session_id`, JA4).
+      Pin the exact request that worked and its timestamp — every later phase is bounded by it.
+    checks: ["public_service.exposure", "public_service.service_requests", "public_service.source_requests", "public_service.injection_requests", "public_service.scanner_agents", "public_service.waf_verdicts"]
+    evidence: "Access log url_path/method/UA/src_ip + raw status/response bytes, WAF verdicts, exposure posture, and trap vs production overlap (checking companion baselines `web_attack.worker_children_baseline` & `web_attack.webroot_writer_history` when execution/writes trigger)."
+    if_found: "Lock the exposed real service host, external source IP(s), exploited endpoint/timestamp, and any bypassed WAF or live overlap with a deception trap into scope (open `web_attack`)."
+    if_empty: "If probing touched ONLY decoy traps (`0` live production hits) or produced 4xx noise with healthy WAF/EDR, keep internal production hosts out of isolation scope."
+  - id: 2
+    name: "Execution proof — did code actually run"
+    todo: >-
+      Exploit attempt and exploit SUCCESS are different findings. The proof is a child process under
+      the service worker: w3wp.exe / httpd / nginx / java / tomcat / php-fpm / node spawning
+      cmd.exe, powershell.exe, sh, bash, python. LOGS: Sysmon EID 1 or EDR process events —
+      parent_process_name + process_name + cmd_line. Absent EDR, fall back to the app's own error
+      log and any interpreter log.
+    checks: ["web_attack.worker_children", "endpoint.socket_shell_line", "public_service.application_errors"]
+    evidence: "Process creation under w3wp/httpd/nginx/java/php-fpm/node, app stack traces/deserialization errors, and EID 1/4688 lines."
+    if_found: "Confirm exploit SUCCESS; open `web_attack` branch, isolate server pending capture, and force full host Phases 3-12."
+    if_empty: "If EDR + app error logs are present (non-BLIND) with 0 child shells/errors matching exploit timing, treat as failed attempt; if EDR missing, state `BLIND`."
+  - id: 3
+    name: "Payload on disk — webshell or dropped tool"
+    todo: >-
+      New or modified file under the web root, upload dir, or the platform's plugin path
+      (LAYOUTS/_vti_bin for SharePoint, webapps for Tomcat, plugins for Jenkins). LOGS: FIM,
+      Sysmon EID 11 FileCreate, EDR file-write, and the endpoint AV/EDR alert for a shell signature.
+      IMPORTANT: an in-memory or module webshell (IIS module, Tomcat valve, servlet filter, .NET
+      HttpModule) writes NO file — no file event does not clear Execution proof. If Execution proof shows execution
+      and Payload on disk is empty, suspect a fileless shell and say so.
+    checks: ["web_attack.webroot_writes"]
+    evidence: "FIM / Sysmon EID 11 / EDR writes under webroot/upload/plugin paths, hashes, and AV/EDR webshell detections."
+    if_found: "Add dropped file path/hash to IOC scope and quarantine/image disk prior to patching."
+    if_empty: "If Phase 2 showed code execution while webroot writes = 0, flag suspected fileless/module webshell in memory rather than clearing host."
+  - id: 4
+    name: "Attacker orientation — what they looked at first"
+    todo: >-
+      Immediately after a foothold the operator orients: whoami, id, hostname, systeminfo, ipconfig
+      /ifconfig, netstat/ss, arp -a, tasklist/ps, net user, net localgroup, route print, and a check
+      for what is ALREADY there — existing webshells, RMM agents or admin remote tools, left by an
+      administrator or by an earlier intruder. LOGS: process cmd_line, shell history (.bash_history,
+      PowerShell ScriptBlock EID 4104). This burst is the strongest single confirmation that a human
+      is on the box rather than a scanner.
+    checks: ["web_attack.worker_children"]
+    evidence: "Sequential recon commands (`whoami`, `ipconfig`, `net user`) under web worker or interactive shell history."
+    if_found: "Confirm interactive human operator on the host; assume post-exploitation and sweep Phases 5-12 urgently."
+    if_empty: "If 0 orientation commands followed the request (EDR/ScriptBlock logs healthy), damage may be automated/one-shot rather than hands-on."
+  - id: 5
+    name: "Privilege escalation"
+    todo: >-
+      The web/DB service account is not the end state. WINDOWS: IIS APPPOOL\* and NT SERVICE\* hold
+      SeImpersonatePrivilege by default, so the Potato family (Juicy/Rogue/God/Print) converts a
+      service account to SYSTEM with no exploit — look for a token-impersonation alert, an odd named
+      pipe, or a SYSTEM process whose parent is the service. LINUX: sudo abuse, SUID binaries, a
+      writable service unit, container escape. LOGS: process ancestry, EID 4672/4673, EID 4688 with
+      an elevated token, auditd execve.
+    checks: ["web_attack.worker_children", "identity.accounts_from_source"]
+    evidence: "EID 4672/4688 elevated tokens, SYSTEM/root child ancestry, SeImpersonate/Potato artifacts, or sudo/SUID logs."
+    if_found: "Scope server for mandatory FULL REBUILD (do not clean in place once SYSTEM/root was reached) and inspect LSASS/OS credential stores."
+    if_empty: "If execution stayed under unprivileged service user (audit/EDR healthy), note service-account privilege ceiling."
+  - id: 6
+    name: "Credential access"
+    todo: >-
+      What did they take that outlives this box? LSASS access or dump (EID 4656/procdump/comsvcs),
+      SAM+SYSTEM hive copy, ntds.dit, KeePass/browser stores, SSH private keys, and — the one people
+      miss — CONFIGURATION SECRETS: web.config, appsettings.json, .env, connection strings, and any
+      framework signing/machine key. A stolen signing key (the ToolShell CVE-2025-53770 pattern)
+      survives patching, so a patched server can be re-entered on a valid forged request. LOGS:
+      file-read/copy on those paths, process access to lsass, credential-dumping EDR alerts.
+    checks: ["identity.accounts_from_source", "web_attack.worker_children"]
+    evidence: "Access to `web.config`/`.env`/appsettings/machineKey/LSASS/SAM/SSH keys, or EID 4656/Sysmon EID 10."
+    if_found: "Expand scope to secret rotation (DB strings, API tokens, framework signing/machine keys) and open `credential_access` branch."
+    if_empty: "If file-read/LSASS telemetry is missing, explicitly caution owner that config secrets and machine keys cannot be verified untouched."
+  - id: 7
+    name: "Account creation + manipulation"
+    todo: >-
+      A legitimate-looking account is the cheapest persistence there is. New local or domain user,
+      addition to Administrators / Domain Admins / sudo, a new SSH authorized_keys entry, a new
+      database login, an added service principal or API token. LOGS: EID 4720 (create), 4732/4728
+      (added to group), 4724 (password reset), 4625 burst before it (the brute force that preceded
+      it), /etc/passwd + /etc/shadow writes, DB audit log for CREATE LOGIN / ALTER SERVER ROLE.
+    checks: ["identity.accounts_from_source", "public_service.appliance_admin"]
+    evidence: "New local/domain/DB/appliance accounts, group additions, SSH authorized_keys writes, and preceding 4625 failures."
+    if_found: "Add every created/modified account and appliance admin login to the case scope; `web_attack` opens `persistence` on an account or key planted on the server."
+    if_empty: "If AD/host/DB account-change logs are healthy and 0 changes occurred, no backdoor account was created."
+  - id: 8
+    name: "Persistence — the way back in"
+    todo: >-
+      Enumerate every mechanism, not just the first found; operators plant several. RMM/remote tools
+      installed as if legitimate (AnyDesk, Atera, ScreenConnect, TeamViewer, RustDesk, ngrok) —
+      these look like IT and are the single most common backdoor in real incidents; scheduled task
+      or cron; new service or systemd unit; Run/RunOnce key; WMI event subscription; IIS module or
+      Tomcat valve; startup folder. LOGS: EID 4697 (service install), 4698 (scheduled task), Sysmon
+      EID 12/13 (registry), 19-21 (WMI), software-install events, and outbound to the RMM vendor's
+      own domains.
+    checks: ["web_attack.webroot_writes", "network.fan_out"]
+    evidence: "RMM installs/outbound traffic, scheduled tasks/cron, services/systemd, WMI subscriptions, and IIS modules/filters."
+    if_found: "`web_attack` opens `persistence` and `remote_access` on what it finds on the server; require full rebuild if SYSTEM/root + multi-persistence planted."
+    if_empty: "If persistence audit checks all ran healthy with 0 entries (and no fileless module suspected), persistence is clear."
+  - id: 9
+    name: "Adjacent component abuse — the reason the web box mattered"
+    todo: >-
+      A web server is rarely the objective; it is the door to what it can reach. DATABASE: brute
+      force of a privileged login (sa, root, postgres) then OS command execution through it —
+      xp_cmdshell / sp_configure / OLE Automation / CLR assembly / linked servers on MSSQL, COPY
+      FROM PROGRAM on Postgres, UDF on MySQL. Also: directory (LDAP bind, DCSync), hypervisor, file
+      share, secrets vault, CI runner. LOGS: DB auth failures then a success on the SAME login,
+      DB audit for configuration change, and process events showing the DB service spawning a
+      shell — that pairing IS the finding.
+    checks: ["network.fan_out", "public_service.application_errors"]
+    evidence: "Connections from web box to DB/AD/vault/CI, DB auth failure->success pairs, and DB service child shells."
+    if_found: "Expand incident scope immediately into connected DB servers, AD controllers, CI runners, and secrets vaults."
+    if_empty: "If adjacent network/DB audit shows 0 abnormal access or config edits (sources present), blast radius stayed on web host."
+  - id: 10
+    name: "Collection, staging + exfiltration"
+    todo: >-
+      What left, and how much. Database dump or backup file created, archive built (7z, rar, zip,
+      tar) in temp/public paths, files copied to one staging directory, then transfer: upload to
+      cloud storage or a paste/file service, DNS tunnelling, or a slow beacon. LOGS: process cmd_line
+      for archivers and DB export tools, file-create for the archive, and connections from this host
+      to destinations new for it (dst_ip, dns_query). No store here holds byte counts: volume is
+      only what a vendor's raw line states.
+    checks: ["network.fan_out", "web_attack.worker_children"]
+    evidence: "Archive/dump command lines and file creations, outbound transfers to cloud storage/paste/new external IPs, and DNS queries."
+    if_found: "`web_attack` opens `data_exfiltration` when data was staged on the server; preserve staged archives/logs, and assess regulatory/customer breach notification."
+    if_empty: "If 0 staging commands/files and 0 new external transfers exist (sensors healthy), exfiltration is not established."
+  - id: 11
+    name: "Discovery + lateral movement"
+    todo: >-
+      How they mapped the estate and what they reached. Tools DOWNLOADED (nmap, tcpdump, masscan,
+      PsExec, Impacket, netcat, Rubeus, SharpHound) or LIVING OFF THE LAND (net view, net group
+      /domain, nltest, arp, ping sweep, Test-NetConnection, wmic, dsquery) — infer the targets they
+      inferred: AD, jump host, syslog/SIEM collector, backup server, hypervisor. Then the movement
+      itself: SMB/WinRM/RDP/SSH out of a web tier that has no business initiating it. LOGS: process
+      cmd_line, EID 4648/4624 type 3 and 10, network flow from this host to internal ranges,
+      download via certutil/bitsadmin/curl/wget/Invoke-WebRequest.
+    checks: ["network.fan_out", "web_attack.worker_children", "identity.accounts_from_source"]
+    evidence: "Internal port scans/SMB/WinRM/RDP/SSH flows out of web DMZ, downloaded offensive tools, and type 3/10 logons."
+    if_found: "Open `discovery_scan` on a port sweep (`web_attack` opens `lateral_movement` on new internal peers) and include every internal host reached from the DMZ tier."
+    if_empty: "If web host initiated 0 internal admin-port flows (NetFlow/firewall healthy), lateral containment held at the DMZ."
+  - id: 12
+    name: "Defence evasion, anti-forensics + synthesis"
+    todo: >-
+      What they did to make this investigation harder: event log cleared (EID 1102 / 104), AV or
+      AMSI disabled, Defender exclusion added, webshell deleted after use, timestamps altered, shadow
+      copies deleted (vssadmin/wbadmin — also the ransomware precursor). THEN synthesise: verdict,
+      ATT&CK, IOCs, timeline. State per phase whether it is EMPTY because the stage did not happen or
+      because the log source is not collected — a blind spot recorded as an absence is how a real
+      intrusion gets closed as a false positive.
+    checks: ["public_service.exposure", "web_attack.worker_children", "web_attack.webroot_writes", "network.fan_out"]
+    evidence: "Log clear events (EID 1102/104), AV/EDR disablement, `vssadmin`/shadow-copy deletes (`ransomware` warning), and per-phase BLIND audit."
+    if_found: "Escalate urgently if defense/recovery tampering occurred (`web_attack` opens `ransomware` on it); execute rebuild over in-place cleanup."
+    if_empty: "Only declare clean/attempt-only when Exposure + Execution + Network egress + Host EDR telemetry were all verified non-BLIND."
+response_tasks:
+  - id: preserve-public_service-evidence
+    action: "capture forensic disk/memory snapshot, web/WAF/proxy access logs, webroot diff, and config files before isolating or patching the host"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation of service filesystem, memory, and request logs"
+    auto_execute: false
+  - id: contain-isolate-block-revoke
+    action: "isolate the host, block the source, revoke the sessions and keys taken in Credential access"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: service
+    service_impact: "the public service is offline while the host is isolated"
+    precautions:
+      - "Arrange a maintenance page or failover before isolating a public service"
+      - "Capture the webroot and the service's logs first"
+    auto_execute: false
+  - id: notify-public_service-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify service/application owners, NetOps/WAF, DB/IAM owners (for key rotation), and leadership if public service downtime or data breach occurred"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "coordination notice only; aligns failover, machine-key rotation, and external advisory if needed"
+    precautions:
+      - "Confirm downstream secrets/keys requiring rotation before cutting public failover traffic"
+    auto_execute: false
+  - id: eradicate-patch-remove-rotate
+    action: "patch the entry point, remove every persistence found in Persistence, ROTATE the signing/machine keys and every credential named in Credential access"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: service
+    service_impact: "rotating the machine key signs every user out and invalidates every token it issued"
+    precautions:
+      - "Schedule the rotation with the service owner"
+      - "Patch a snapshot first"
+    auto_execute: false
+  - id: verify-public_service-clean-state
+    action: "verify 0 child shells, 0 unauthorized modules/webshells/RMM tools, rotated machine/signing/DB keys, and clean WAF/EDR status over 24h"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only verification across exposed service and downstream DB/AD"
+    auto_execute: false
+  - id: recover-rebuild-known-good
+    action: "rebuild from known-good rather than clean in place if Privilege escalation reached SYSTEM/root"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: service
+    service_impact: "the service runs from a rebuilt host"
+    precautions:
+      - "Keep a disk image of the compromised host before rebuilding"
+    auto_execute: false
+  - id: lessons-close-exposure
+    action: "close the exposure and the visibility gap the synthesis phase named, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: service
+    service_impact: "closing an exposure can cut a legitimate integration"
+    precautions:
+      - "Confirm who reaches the service from outside before closing it"
+    auto_execute: false
+checklist:
+  - "Separate the exploit ATTEMPT from the exploit SUCCESS — a 200 with an anomalous body, or a child process under the web worker, is success; a 4xx burst alone is noise"
+  - "A patched server is not a recovered server: if a signing key, machine key or credential was taken, patching alone leaves the way back in"
+  - "No file-write event does NOT clear a webshell — module and in-memory shells never touch disk"
+  - "The web service account spawning a shell, and the DATABASE service account spawning a shell, are the same finding at two depths — both are execution through a service that should never do it"
+  - "An RMM tool (AnyDesk/Atera/ScreenConnect/TeamViewer) on a server is a backdoor until IT names it as theirs — it is the most common persistence in real incidents and the one that looks most legitimate"
+  - "Auth FAILURES followed by a SUCCESS or an account creation on the same principal is a brute force that worked — do not read the failures alone"
+  - "If every phase from Attacker orientation to Discovery + lateral movement is empty while Execution proof shows execution, the finding is a VISIBILITY GAP, not a clean host"
+  - "Rebuild vs clean is decided by Privilege escalation: once SYSTEM or root was reached, nothing on the host can be trusted"
+decision_logic: |
+  IF web_attack.worker_children or web_attack.webroot_writes confirms code execution/webshell OR privilege escalation / adjacent DB shell / appliance_admin compromise occurred:
+    VERDICT = CONFIRMED_EXPLOITATION_OR_WEBSHELL · isolate host, capture disk, rotate config/machine keys, open web_attack / lateral_movement
+  ELSE IF public_service.waf_verdicts / scanner_agents / 4xx probe burst shows blocked attempts with 0 anomalous 200/500 responses, 0 worker_children, and healthy EDR/error logs:
+    VERDICT = BENIGN_SCANNER_NOISE_BLOCKED
+  ELSE IF worker_children or application_errors or host EDR is UNMEASURED despite anomalous 200/500 responses:
+    VERDICT = HOLD_FOR_REVIEW · collect local process/webroot audit directly from host before clearing
+  ELSE:
+    VERDICT = NEEDS_HUNT · inspect config secrets, memory modules, and adjacent DB logs
+expected_outcomes:
+  benign:
+    - "Automated internet vulnerability scanning returning HTTP 400/403/404 or blocked by WAF with 0 web-worker children and 0 webroot writes"
+    - "Scheduled authorized penetration test or health-check crawler matching change window and scanner allowlist"
+  malicious:
+    - "Exploit payload returning HTTP 200/500 followed by `w3wp`/`httpd`/`nginx`/`java` spawning shell commands, webshell write, or fileless IIS/Tomcat module"
+    - "Successful appliance admin session (`appliance_admin`), config secret (`web.config`/`.env`) read, or DMZ fan-out toward DB/AD"
+  ambiguous_needs_context:
+    - "200/500 HTTP spike or application error trace (`application_errors`) on an un-monitored host where EDR is offline or absent"
+common_mistakes:
+  - "Treating a 4xx automated SQLi/RCE scanner probe identically to an exploitation chain that yielded worker child processes"
+  - "Promoting or isolating a deception trap sensor hostname as a compromised corporate asset instead of tracking real-surface overlap"
+  - "Patching the CVE and deleting an obvious `.aspx`/`.jsp` webshell while forgetting to rotate stolen `machineKey` / JWT secrets / `.env` DB passwords"
+  - "Cleaning a web server in place after Potato / `SeImpersonate` SYSTEM or root privilege escalation — rebuild from known-good"
+  - "Assuming 0 webroot file writes means no webshell when an in-memory IIS module / Tomcat filter is active"
+escalate_if:
+  - "Web worker process (`w3wp`, `nginx`, `httpd`, `java`, `tomcat`, `php-fpm`, `node`) spawned any shell or interpreter"
+  - "Privilege escalation reached SYSTEM/root, or RMM/persistence/webshell appeared on an external-facing node"
+  - "Host initiated internal lateral movement (`fan_out`) or credential/DB secret access"
+time_budget:
+  total_minutes: 50
+  per_check:
+    public_service.exposure: 5
+    public_service.service_requests: 6
+    web_attack.worker_children: 8
+    web_attack.webroot_writes: 7
+    public_service.application_errors: 6
+    identity.accounts_from_source: 6
+    network.fan_out: 6
+    public_service.appliance_admin: 6
+tora_hints:
+  - "Did the request (or scanner recon burst) that preceded the alert actually succeed — check http_user_agent, probed url_path routes, WAF verdicts, and HTTP status/response code and size versus this endpoint's normal in the access log's raw line?"
+  - "What process is the CHILD of the web worker (w3wp/httpd/nginx/java/tomcat/php-fpm) on this host, in the hour around the alert?"
+  - "Any new file under the web root, upload path or plugin directory on this host since the alert?"
+  - "Any RMM or remote-access tool installed, or outbound to an RMM vendor domain, from this host in the last 7 days?"
+  - "Authentication failures followed by a success or a new account on the same principal — on the host AND on the database it reaches"
+  - "Did this host initiate SMB, WinRM, RDP or SSH to any internal address it has never talked to before?"
+  - "Was any event log cleared, AV exclusion added, or shadow copy deleted on this host after the alert?"
+scope:
+  pivot: src_ip
+checks:
+  - public_service.exposure
+  - public_service.service_requests
+  - public_service.source_requests
+  - public_service.injection_requests
+  - public_service.scanner_agents
+  - public_service.waf_verdicts
+  - web_attack.worker_children
+  - endpoint.socket_shell_line
+  - web_attack.webroot_writes
+  - identity.accounts_from_source
+  - network.fan_out
+  - public_service.appliance_admin
+  - public_service.application_errors
+branches:
+  - when: {check: web_attack.worker_children, fact: shells, above: 0}
+    open: web_attack
+    why: "A shell or a living-off-the-land binary ran under the web worker: the exploit ran code."
+  - when: {check: web_attack.webroot_writes, fact: files, above: 0}
+    open: web_attack
+    why: "A server page was written under the web root: a webshell until the deployment names it."
+  - when: {check: public_service.injection_requests, fact: answered, above: 0}
+    open: web_attack
+    why: "An attack request was answered with a 200 or a 500: whether code ran is the host's to say."
+  - when: {check: identity.accounts_from_source, fact: accounts_failed, above: 1, strong: 5}
+    open: credential_access
+    why: "The client failed to sign in as several accounts, more than five at high confidence: a spray against the service."
+  - when: {check: identity.accounts_from_source, fact: most_failures, above: 2, strong: 5}
+    open: credential_access
+    entries: {fact: accounts_failed, kind: user}
+    why: "The client failed repeatedly as one account, more than five times at high confidence: a guess at one login. Each account it guessed gets the credential checks."
+  - when: {check: network.fan_out, fact: peak_ports, above: 10, strong: 20}
+    open: discovery_scan
+    why: "The client tried many ports of the estate within one hour before or around the attack; past 20 it is a sweep."
+  - when: {check: public_service.appliance_admin, fact: changes, above: 0}
+    open: web_attack
+    why: "An internet-facing appliance's configuration or accounts were changed: on an edge device that is how a pre-auth exploit (ATT&CK T1190) is operated — what else was planted, and where it reached."
+  - when: {check: public_service.service_requests, fact: server_errors, above: 0, strong: 20}
+    open: web_attack
+    why: "The service answered with server errors around the alert, past twenty at high confidence: a request broke the application — whether it ran code is the host's to say."
+  - when: {check: public_service.application_errors, fact: worker_errors, above: 0}
+    open: web_attack
+    why: "The web worker logged an unexpected error or exception in the window: a request reached the application's code and broke there — whether it ran code is the host's to say."

@@ -1,0 +1,699 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vector-intake-config
+  namespace: aletheia
+data:
+  vector.yaml: |-
+    api:
+      enabled: true
+      address: 0.0.0.0:8686
+
+    enrichment_tables:
+      tenant_registry:
+        type: memory
+        ttl: 43200
+        inputs: [registry_load]
+
+    sources:
+      customer_webhook:
+        type: http_server
+        address: 0.0.0.0:8443
+        tls:
+          enabled: true
+          crt_file: /etc/vector-tls/tls.crt
+          key_file: /etc/vector-tls/tls.key
+          verify_certificate: false
+        framing:
+          method: newline_delimited
+          newline_delimited:
+            max_length: 4194304
+        decoding:
+          codec: json
+        path: /ingest
+        method: POST
+        headers: ["X-Aletheia-Vendor", "Authorization"]
+        host_key: _peer
+        log_namespace: true
+
+      collector_s3:
+        type: http_server
+        address: 0.0.0.0:8444
+        tls:
+          enabled: true
+          crt_file: /etc/vector-tls/tls.crt
+          key_file: /etc/vector-tls/tls.key
+          verify_certificate: false
+        framing:
+          method: newline_delimited
+          newline_delimited:
+            max_length: 4194304
+        decoding:
+          codec: json
+        path: /s3-pull
+        method: POST
+        headers: ["Authorization"]
+        host_key: _peer
+        log_namespace: true
+        auth:
+          strategy: custom
+          source: |-
+            auth = string(.headers.authorization) ?? ""
+            tok = parse_regex(auth, r'^(?i:bearer) (?P<k>al[ts]k_[A-Za-z0-9]{40})$') ?? {}
+            secret = string(tok.k) ?? ""
+            reason = "credential_missing"
+            peer = string(.address) ?? ""
+            listener = "s3-pull"
+            rec = {}
+            registry_age = null
+            registry_stale = false
+            activating = false
+            if secret != "" {
+              hb, berr = get_enrichment_table_record("tenant_registry", {"key": "registry-heartbeat"})
+              row, err = get_enrichment_table_record("tenant_registry", {"key": sha2(secret, variant: "SHA-256")})
+              if berr != null {
+                reason = "registry_not_loaded"
+              } else {
+                registry_age = to_unix_timestamp(now()) - (to_int(hb.value.published_at) ?? 0)
+                registry_stale = registry_age > 200
+                if err != null {
+                  reason = "unknown_credential"
+                } else {
+                  rec = object(row.value) ?? {}
+                  nets = array(rec.source_networks) ?? []
+                  inside, nerr = ip_cidr_contains(nets, peer)
+                  if rec.type != "credential" || rec.channel != listener {
+                    reason = "wrong_channel"
+                  } else if rec.state != "active" {
+                    reason = string(rec.reason) ?? ""
+                    if reason == "" { reason = "credential_inactive" }
+                  } else if length(nets) == 0 || nerr != null || inside != true {
+                    reason = "source_ip_not_declared"
+                  } else {
+                    reason = "accept"
+                    activating = rec.activated_at == null && rec.activation_deadline != null
+                  }
+                }
+              }
+            }
+            reason == "accept"
+
+      syslog_tcp:
+        type: socket
+        mode: tcp
+        address: 0.0.0.0:5514
+        framing:
+          method: newline_delimited
+          newline_delimited:
+            max_length: 1048576
+        decoding:
+          codec: bytes
+        host_key: _peer
+        port_key: _port_tcp
+        connection_limit: 1000
+
+      syslog_tls:
+        type: socket
+        mode: tcp
+        address: 0.0.0.0:6514
+        tls:
+          enabled: true
+          crt_file: /etc/vector-tls/tls.crt
+          key_file: /etc/vector-tls/tls.key
+          verify_certificate: false
+        framing:
+          method: newline_delimited
+          newline_delimited:
+            max_length: 1048576
+        decoding:
+          codec: bytes
+        host_key: _peer
+        port_key: _port_tls
+        connection_limit: 1000
+
+      syslog_udp:
+        type: socket
+        mode: udp
+        address: 0.0.0.0:5514
+        max_length: 65535
+        decoding:
+          codec: bytes
+        host_key: _peer
+        port_key: _port_udp
+
+      tenant_registry_feed:
+        type: kafka
+        bootstrap_servers: "redpanda.aletheia.svc.cluster.local:9092"
+        topics: ["soc-tenant-registry"]
+        group_id: "vector-intake-registry-${POD_NAME}"
+        auto_offset_reset: earliest
+        tls:
+          enabled: true
+          ca_file: /etc/ssl/aletheia-ca/ca.crt
+          verify_hostname: true
+        sasl:
+          enabled: true
+          mechanism: SCRAM-SHA-256
+          username: "${KAFKA_USER}"
+          password: "${KAFKA_PASS}"
+
+      vector_metrics:
+        type: internal_metrics
+        scrape_interval_secs: 15
+
+    transforms:
+      registry_load:
+        type: remap
+        inputs: [tenant_registry_feed]
+        drop_on_error: true
+        drop_on_abort: true
+        reroute_dropped: true
+        source: |-
+          msg = parse_json!(string!(.message))
+          payload = string!(msg.payload)
+          sig = string!(msg.sig)
+          key = get_env_var!("TENANT_REGISTRY_SIGNING_KEY")
+          next_key = get_env_var!("TENANT_REGISTRY_SIGNING_KEY_NEXT")
+          if sig != encode_base16(hmac(payload, key, algorithm: "SHA-256")) && sig != encode_base16(hmac(payload, next_key, algorithm: "SHA-256")) { abort }
+          rec = object!(parse_json!(payload))
+          if rec.v != 1 || rec.lookup_key != .message_key { abort }
+          age = to_unix_timestamp(now()) - to_int!(rec.published_at)
+          if age > 300 || age < -60 { abort }
+          old, err = get_enrichment_table_record("tenant_registry", {"key": rec.lookup_key})
+          if err == null && to_int!(old.value.version) > to_int!(rec.version) && to_int!(old.value.published_at) > to_int!(rec.published_at) { abort }
+          . = set!({}, [string!(rec.lookup_key)], rec)
+
+      registry_refused:
+        type: remap
+        inputs: [registry_load.dropped]
+        drop_on_error: true
+        drop_on_abort: true
+        source: |-
+          m = object(parse_json(string(.message) ?? "") ?? {}) ?? {}
+          payload = string(m.payload) ?? ""
+          sig = string(m.sig) ?? ""
+          key = get_env_var("TENANT_REGISTRY_SIGNING_KEY") ?? ""
+          next_key = get_env_var("TENANT_REGISTRY_SIGNING_KEY_NEXT") ?? ""
+          if sig != "" && (sig == encode_base16(hmac(payload, key, algorithm: "SHA-256")) || sig == encode_base16(hmac(payload, next_key, algorithm: "SHA-256"))) { abort }
+          what = "ERROR vector-intake refused a soc-tenant-registry record: its signature holds under neither key (message key " + (string(.message_key) ?? "none") + ")"
+          . = {"tenant_id": "sys", "org_id": "sys", "namespace": "aletheia", "container": "vector-intake",
+               "hostname": get_hostname() ?? "vector-intake", "timestamp": now(), "message": what,
+               "aletheia": {"vendor": "k8s_pod", "intake": {"decision": "signal", "tenant_id": "sys", "source_id": "vector-intake",
+                            "signal": {"reason": "registry_signature_refused", "peer": "", "listener": "registry"}}}}
+
+      decide_webhook:
+        type: remap
+        inputs: [customer_webhook]
+        drop_on_error: true
+        drop_on_abort: true
+        source: |-
+          peer = string(%http_server.host) ?? ""
+          auth = string(%http_server.headers.Authorization) ?? ""
+          del(%http_server.headers.Authorization)
+          tok = parse_regex(auth, r'^(?i:bearer) (?P<k>al[ts]k_[A-Za-z0-9]{40})$') ?? {}
+          secret = string(tok.k) ?? ""
+          reason = "credential_missing"
+          listener = "webhook"
+          transport = "https"
+          source_type = "http_server"
+          rec = {}
+          registry_age = null
+          registry_stale = false
+          activating = false
+          if secret != "" {
+            hb, berr = get_enrichment_table_record("tenant_registry", {"key": "registry-heartbeat"})
+            row, err = get_enrichment_table_record("tenant_registry", {"key": sha2(secret, variant: "SHA-256")})
+            if berr != null {
+              reason = "registry_not_loaded"
+            } else {
+              registry_age = to_unix_timestamp(now()) - (to_int(hb.value.published_at) ?? 0)
+              registry_stale = registry_age > 200
+              if err != null {
+                reason = "unknown_credential"
+              } else {
+                rec = object(row.value) ?? {}
+                nets = array(rec.source_networks) ?? []
+                inside, nerr = ip_cidr_contains(nets, peer)
+                if rec.type != "credential" || rec.channel != listener {
+                  reason = "wrong_channel"
+                } else if rec.state != "active" {
+                  reason = string(rec.reason) ?? ""
+                  if reason == "" { reason = "credential_inactive" }
+                } else if length(nets) == 0 || nerr != null || inside != true {
+                  reason = "source_ip_not_declared"
+                } else {
+                  reason = "accept"
+                  activating = rec.activated_at == null && rec.activation_deadline != null
+                }
+              }
+            }
+          }
+          if !is_object(.) {
+            . = {"message": encode_json(.)}
+            if reason == "accept" { reason = "not_an_object" }
+          }
+          # The legacy namespace's fields, each written only where the body has none, as that source wrote them.
+          if !exists(."X-Aletheia-Vendor") { ."X-Aletheia-Vendor" = %http_server.headers."X-Aletheia-Vendor" }
+          # record.VRL_WEBHOOK_REDACT: no credential in the body leaves, accepted or refused. Nothing is parsed.
+          body = encode_json(.)
+          if contains(body, "lsk_") || contains(body, "ltk_") {
+            redact_o = object(get(., []) ?? {}) ?? {"message": body}
+            redact_o = map_values(redact_o, recursive: true) -> |v| { replace(v, r'al[ts]k_[A-Za-z0-9]{40}', "al_k_REDACTED") ?? v }
+            . = map_keys(redact_o, recursive: true) -> |k| { replace(k, r'al[ts]k_[A-Za-z0-9]{40}', "al_k_REDACTED") }
+          }
+          if !exists(.path) { .path = %http_server.path }
+          if !exists(.timestamp) { .timestamp = %vector.ingest_timestamp }
+          # The request's metadata stays here; Vector keeps %vector, so the normalizer reads either form.
+          del(%http_server)
+          claimed = {}
+          if exists(.tenant_id) { claimed.tenant_id = del(.tenant_id) }
+          if exists(.org_id) { claimed.org_id = del(.org_id) }
+          if exists(.source_id) { claimed.source_id = del(.source_id) }
+          if exists(.source_type) { claimed.source_type = del(.source_type) }
+          if exists(.aletheia) { claimed.aletheia = del(.aletheia) }
+          intake = {"decision": reason, "listener": listener, "transport": transport, "peer": peer}
+          if length(claimed) > 0 { intake.claimed = claimed }
+          if registry_age != null { intake.registry_age_s = registry_age }
+          if registry_stale { intake.registry_stale = true }
+          if activating { intake.activating = true }
+          if secret != "" && length(rec) == 0 { %intake_key_fp = slice!(sha2(secret, variant: "SHA-256"), 0, 16) }
+          if length(rec) > 0 {
+            intake.tenant_id = rec.tenant_id
+            intake.source_id = rec.source_id
+            intake.credential_id = rec.credential_id
+            intake.log_type = rec.log_type
+          }
+          if reason == "accept" {
+            .tenant_id = rec.tenant_id
+            .org_id = rec.tenant_id
+            .source_id = rec.source_id
+          }
+          .source_type = source_type
+          .aletheia = {"intake": intake}
+
+      decide_s3_pull:
+        type: remap
+        inputs: [collector_s3]
+        drop_on_error: true
+        drop_on_abort: true
+        source: |-
+          peer = string(%http_server.host) ?? ""
+          auth = string(%http_server.headers.Authorization) ?? ""
+          del(%http_server.headers.Authorization)
+          tok = parse_regex(auth, r'^(?i:bearer) (?P<k>al[ts]k_[A-Za-z0-9]{40})$') ?? {}
+          secret = string(tok.k) ?? ""
+          reason = "credential_missing"
+          listener = "s3-pull"
+          transport = "https"
+          source_type = "http_server"
+          rec = {}
+          registry_age = null
+          registry_stale = false
+          activating = false
+          if secret != "" {
+            hb, berr = get_enrichment_table_record("tenant_registry", {"key": "registry-heartbeat"})
+            row, err = get_enrichment_table_record("tenant_registry", {"key": sha2(secret, variant: "SHA-256")})
+            if berr != null {
+              reason = "registry_not_loaded"
+            } else {
+              registry_age = to_unix_timestamp(now()) - (to_int(hb.value.published_at) ?? 0)
+              registry_stale = registry_age > 200
+              if err != null {
+                reason = "unknown_credential"
+              } else {
+                rec = object(row.value) ?? {}
+                nets = array(rec.source_networks) ?? []
+                inside, nerr = ip_cidr_contains(nets, peer)
+                if rec.type != "credential" || rec.channel != listener {
+                  reason = "wrong_channel"
+                } else if rec.state != "active" {
+                  reason = string(rec.reason) ?? ""
+                  if reason == "" { reason = "credential_inactive" }
+                } else if length(nets) == 0 || nerr != null || inside != true {
+                  reason = "source_ip_not_declared"
+                } else {
+                  reason = "accept"
+                  activating = rec.activated_at == null && rec.activation_deadline != null
+                }
+              }
+            }
+          }
+          if !is_object(.) {
+            . = {"message": encode_json(.)}
+            if reason == "accept" { reason = "not_an_object" }
+          }
+          # record.VRL_WEBHOOK_REDACT: no credential in the body leaves, accepted or refused. Nothing is parsed.
+          body = encode_json(.)
+          if contains(body, "lsk_") || contains(body, "ltk_") {
+            redact_o = object(get(., []) ?? {}) ?? {"message": body}
+            redact_o = map_values(redact_o, recursive: true) -> |v| { replace(v, r'al[ts]k_[A-Za-z0-9]{40}', "al_k_REDACTED") ?? v }
+            . = map_keys(redact_o, recursive: true) -> |k| { replace(k, r'al[ts]k_[A-Za-z0-9]{40}', "al_k_REDACTED") }
+          }
+          # record.VRL_S3_VENDOR_CLAIM: what a fetched line says of its own vendor is a claim.
+          vendor_claim = {}
+          if exists(."X-Aletheia-Vendor") { vendor_claim."X-Aletheia-Vendor" = del(."X-Aletheia-Vendor") }
+          if exists(.vendor) { vendor_claim.vendor = del(.vendor) }
+          if !exists(.path) { .path = %http_server.path }
+          if !exists(.timestamp) { .timestamp = %vector.ingest_timestamp }
+          # The request's metadata stays here; Vector keeps %vector, so the normalizer reads either form.
+          del(%http_server)
+          claimed = {}
+          if exists(.tenant_id) { claimed.tenant_id = del(.tenant_id) }
+          if exists(.org_id) { claimed.org_id = del(.org_id) }
+          if exists(.source_id) { claimed.source_id = del(.source_id) }
+          if exists(.source_type) { claimed.source_type = del(.source_type) }
+          if exists(.aletheia) { claimed.aletheia = del(.aletheia) }
+          intake = {"decision": reason, "listener": listener, "transport": transport, "peer": peer}
+          if length(claimed) > 0 { intake.claimed = claimed }
+          if registry_age != null { intake.registry_age_s = registry_age }
+          if registry_stale { intake.registry_stale = true }
+          if activating { intake.activating = true }
+          if secret != "" && length(rec) == 0 { %intake_key_fp = slice!(sha2(secret, variant: "SHA-256"), 0, 16) }
+          if length(rec) > 0 {
+            intake.tenant_id = rec.tenant_id
+            intake.source_id = rec.source_id
+            intake.credential_id = rec.credential_id
+            intake.log_type = rec.log_type
+          }
+          if reason == "accept" {
+            .tenant_id = rec.tenant_id
+            .org_id = rec.tenant_id
+            .source_id = rec.source_id
+          }
+          .source_type = source_type
+          .aletheia = {"intake": intake}
+          if length(vendor_claim) > 0 { .aletheia.intake.claimed = merge(object(.aletheia.intake.claimed) ?? {}, vendor_claim) }
+          log_type = string(rec.log_type) ?? ""
+          if reason == "accept" && log_type != "" && log_type != "auto" { ."X-Aletheia-Vendor" = log_type }
+
+      decide_syslog:
+        type: remap
+        inputs: [syslog_tls, syslog_tcp, syslog_udp]
+        drop_on_error: true
+        drop_on_abort: true
+        source: |-
+          peer = string(._peer) ?? ""
+          del(._peer)
+          msg = string(.message) ?? ""
+          head = msg
+          if length(msg) > 1024 { head = slice!(msg, 0, 1024) }
+          found = parse_regex(head, r'(?P<k>al[ts]k_[A-Za-z0-9]{40})') ?? {}
+          first = string(found.k) ?? ""
+          secret = ""
+          line = msg
+          reason = "credential_missing"
+          if first != "" {
+            reason = "credential_misplaced"
+            if starts_with(msg, first + " ") {
+              secret = first
+              line = slice!(msg, length(first) + 1)
+            } else {
+              sd = parse_regex(head, r'^(?P<pre><\d{1,3}>\d{1,3} \S+ \S+ \S+ \S+ \S+ )(?P<sdb>(?:\[(?:[^\]"\\]|\\.|"(?:[^"\\]|\\.)*")*\])*?)(?P<el>\[[^\s=\]"]{1,32} [^\s=\]"]{1,32}="(?P<k>al[ts]k_[A-Za-z0-9]{40})"\])') ?? {}
+              pre = string(sd.pre) ?? ""
+              sdb = string(sd.sdb) ?? ""
+              el = string(sd.el) ?? ""
+              if (string(sd.k) ?? "") == first && !match(pre + sdb, r'al[ts]k_[A-Za-z0-9]{40}') {
+                secret = first
+                rest = slice!(msg, length(pre) + length(sdb) + length(el))
+                if sdb == "" && (rest == "" || starts_with(rest, " ")) {
+                  line = pre + "-" + rest
+                } else {
+                  line = pre + sdb + rest
+                }
+              }
+            }
+          }
+          if contains(line, "lsk_") || contains(line, "ltk_") {
+            line = replace(line, r'al[ts]k_[A-Za-z0-9]{40}', "al_k_REDACTED")
+          }
+          listener = "syslog"
+          transport = ""
+          port = null
+          if exists(._port_tls) { transport = "tls"; port = del(._port_tls) }
+          if exists(._port_tcp) { transport = "tcp"; port = del(._port_tcp) }
+          if exists(._port_udp) { transport = "udp"; port = del(._port_udp) }
+          if port != null { .port = port }
+          source_type = "socket"
+          rec = {}
+          registry_age = null
+          registry_stale = false
+          activating = false
+          if secret != "" {
+            hb, berr = get_enrichment_table_record("tenant_registry", {"key": "registry-heartbeat"})
+            row, err = get_enrichment_table_record("tenant_registry", {"key": sha2(secret, variant: "SHA-256")})
+            if berr != null {
+              reason = "registry_not_loaded"
+            } else {
+              registry_age = to_unix_timestamp(now()) - (to_int(hb.value.published_at) ?? 0)
+              registry_stale = registry_age > 200
+              if err != null {
+                reason = "unknown_credential"
+              } else {
+                rec = object(row.value) ?? {}
+                nets = array(rec.source_networks) ?? []
+                inside, nerr = ip_cidr_contains(nets, peer)
+                if rec.type != "credential" || rec.channel != listener {
+                  reason = "wrong_channel"
+                } else if rec.state != "active" {
+                  reason = string(rec.reason) ?? ""
+                  if reason == "" { reason = "credential_inactive" }
+                } else if length(nets) == 0 || nerr != null || inside != true {
+                  reason = "source_ip_not_declared"
+                } else {
+                  reason = "accept"
+                  activating = rec.activated_at == null && rec.activation_deadline != null
+                }
+              }
+            }
+          }
+          .message = line
+          if peer != "" { .host = peer }
+          # The source's own source_type: VRL_WRITE writes the listener's.
+          del(.source_type)
+          claimed = {}
+          if exists(.tenant_id) { claimed.tenant_id = del(.tenant_id) }
+          if exists(.org_id) { claimed.org_id = del(.org_id) }
+          if exists(.source_id) { claimed.source_id = del(.source_id) }
+          if exists(.source_type) { claimed.source_type = del(.source_type) }
+          if exists(.aletheia) { claimed.aletheia = del(.aletheia) }
+          intake = {"decision": reason, "listener": listener, "transport": transport, "peer": peer}
+          if length(claimed) > 0 { intake.claimed = claimed }
+          if registry_age != null { intake.registry_age_s = registry_age }
+          if registry_stale { intake.registry_stale = true }
+          if activating { intake.activating = true }
+          if secret != "" && length(rec) == 0 { %intake_key_fp = slice!(sha2(secret, variant: "SHA-256"), 0, 16) }
+          if length(rec) > 0 {
+            intake.tenant_id = rec.tenant_id
+            intake.source_id = rec.source_id
+            intake.credential_id = rec.credential_id
+            intake.log_type = rec.log_type
+          }
+          if reason == "accept" {
+            .tenant_id = rec.tenant_id
+            .org_id = rec.tenant_id
+            .source_id = rec.source_id
+          }
+          .source_type = source_type
+          .aletheia = {"intake": intake}
+
+      verdict:
+        type: route
+        inputs: [decide_webhook, decide_syslog, decide_s3_pull]
+        reroute_unmatched: false
+        route:
+          accepted: '.aletheia.intake.decision == "accept"'
+          refused: '.aletheia.intake.decision != "accept"'
+          stale: '.aletheia.intake.registry_stale == true'
+          activation: '.aletheia.intake.activating == true'
+
+      reject_per_peer:
+        type: throttle
+        inputs: [verdict.refused]
+        threshold: 20
+        window_secs: 60
+        key_field: "{{ aletheia.intake.peer }}"
+        exclude: '.aletheia.intake.decision == "registry_not_loaded"'
+
+      unloaded_per_peer:
+        type: throttle
+        inputs: [reject_per_peer]
+        threshold: 5000
+        window_secs: 1
+        key_field: "{{ aletheia.intake.peer }}"
+        exclude: '.aletheia.intake.decision != "registry_not_loaded"'
+
+      reject_ceiling:
+        type: throttle
+        inputs: [unloaded_per_peer]
+        threshold: 100
+        window_secs: 1
+        exclude: '.aletheia.intake.decision == "registry_not_loaded"'
+        internal_metrics: { emit_events_discarded_per_key: true }
+
+      refusal_count_key:
+        type: remap
+        inputs: [verdict.refused]
+        drop_on_error: true
+        source: |-
+          ik = object(.aletheia.intake) ?? {}
+          peer = string(ik.peer) ?? ""
+          cred = string(ik.credential_id) ?? ""
+          fp = string(%intake_key_fp) ?? ""
+          h = seahash(peer)
+          slot = abs(mod(h, 32))
+          if cred != "" && ik.decision == "source_ip_not_declared" { slot = abs(mod(h, 1024)) }
+          fps = []
+          if fp != "" { fps = [fp] }
+          at = to_unix_timestamp(now())
+          . = {"reason": string(ik.decision) ?? "none", "listener": string(ik.listener) ?? "",
+               "transport": string(ik.transport) ?? "", "credential_id": cred,
+               "tenant": string(ik.tenant_id) ?? "", "source": string(ik.source_id) ?? "",
+               "slot": slot, "peer": peer, "peer_lo": h, "peer_hi": h, "n": 1,
+               "key_fps": fps, "first_at": at, "last_at": at}
+
+      refusal_count:
+        type: reduce
+        inputs: [refusal_count_key]
+        group_by: [reason, listener, transport, credential_id, tenant, source, slot]
+        merge_strategies:
+          n: sum
+          peer: discard
+          peer_lo: min
+          peer_hi: max
+          key_fps: flat_unique
+          first_at: min
+          last_at: max
+        end_every_period_ms: 5000
+        expire_after_ms: 5000
+        max_events: 1000
+
+      refusal_signal:
+        type: remap
+        inputs: [refusal_count]
+        drop_on_error: true
+        source: |-
+          n = to_int(.n) ?? 0
+          one = (to_int(.peer_lo) ?? 0) == (to_int(.peer_hi) ?? 1)
+          peer = string(.peer) ?? ""
+          why = string(.reason) ?? "none"
+          cred = string(.credential_id) ?? ""
+          keys = length(array(.key_fps) ?? [])
+          origin = peer
+          if !one { origin = "several addresses, the first " + peer }
+          named = cred
+          if named == "" { named = "none" }
+          what = "WARN vector-intake refused " + to_string(n) + " event(s): reason " + why + ", listener " +
+                 (string(.listener) ?? "") + ", transport " + (string(.transport) ?? "") + ", peer " + origin + ", credential " +
+                 named + ", tenant " + (string(.tenant) ?? "") + ", source " +
+                 (string(.source) ?? "") + ", distinct unknown keys " + to_string(keys)
+          . = {"tenant_id": "sys", "org_id": "sys", "namespace": "aletheia", "container": "vector-intake",
+               "hostname": get_hostname() ?? "vector-intake", "timestamp": now(), "message": what,
+               "aletheia": {"vendor": "k8s_pod", "intake": {"decision": "signal", "tenant_id": "sys", "source_id": "vector-intake",
+                            "signal": {"reason": why, "kind": "refusal_count", "count": n, "peer": peer, "single_peer": one,
+                                       "listener": string(.listener) ?? "", "transport": string(.transport) ?? "",
+                                       "credential_id": cred, "tenant": string(.tenant) ?? "", "source": string(.source) ?? "",
+                                       "distinct_keys": keys, "first_at": to_int(.first_at) ?? 0,
+                                       "last_at": to_int(.last_at) ?? 0}}}}
+
+      activation_signal:
+        type: remap
+        inputs: [verdict.activation]
+        drop_on_error: true
+        source: |-
+          ik = object(.aletheia.intake) ?? {}
+          cred = string(ik.credential_id) ?? ""
+          what = "INFO vector-intake accepted a use of credential " + cred + " that its record holds as not activated: tenant " +
+                 (string(ik.tenant_id) ?? "none") + ", source " + (string(ik.source_id) ?? "none") + ", peer " + (string(ik.peer) ?? "")
+          . = {"tenant_id": "sys", "org_id": "sys", "namespace": "aletheia", "container": "vector-intake",
+               "hostname": get_hostname() ?? "vector-intake", "timestamp": now(), "message": what,
+               "aletheia": {"vendor": "k8s_pod", "intake": {"decision": "signal", "tenant_id": "sys", "source_id": "vector-intake",
+                            "signal": {"reason": "credential_activated", "credential_id": cred,
+                                       "tenant": string(ik.tenant_id) ?? "", "source": string(ik.source_id) ?? "",
+                                       "peer": string(ik.peer) ?? "", "listener": string(ik.listener) ?? "",
+                                       "used_at": to_unix_timestamp(now())}}}}
+
+      activation_per_credential:
+        type: throttle
+        inputs: [activation_signal]
+        threshold: 1
+        window_secs: 60
+        key_field: "{{ aletheia.intake.signal.credential_id }}"
+        internal_metrics: { emit_events_discarded_per_key: true }
+
+      reporting_tick:
+        type: metric_to_log
+        inputs: [vector_metrics]
+
+      reporting_signal:
+        type: remap
+        inputs: [reporting_tick]
+        drop_on_error: true
+        source: |-
+          pod = get_hostname() ?? "vector-intake"
+          . = {"tenant_id": "sys", "org_id": "sys", "namespace": "aletheia", "container": "vector-intake",
+               "hostname": pod, "timestamp": now(),
+               "message": "INFO vector-intake " + pod + " reports activations: its signals reach the tenant registry",
+               "aletheia": {"vendor": "k8s_pod", "intake": {"decision": "signal", "tenant_id": "sys", "source_id": "vector-intake",
+                            "signal": {"reason": "activation_reporting", "pod": pod, "sent_at": to_unix_timestamp(now())}}}}
+
+      reporting_every:
+        type: throttle
+        inputs: [reporting_signal]
+        threshold: 1
+        window_secs: 60
+        key_field: "{{ aletheia.intake.signal.reason }}"
+        internal_metrics: { emit_events_discarded_per_key: true }
+
+      stale_signal:
+        type: remap
+        inputs: [verdict.stale]
+        drop_on_error: true
+        source: |-
+          age = to_int(.aletheia.intake.registry_age_s) ?? -1
+          what = "WARN vector-intake decides on a tenant registry table whose heartbeat is " + to_string(age) +
+                 " s old: no refresh has reached it since, so a credential revoked or a tenant suspended meanwhile " +
+                 "is still accepted, and the table empties 12 h after its last refresh"
+          . = {"tenant_id": "sys", "org_id": "sys", "namespace": "aletheia", "container": "vector-intake",
+               "hostname": get_hostname() ?? "vector-intake", "timestamp": now(), "message": what,
+               "aletheia": {"vendor": "k8s_pod", "intake": {"decision": "signal", "tenant_id": "sys", "source_id": "vector-intake",
+                            "signal": {"reason": "registry_stale", "peer": "", "listener": "registry", "registry_age_s": age}}}}
+
+      signal_per_peer:
+        type: throttle
+        inputs: [registry_refused, stale_signal]
+        threshold: 1
+        window_secs: 60
+        key_field: "{{ aletheia.intake.signal.reason }} {{ aletheia.intake.signal.peer }}"
+        internal_metrics: { emit_events_discarded_per_key: true }
+
+      signal_ceiling:
+        type: throttle
+        inputs: [signal_per_peer, activation_per_credential, reporting_every]
+        threshold: 10
+        window_secs: 1
+        internal_metrics: { emit_events_discarded_per_key: true }
+
+    sinks:
+      normalizer:
+        type: vector
+        inputs: [verdict.accepted, reject_ceiling, signal_ceiling, refusal_signal]
+        address: "vector-gateway.aletheia.svc.cluster.local:6000"
+        acknowledgements:
+          enabled: true
+        buffer:
+          type: memory
+          max_size: 134217728
+          when_full: block
+        batch:
+          max_events: 1000
+          max_bytes: 4194304
+          timeout_secs: 0.05
+        request:
+          timeout_secs: 150
+          adaptive_concurrency:
+            max_concurrency_limit: 8
+
+      vector_exporter:
+        type: prometheus_exporter
+        inputs: [vector_metrics]
+        address: 127.0.0.1:9598

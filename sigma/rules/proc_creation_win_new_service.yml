@@ -1,0 +1,40 @@
+title: Service Created from the Command Line
+id: 862ed728-f87a-4637-8a10-428523b3d558
+status: test
+description: |
+  A service created with `sc create … binPath=` or New-Service, or its image path written with `reg add`. Service installation is a common
+  persistence and privilege mechanism. The realtime counterpart of the command-line half of the
+  `new_service_persistence` hunt.
+author: Aletheia SOC
+date: 2026-10-04
+tags:
+  - attack.persistence
+  - attack.privilege-escalation
+  - attack.t1543.003
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  sc_img:
+    - Image|endswith: '\sc.exe'
+    - OriginalFileName: 'sc.exe'
+  sc_cli:
+    CommandLine|contains|all:
+      - ' create '
+      - 'binpath'
+  selection_cmdlet:
+    CommandLine|contains: 'new-service'
+  reg_img:
+    - Image|endswith: '\reg.exe'
+    - OriginalFileName: 'reg.exe'
+  reg_cli:
+    CommandLine|contains|all:
+      - ' add '
+      - '\services\'
+      - 'imagepath'
+  filter_installer:
+    ParentImage|endswith: '\msiexec.exe'
+  condition: ((sc_img and sc_cli) or (reg_img and reg_cli) or selection_cmdlet) and not filter_installer
+falsepositives:
+  - Software installers creating their own services
+level: medium

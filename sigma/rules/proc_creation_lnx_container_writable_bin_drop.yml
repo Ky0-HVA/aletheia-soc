@@ -1,0 +1,55 @@
+title: File Made Executable in, or Installed From, a World-Writable Directory
+id: 5e8a1d74-6c3b-42f9-a4d2-81c9f05b3e77
+status: stable
+description: |
+  A Linux process makes a file executable under /tmp, /var/tmp or /dev/shm, or copies, moves or
+  installs one from there into a binary directory, under any file name. A process_creation event
+  carries no container field the matcher reads, so this applies to hosts and containers alike.
+  Running a file straight from those directories is the separate, lower rule
+  proc_creation_lnx_exec_from_world_writable_dir.
+author: Aletheia SOC
+date: 2026-11-24
+tags:
+  - attack.persistence
+  - attack.command_and_control
+  - attack.t1543
+  - attack.t1105
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_chmod_tmp:
+    Image|endswith: '/chmod'
+    CommandLine|contains:
+      - '+x '
+      - '755 '
+      - '777 '
+  selection_chmod_applet:
+    Image|endswith:
+      - '/busybox'
+      - '/toybox'
+    CommandLine|re: '\bchmod\s([^;&|]*\s)?(\S*\+x|0?755|0?777)\s[^;&|]*/(tmp|dev/shm)/'
+  selection_tmp_path:
+    CommandLine|contains:
+      - '/tmp/'
+      - '/var/tmp/'
+      - '/dev/shm/'
+  selection_bin_install:
+    Image|endswith:
+      - '/cp'
+      - '/mv'
+      - '/install'
+    CommandLine|contains:
+      - '/bin/'
+      - '/sbin/'
+      - '/usr/bin/'
+      - '/usr/local/bin/'
+  filter_pkg_cmd:
+    CommandLine|contains:
+      - '/var/lib/dpkg/'
+      - '/var/cache/apt/'
+      - '/var/cache/apk/'
+  condition: (1 of selection_chmod_* or selection_bin_install) and selection_tmp_path and not filter_pkg_cmd
+falsepositives:
+  - Container image build steps or authorized CI/CD runner init scripts outside production runtime
+level: critical

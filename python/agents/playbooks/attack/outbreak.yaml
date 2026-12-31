@@ -1,0 +1,222 @@
+category: outbreak
+description: Malware outbreak — every inside machine the infected ones attacked, the artefacts they share across the estate, the service the spread rides on, and the containment by segment that stops it.
+stages: [TA0040]
+checks:
+  - network.exploit_targets
+  - network.fan_out
+  - endpoint.file_spread
+  - endpoint.defence_evasion
+  - endpoint.persistence
+  - endpoint.remote_exec
+  - identity.admin_share_sweep
+  - endpoint.command_timeline
+investigation_phases:
+  - id: 1
+    name: "Spread map"
+    todo: "Every inside machine the infected ones attacked (IDS/EDR verdicts) and swept, in time order: who infected whom, and which targets show no detection of their own yet"
+    checks: ["network.exploit_targets", "network.fan_out"]
+    evidence: "Time-ordered attack/scan pairs across internal IPs, patient-zero candidate, and undetected target hosts still online."
+    if_found: "Place ALL infected AND un-alerted attacked targets on the outbreak isolation map immediately."
+    if_empty: "If IDS/NetFlow visibility covers only one subnet (`BLIND` east-west), assume undetected adjacent targets may exist on unmonitored segments."
+  - id: 2
+    name: "Shared artefacts"
+    todo: "The service, binary and commands the infection leaves, and every machine across the estate that shows them — detected or not"
+    checks: ["endpoint.file_spread", "endpoint.command_timeline"]
+    evidence: "Estate-wide IOC matches (binary hash, service name, scheduled task, ransom note, command line) including hosts with no prior outbreak alert."
+    if_found: "Add every host carrying shared outbreak artefacts to priority eradication and forensic memory capture before wiping."
+    if_empty: "If estate-wide EDR search returned 0 shared artefacts on clean segments, confirm whether spread exploited via memory/creds without touching disk yet."
+  - id: 3
+    name: "Spread channel"
+    todo: "The service the spread rides on (SMB 445/139, RPC 135, RDP 3389, admin shares, remote execution) and the segments it crossed"
+    checks: ["endpoint.remote_exec", "identity.admin_share_sweep", "network.fan_out"]
+    evidence: "Spread protocol/port, credential usage (`admin_share_sweep`), RPC/WMI/PSExec traces, and crossed VLAN/firewall boundaries."
+    if_found: "Open `lateral_movement` when credentialed admin shares were used, and define the exact internal east-west segment cut."
+    if_empty: "If no exploit/admin protocol traces exist while artifacts match across hosts, pivot to centralized deployment/update server compromise."
+  - id: 4
+    name: "Damage"
+    todo: "On each infected machine: recovery destroyed, files encrypted or wiped, and whether the backups were reached"
+    checks: ["endpoint.defence_evasion", "endpoint.persistence"]
+    evidence: "Shadow copy deletions, backup catalog/agent tampering, encrypted file extensions, and backup/hypervisor network reachability."
+    if_found: "Open `ransomware` branch immediately if recovery deletion/encryption hit; sever backup and hypervisor networks before anything else."
+    if_empty: "If 0 recovery deletions occurred and backups are confirmed offline/intact, prioritize fast segment containment over crisis restore."
+  - id: 5
+    name: "Containment cut"
+    todo: "The east-west block per segment that stops the spread, the machines to isolate first, and the machines still clean to protect"
+    checks: ["network.exploit_targets", "endpoint.file_spread", "identity.admin_share_sweep"]
+    evidence: "Critical infrastructure dependency map (DC, backup, hypervisor, file server), active spread paths, and emergency responder OOB access."
+    if_found: "Execute segment-level east-west firewall block preserving responder management channels, then isolate infected + attacked hosts."
+    if_empty: "Only lift segment cuts once every attacked and shared-artefact host has been swept and verified clean."
+  - id: 6
+    name: "Synthesis"
+    todo: "Verdict, patient zero if the data shows one, every infected and attacked machine, the spread channel, the damage, and the containment and recovery order"
+    checks: ["network.exploit_targets", "endpoint.file_spread", "endpoint.defence_evasion", "identity.admin_share_sweep"]
+    evidence: "Master outbreak matrix mapping patient zero -> spread hops -> damage state -> recovery priority queue."
+    if_found: "Drive Major Incident coordinated containment, backup protection, credential rotation, and business-ordered clean rebuild."
+    if_empty: "Confirm `BENIGN_ASSESSMENT` or `MASS_DEPLOYMENT` only if authorized scanner/software deployment ticket is verified and 0 destructive evasion ran."
+checklist:
+  - "Which inside machines did the infected ones attack, and which of those show no detection of their own yet?"
+  - "Which machines across the estate show the same service, binary or commands?"
+  - "Which service and port does the spread use, and which segments has it crossed?"
+  - "On which machines was recovery destroyed or data encrypted, and were the backups reached?"
+  - "Which block, on which segment boundary, stops the spread with the least service lost?"
+tora_hints:
+  - "Which inside machines did this machine attack (network.exploit_targets)?"
+  - "Which machines show the same service or binary (endpoint.file_spread)?"
+  - "How many inside machines did it sweep in one hour (network.fan_out)?"
+  - "Were shadow copies or backup catalogues deleted on the attacked machines?"
+decision_logic: |
+  IF an infected machine attacked other inside machines AND one of them shows the same artefacts or recovery deletion:
+    VERDICT = CONFIRMED_OUTBREAK · block the spread channel between segments now, isolate infected and attacked machines, protect the backups
+  ELSE IF an infected machine attacked other inside machines and none shows an artefact yet:
+    VERDICT = SUSPECTED_OUTBREAK · block the spread channel from the infected machines, examine each target before it changes
+  ELSE IF the artefacts appear on several machines with no attack between them (a deployment tool, a trojanised update):
+    VERDICT = MASS_DEPLOYMENT · find the deployment channel; containment is that channel, not the network
+  ELSE IF the attacks come from a declared scanner or a vulnerability assessment AND its `confirm` checks passed or the customer confirmed it AND the targets were read non-BLIND with no artefact after it:
+    VERDICT = BENIGN_ASSESSMENT
+  ELSE:
+    VERDICT = INCONCLUSIVE · escalate with the checks that could not run named
+expected_outcomes:
+  benign:
+    - "A declared vulnerability scanner probing SMB across the estate during its window, with no artefact after it"
+    - "A software deployment pushing the same binary to many machines from the management server"
+  malicious:
+    - "One machine exploits SMB on its neighbours, each then installs the same service and deletes its shadow copies, then scans in turn"
+    - "Admin shares opened on dozens of machines by one account within minutes, each followed by the same encryptor"
+  ambiguous_needs_context:
+    - "Many machines show the same new binary, and the attack verdicts between them are missing because the IDS sees one segment only"
+common_mistakes:
+  - "Working the outbreak one machine at a time — the spread outruns the queue; the cut is per segment"
+  - "Isolating only the machines with detections — an attacked machine with no detection yet is the next one"
+  - "Restoring before the spread channel is closed — the restored machine is infected again"
+  - "Rebuilding patient zero's evidence away — keep one infected machine's memory and disk before reimaging"
+escalate_if:
+  - "More than one inside machine was attacked by an infected one"
+  - "Recovery data was deleted on any machine"
+  - "The spread crossed a segment boundary"
+  - "A domain controller, a file server, a hypervisor or the backup infrastructure was attacked"
+time_budget:
+  total_minutes: 45
+  per_check:
+    network.exploit_targets: 5
+    network.fan_out: 3
+    endpoint.file_spread: 5
+    endpoint.defence_evasion: 3
+exercises:
+  - { id: "worm_smb_outbreak", stage: "lateral_movement" }
+branches:
+  - when: {check: endpoint.defence_evasion, fact: hits, above: 0}
+    open: ransomware
+    why: "Recovery or defences were touched on an infected machine — the ransomware playbook asks about the backups and the encryption."
+  - when: {check: identity.admin_share_sweep, fact: hosts, above: 0}
+    open: lateral_movement
+    entries: {fact: hosts, kind: host}
+    why: "Admin shares were opened on these machines — the spread used credentials as well as an exploit."
+response_tasks:
+  - id: preserve-outbreak-evidence
+    action: "capture volatile memory, sample binary, ransom note, and IDS/flow spread graph on patient zero before wiping or re-imaging"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation of outbreak strain and spread graph"
+    auto_execute: false
+  - id: contain-declare-major-incident
+    action: "declare a major incident: the incident lead, the business owners of the affected services, legal and communications are told, and the continuity plan is opened"
+    requires_approval: true
+    approver_role: [ciso]
+    reversible: true
+    blast_radius: none
+    service_impact: "none by itself; it starts the continuity plan and the notifications"
+    precautions:
+      - "Name the affected services and the machines that serve them before the first call"
+    auto_execute: false
+  - id: contain-block-spread-channel
+    action: "block the service the spread rides on (e.g. SMB 445/139, RPC 135, RDP 3389) between segments at the internal firewalls, and from every infected machine"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: network
+    service_impact: "file shares, printing and remote administration across the blocked boundaries stop until the block is lifted"
+    precautions:
+      - "Keep a management path for the responders"
+      - "List the services the blocked port carries between the segments first"
+    auto_execute: false
+  - id: contain-isolate-infected-and-targets
+    action: "isolate every infected machine and every machine an infected one attacked, detected or not"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: network
+    service_impact: "every isolated machine stops serving; a domain controller or file server among them needs a service plan"
+    precautions:
+      - "Capture memory on one infected machine before isolating, if the encryption has not finished"
+    auto_execute: false
+  - id: contain-protect-backups
+    action: "cut the backup and hypervisor management networks from the estate and snapshot what is still clean"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: service
+    service_impact: "backup jobs and hypervisor administration stop until reconnected"
+    precautions:
+      - "Do it before anything else once recovery deletion is seen on any machine"
+    auto_execute: false
+  - id: notify-outbreak-owners
+    action: "as soon as containment is in place (before eradication and recovery), update executive leadership, affected business units, IT infrastructure, and internal legal/comms with outbreak containment & restore order"
+    requires_approval: false
+    approver_role: [ciso]
+    reversible: false
+    blast_radius: none
+    service_impact: "executive and cross-team crisis coordination notice only"
+    precautions:
+      - "Align recovery ETA communications with verified clean-backup validation and spread-block confirmation"
+    auto_execute: false
+  - id: eradicate-close-exploited-service
+    action: "patch the vulnerability the spread exploits, or disable the vulnerable protocol (e.g. SMBv1), on every machine before it rejoins"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: enterprise
+    service_impact: "restarts across the estate; a legacy system that needs the protocol stops working with it"
+    precautions:
+      - "Find the legacy systems that need the protocol first, and segment them instead"
+    auto_execute: false
+  - id: eradicate-sweep-estate-artefacts
+    action: "sweep the estate for the infection's service, binary and commands and remove them, on detected and undetected machines alike"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: enterprise
+    service_impact: "may need restarts on each machine"
+    precautions:
+      - "Hash and keep one copy of the binary and its ransom note"
+    auto_execute: false
+  - id: verify-outbreak-clean-state
+    action: "verify 0 active east-west spread traffic, 0 remaining binary/service artefacts, and clean EDR across restored segments over 48h-72h"
+    requires_approval: false
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only estate-wide post-recovery sweep"
+    auto_execute: false
+  - id: recover-restore-in-business-order
+    action: "rebuild or restore the infected machines from backups older than the first infection, in the order the business needs them back"
+    requires_approval: true
+    approver_role: [ciso]
+    reversible: false
+    blast_radius: data
+    service_impact: "data written after the backup is lost; services return in the agreed order"
+    precautions:
+      - "Restore only behind the spread block, and only machines patched against the exploit"
+      - "Scan each backup before restoring it"
+    auto_execute: false
+  - id: lessons-segmentation-patching
+    action: "segment estate on admin services, keep patch deadline + offline backup, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: true
+    approver_role: [ciso]
+    reversible: true
+    blast_radius: enterprise
+    service_impact: "a network and patching policy change across the estate"
+    precautions:
+      - "Plan the rollout in stages"
+    auto_execute: false

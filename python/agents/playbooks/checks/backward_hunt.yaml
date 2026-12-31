@@ -1,0 +1,154 @@
+domain: backward_hunt
+backward: true
+lookback_days: 365
+max_units: 10
+rare_hosts: 3
+created_rules: [win_eid_4720]
+
+checks:
+  - id: backward_hunt.seen_values
+    question: Which machines saw these values before the first alert, on which days, by the store's daily rollup?
+    applies_to: [value]
+    role: any
+    needs: [on_host, network]
+    sql: |
+      SELECT entity_id AS hostname, value_type, value, sum(hits) AS events,
+             min(concat(toString(first_seen), '||', value_type)) AS line,
+             max(concat(toString(last_seen), '||', value_type)) AS last_line
+      FROM {sightings}
+      WHERE {value}
+        AND {span}
+      GROUP BY hostname, value_type, value
+      ORDER BY line
+      LIMIT 200
+    reads:
+      - {fact: seen, take: lines, column: [value_type, value]}
+    supports: "The rollup names the days a value was seen, so the lake is read on those days alone."
+    refutes: "No row, on a rollup that holds the tenant's days: the value was not seen. The rollup holds hashes, names and public addresses; a path, a URI or an account is asked of the lake."
+    scope_exempt: true
+
+  - id: backward_hunt.coverage
+    question: Which kinds of record did these machines send before the first alert, from which day to which?
+    applies_to: [value]
+    role: any
+    needs: [on_host, network]
+    sql: |
+      SELECT entity_id AS hostname, kind, sum(events) AS records,
+             min(concat(toString(day), '||', kind)) AS line,
+             max(concat(toString(day), '||', kind)) AS last_line
+      FROM {coverage}
+      WHERE {value}
+        AND {span}
+      GROUP BY hostname, kind
+      ORDER BY line
+      LIMIT 200
+    reads:
+      - {fact: kinds, take: lines, column: [kind]}
+    supports: "A source collected on the days it reads: a zero there says the value was not seen."
+    refutes: "No record of the kind on the machine at that time: BLIND, not absent."
+    scope_exempt: true
+
+  - id: backward_hunt.file_hash
+    question: Was this hash written or run on any machine before the first alert?
+    applies_to: [value]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT hostname, lower(file_hash) AS written_hash, lower(process_hash) AS ran_hash, lower(file_path) AS path,
+             lower(process_name) AS writer, count() AS events, toString(min(ingest_ts)) AS ingested,
+             min(concat(toString(time), '|', ifNull(event_id, ''), '|', ifNull(rule_id, ''))) AS line
+      FROM {events}
+      WHERE {value}
+        AND {span}
+      GROUP BY hostname, written_hash, ran_hash, path, writer
+      ORDER BY line
+      LIMIT 50
+    reads:
+      - {fact: lines, take: lines, column: [written_hash, ran_hash, path, writer, ingested]}
+    supports: "The same hash, earlier: the file was on the estate before the first alert."
+    refutes: "No row where its source was collected. An empty file's hash is never asked."
+    scope_exempt: true
+
+  - id: backward_hunt.file_path
+    question: Who wrote this path on this machine before the first alert?
+    applies_to: [value]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT hostname, lower(file_path) AS path, lower(process_name) AS writer, lower(file_hash) AS written_hash,
+             count() AS events, toString(min(ingest_ts)) AS ingested,
+             min(concat(toString(time), '|', ifNull(event_id, ''), '|', ifNull(rule_id, ''))) AS line
+      FROM {events}
+      WHERE {value}
+        AND {span}
+      GROUP BY hostname, path, writer, written_hash
+      ORDER BY line
+      LIMIT 50
+    reads:
+      - {fact: lines, take: lines, column: [path, writer, written_hash, ingested]}
+    supports: "The same path written by the same process on the same machine, earlier: the file the attacker uses was planted then."
+    refutes: "The same name written by another process is another file: an old legitimate one, not this."
+    scope_exempt: true
+
+  - id: backward_hunt.request
+    question: Which clients asked this path of this server before the first alert, with which method and answer?
+    applies_to: [value]
+    role: any
+    needs: [web]
+    sql: |
+      SELECT hostname, lower(http_method) AS method, url_path, src_ip, http_user_agent, http_status, count() AS events,
+             toString(min(ingest_ts)) AS ingested,
+             min(concat(toString(time), '|', ifNull(event_id, ''), '|', ifNull(rule_id, ''))) AS line
+      FROM {events}
+      WHERE {value}
+        AND {span}
+      GROUP BY hostname, method, url_path, src_ip, http_user_agent, http_status
+      ORDER BY line
+      LIMIT 50
+    reads:
+      - {fact: lines, take: lines, column: [method, url_path, src_ip, http_user_agent, http_status, ingested]}
+    supports: "The same request pattern, earlier: the same method on the same path of the same server, from the same client or agent."
+    refutes: "The path asked by other clients with other agents is the page's ordinary use."
+    scope_exempt: true
+
+  - id: backward_hunt.account
+    question: Where was this account created or acted on before the first alert?
+    applies_to: [value]
+    role: any
+    needs: [on_host, domain_controller, idp]
+    sql: |
+      SELECT hostname, lower(target_user) AS target, target_uid, rule_id, count() AS events,
+             toString(min(ingest_ts)) AS ingested,
+             min(concat(toString(time), '|', ifNull(event_id, ''), '|', ifNull(rule_id, ''))) AS line
+      FROM {events}
+      WHERE {value}
+        AND {span}
+      GROUP BY hostname, target, target_uid, rule_id
+      ORDER BY line
+      LIMIT 50
+    reads:
+      - {fact: lines, take: lines, column: [target, target_uid, rule_id, ingested]}
+    supports: "The account's creation, earlier than the first alert: it was planted then."
+    refutes: "No creation line. Other activity on it says it existed, not who made it."
+    scope_exempt: true
+
+  - id: backward_hunt.address
+    question: Did this machine reach this address or name before the first alert, on which port?
+    applies_to: [value]
+    role: any
+    needs: [network, on_host]
+    sql: |
+      SELECT hostname, dst_ip, dst_port, lower(dns_query) AS query, count() AS events,
+             toString(min(ingest_ts)) AS ingested,
+             min(concat(toString(time), '|', ifNull(event_id, ''), '|', ifNull(rule_id, ''))) AS line
+      FROM {events}
+      WHERE {value}
+        AND {span}
+      GROUP BY hostname, dst_ip, dst_port, query
+      ORDER BY line
+      LIMIT 50
+    reads:
+      - {fact: lines, take: lines, column: [dst_ip, dst_port, query, ingested]}
+    supports: "The same machine reached the same address and port, or looked up the same name, earlier: the channel was open then."
+    refutes: "No row where the machine's connection records were collected."
+    scope_exempt: true

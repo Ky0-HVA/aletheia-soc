@@ -1,0 +1,46 @@
+name: kube_rbac_drift
+title: "K8s RBAC drift — new ClusterRoleBindings outside baseline window"
+hypothesis: |
+  Outside the change-window (Mon-Fri 09-17 UTC), a ClusterRoleBinding
+  is created. Often the leading signal of K8s privilege escalation
+  via compromised ServiceAccount.
+mitre_tactics:    ["TA0004"]
+mitre_techniques: ["T1078.001"]
+playbook:         cloud
+schedule:         "15 */4 * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    user_name,
+    user_key,
+    user_key_basis,
+    JSONExtractString(raw, 'objectRef', 'name')      AS binding_name,
+    JSONExtractString(raw, 'objectRef', 'namespace') AS namespace,
+    coalesce(JSONExtractString(raw, 'sim_run_id'), '')   AS sim_run_id,
+    coalesce(JSONExtractString(raw, 'sim_scenario'), '') AS sim_scenario,
+    time,
+    time AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND match(rule_id, '^(create|update|patch):clusterrolebindings$')
+    AND ( {{ local_dow }} IN (6, 7)
+       OR {{ local_hour }}  NOT BETWEEN 9 AND 17 )
+severity_expr: "4"
+iris:
+  case_title: "Off-hours RBAC drift — {{ binding_name }} ({{ tenant_id }})"
+  classification: "Privilege escalation"
+fixtures:
+  positive:
+    why: "a cluster-wide binding created outside working hours"
+    event:
+      rule_id: "create:clusterrolebindings"
+      user_name: dev.contractor
+      hostname: k3s-cp
+  negative:
+    - why: "a namespaced RoleBinding is not cluster-wide — the scope is the whole hypothesis"
+      event:
+        rule_id: "create:rolebindings"
+        user_name: dev.contractor
+        hostname: k3s-cp

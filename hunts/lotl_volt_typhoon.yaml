@@ -1,0 +1,50 @@
+name: lotl_volt_typhoon
+title: "Living-off-the-Land — Volt-Typhoon LOLBin toolkit (30d window)"
+hypothesis: |
+  A single (host, user) pair executes ≥5 distinct LOLBins (netsh,
+  wmic, ntdsutil, ldifde, reg.exe save, vssadmin, schtasks) over a
+  30-day rolling window. Each bin is benign in isolation; the full
+  toolkit on one box is APT toolkit signature.
+mitre_tactics:    ["TA0002", "TA0006", "TA0007"]
+mitre_techniques: ["T1003.002", "T1218", "T1059.001"]
+playbook:         endpoint
+schedule:         "0 * * * *"
+tenants:          ["all"]
+lookback_days:    30
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    -- Identify the toolkit member by the KEYWORD that matched, not by "the text after the last
+    -- backslash": a real command line carries paths in its ARGUMENTS (`ntdsutil … "create full
+    -- c:\temp"`), so the tail heuristic returned `temp"` / `"` and counted junk as distinct tools.
+    groupUniqArray(replaceOne(extract(lower(rule_description), '(netsh|wmic|ntdsutil|ldifde|reg(?:\\.exe)? save|vssadmin|schtasks)'), '.exe', '')) AS lolbins,
+    length(groupUniqArray(replaceOne(extract(lower(rule_description), '(netsh|wmic|ntdsutil|ldifde|reg(?:\\.exe)? save|vssadmin|schtasks)'), '.exe', ''))) AS bin_count,
+    count() AS total_events,
+    {{ provenance }},
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    -- No vendor filter: the LOLBin regex below IS the discriminator, and this telemetry arrives
+    -- from ANY endpoint source carrying a command line — Sysmon EID 1 (direct or shipped by
+    -- Wazuh/rustinel), Security 4688, CrowdStrike ImageFileName+CommandLine. This was
+    -- `aletheia_vendor = 'microsoft'`: the VALUE was right (the os_windows mapper rewrites
+    -- .aletheia.vendor to the OCSF vendor_name 'microsoft') but the COLUMN does not exist in the
+    -- lake, so the hunt errored (CH code 47) instead of hunting. Pinning one vendor would also
+    -- have excluded the same activity arriving from a different agent.
+    -- `reg(?:\.exe)? save`: Windows logs the IMAGE (`reg.exe save HKLM\SAM`), so the old bare
+    -- `reg save` never matched a real 4688 — the SAM/SYSTEM hive dumps, the most incriminating
+    -- pair in the toolkit, were silently excluded from the hunt.
+    -- Process records only: the `sys` tenant's query audit holds the agents' own checks in
+    -- rule_description, and together they name five of these binaries.
+    AND class_uid = 1007
+    AND match(lower(rule_description), '(netsh|wmic|ntdsutil|ldifde|reg(?:\\.exe)? save|vssadmin|schtasks)')
+  GROUP BY hostname, user_key, ifNull(user_key, user_name)
+  HAVING bin_count >= 5
+severity_expr: "5 if bin_count >= 7 else 4"
+iris:
+  case_title: "LOTL toolkit — {{ hostname }}/{{ actor }} ({{ tenant_id }})"
+  classification: "APT — Living-off-the-Land"

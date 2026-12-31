@@ -1,0 +1,94 @@
+name: pod_mining_pool
+title: "Pod talking to a crypto-mining pool"
+hypothesis: |
+  A miner announces itself: its own stdout names the pool as a `stratum+tcp://`
+  (or ssl/tls) URI and prints share and job lines, and the pool's name goes
+  through CoreDNS before the first connection. Either row in one origin is the
+  finding; nothing in a cluster talks Stratum for a legitimate reason. The
+  finding pivots on the pod's IP (`src_ip`): `kubernetes.pod_ip` for a stdout
+  line, the client IP inside a CoreDNS query line.
+
+  The pool-name list is the public pools seen in container-miner incidents and
+  will drift; a private pool on an IP literal shows only through the stdout
+  shape or a network sensor. A word like `randomx` alone is not read, since
+  libraries and tests name the algorithm. The SOC's own agent and MCP tool
+  pods (kira, vera, tora, ollama, and every pod labelled ai-agent or mcp-tool,
+  the only pods whose stdout the SOC cluster collects) quote what they
+  investigate, so their lines are not read. On the SOC cluster itself a miner is
+  read by the Falco rule `Crypto miner executed in a container`, not here.
+mitre_tactics:    ["TA0040"]
+mitre_techniques: ["T1496"]
+playbook:         container
+schedule:         "45 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    if(rule_id = 'k8s-pod-coredns',
+       extract(rule_description, '\\] \\[?([0-9A-Fa-f.:]+?)\\]?:[0-9]+ '),
+       JSONExtractString(raw, 'kubernetes', 'pod_ip'))  AS src_ip,
+    arrayFilter(p -> p != '/', groupUniqArray(if(rule_id = 'k8s-pod-coredns', '/',
+      concat(JSONExtractString(raw, 'kubernetes', 'pod_namespace'), '/', JSONExtractString(raw, 'kubernetes', 'pod_name'))))) AS pods,
+    anyIf(hostname, rule_id != 'k8s-pod-coredns')        AS hostname,
+    groupUniqArray(if(rule_id = 'k8s-pod-coredns',
+                      extract(rule_description, ' IN ([^ ]+) '),
+                      rule_description))                 AS evidence,
+    count()                                              AS lines,
+    {{ provenance }},
+    min(time)                                            AS first_seen,
+    max(time)                                            AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND startsWith(rule_id, 'k8s-pod-')
+    -- The SOC's own agent and MCP tool pods quote what they investigate; their lines are words, not
+    -- traffic. Named by container for the agents and by the label the collector selects them on, and only
+    -- in the SOC's own namespace of its own tenant: a container name and a pod label are the workload's to
+    -- choose, so anywhere else a miner named `vera` or labelled `mcp-tool` passed (review 2026-11-12 A6).
+    AND NOT (tenant_id = 'sys' AND JSONExtractString(raw, 'kubernetes', 'pod_namespace') = 'aletheia'
+             AND (rule_id IN ('k8s-pod-kira', 'k8s-pod-vera', 'k8s-pod-tora', 'k8s-pod-ollama')
+                  OR JSONExtractString(raw, 'kubernetes', 'pod_labels', 'component') IN ('ai-agent', 'mcp-tool')))
+    AND ( match(lowerUTF8(rule_description), 'stratum2?\\+(tcp|ssl|tls)://')
+       OR match(lowerUTF8(rule_description), '(new job from [a-z0-9.-]+:[0-9]+|accepted \\([0-9]+/[0-9]+\\) diff [0-9])')
+       -- A CoreDNS query line: `"A IN <name>. udp …"`.
+       OR match(lowerUTF8(rule_description), '"[a-z0-9]+ in [a-z0-9.-]*(minexmr|supportxmr|moneroocean|hashvault|nanopool|2miners|f2pool|c3pool|herominers|nicehash|unmineable|minergate|xmrpool|monerohash|xmrig)[a-z0-9.-]*\\. ') )
+  GROUP BY src_ip
+  HAVING lines >= 1 AND src_ip != ''
+severity_expr: "5"
+iris:
+  case_title: "Pod talking to a mining pool — {{ src_ip }} ({{ tenant_id }})"
+  classification: "Resource hijacking"
+fixtures:
+  positive:
+    why: "a miner's stdout naming its pool by Stratum URI"
+    event:
+      class_uid: 0
+      rule_id: k8s-pod-miner
+      rule_description: "[2026-11-03 10:00:01.123]  net      use pool stratum+tcp://pool.example.net:4444  203.0.113.7"
+      raw: {container: miner, kubernetes: {pod_namespace: default, pod_name: miner-7d9c, pod_ip: 10.42.0.31}}
+  negative:
+    - why: "an application naming the algorithm in a dependency banner is not a miner"
+      event:
+        class_uid: 0
+        rule_id: k8s-pod-api
+        rule_description: "loaded hash backends: sha256, blake2b, randomx (disabled)"
+        raw: {container: api, kubernetes: {pod_namespace: default, pod_name: api-5f6b, pod_ip: 10.42.0.32}}
+    - why: "a CoreDNS query for an ordinary package mirror is not a pool lookup"
+      event:
+        class_uid: 0
+        rule_id: k8s-pod-coredns
+        rule_description: '[INFO] 10.42.0.12:51234 - 4321 "A IN deb.debian.org. udp 33 false 512" NOERROR qr,rd,ra 120 0.003s'
+        raw: {container: coredns, kubernetes: {pod_namespace: kube-system, pod_name: coredns-6799, pod_ip: 10.42.0.2}}
+    - why: "VERA's pod log quoting the URI it searched for is the agent's words, not a miner"
+      event:
+        class_uid: 0
+        tenant_id: sys
+        rule_id: k8s-pod-vera
+        rule_description: "INFO:aletheia.vera:[vera] act ch_sql — SELECT hostname FROM soc.events_all WHERE rule_description ILIKE '%stratum+tcp://%'"
+        raw: {container: vera, kubernetes: {pod_namespace: aletheia, pod_name: vera-agent-0, pod_ip: 10.42.0.40}}
+    - why: "a CoreDNS line is only a pool lookup when the name is a pool's"
+      event:
+        class_uid: 0
+        rule_id: k8s-pod-coredns
+        rule_description: '[INFO] 10.42.0.12:51234 - 4321 "A IN api.github.com. udp 33 false 512" NOERROR qr,rd,ra 120 0.003s'
+        raw: {container: coredns, kubernetes: {pod_namespace: kube-system, pod_name: coredns-6799, pod_ip: 10.42.0.2}}

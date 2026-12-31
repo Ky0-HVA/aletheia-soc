@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: chatops, namespace: aletheia, labels: { app: chatops, component: chatops } }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: chatops } }
+  template:
+    metadata: { labels: { app: chatops, component: chatops } }
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: app
+        image: aletheia-soc/python-tools:v0.1.0
+        imagePullPolicy: IfNotPresent
+        command: ["python", "-m", "chatops.app"]
+        securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+        env:
+        - { name: PYTHONDONTWRITEBYTECODE, value: "1" }
+        - { name: IRIS_MCP_URL,      value: "http://iris-mcp.aletheia.svc.cluster.local:8084/mcp" }
+        - { name: BRIDGE_HEALTH_URL, value: "http://cep-iris-bridge.aletheia.svc.cluster.local:8080/health" }
+        - { name: CHATOPS_NOTIFY_BANDS,    value: "P1,P2" }
+        - { name: CHATOPS_PLATFORM_TENANT, value: "sys" }
+        - { name: CHATOPS_PROGRESS_GAP_S,  value: "60" }
+        - { name: CHATOPS_ANALYST_SLA_OFF, value: "lab,range" }
+        - { name: CHATOPS_TELEGRAM_TOKEN, valueFrom: { secretKeyRef: { name: telegram-chatops, key: bot-token, optional: true } } }
+        - { name: CHATOPS_CHATS,          valueFrom: { secretKeyRef: { name: telegram-chatops, key: chats,     optional: true } } }
+        - { name: CHATOPS_IRIS_URL,       valueFrom: { secretKeyRef: { name: telegram-chatops, key: iris-url,  optional: true } } }
+        volumeMounts:
+        - { name: tmp, mountPath: /tmp }
+        resources: { requests: { memory: 96Mi, cpu: 20m }, limits: { memory: 256Mi, cpu: 250m } }
+      volumes:
+      - { name: tmp, emptyDir: { sizeLimit: 16Mi } }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: chatops-allow, namespace: aletheia }
+spec:
+  podSelector: { matchLabels: { app: chatops } }
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: iris-mcp } } }]
+    ports: [{ protocol: TCP, port: 8084 }]
+  - to: [{ podSelector: { matchLabels: { app: cep-iris-bridge } } }]
+    ports: [{ protocol: TCP, port: 8080 }]
+  - to:
+    - ipBlock: { cidr: 91.105.192.0/23 }
+    - ipBlock: { cidr: 91.108.4.0/22 }
+    - ipBlock: { cidr: 91.108.8.0/22 }
+    - ipBlock: { cidr: 91.108.12.0/22 }
+    - ipBlock: { cidr: 91.108.16.0/22 }
+    - ipBlock: { cidr: 91.108.20.0/22 }
+    - ipBlock: { cidr: 91.108.56.0/22 }
+    - ipBlock: { cidr: 149.154.160.0/20 }
+    - ipBlock: { cidr: 185.76.151.0/24 }
+    ports: [{ protocol: TCP, port: 443 }]

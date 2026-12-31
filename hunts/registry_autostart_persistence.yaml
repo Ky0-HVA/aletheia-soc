@@ -1,0 +1,71 @@
+name: registry_autostart_persistence
+title: "Autostart registry key written (Run, Winlogon, IFEO, LSA, AppInit)"
+hypothesis: |
+  Nearly every commodity and hands-on-keyboard backdoor leaves a registry
+  autostart entry. This is the single largest persistence surface on Windows
+  and the platform could not see it at all: Sysmon 12/13/14 already arrived,
+  but the key and value sat inside `raw` under a per-vendor path, so no hunt
+  could be written against them.
+
+  Answers "was a backdoor ever installed on this host" for the ASEP classes
+  that live in the registry — T1547.001 Run keys, T1547.004 Winlogon,
+  T1546.012 IFEO, T1547.005 LSA security packages, T1546.010 AppInit_DLLs.
+mitre_tactics:    ["TA0003", "TA0005"]
+mitre_techniques: ["T1547.001", "T1547.004", "T1547.005", "T1546.010", "T1546.012"]
+playbook:         endpoint
+schedule:         "17 */4 * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    reg_key,
+    any(reg_value) AS written_value,
+    count()   AS hits,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND reg_key != ''
+    AND ( positionCaseInsensitive(reg_key, 'currentversion\\run') > 0
+       OR positionCaseInsensitive(reg_key, 'currentversion\\policies\\explorer\\run') > 0
+       OR positionCaseInsensitive(reg_key, 'winlogon\\shell') > 0
+       OR positionCaseInsensitive(reg_key, 'winlogon\\userinit') > 0
+       OR positionCaseInsensitive(reg_key, 'image file execution options') > 0
+       OR positionCaseInsensitive(reg_key, 'appinit_dlls') > 0
+       OR positionCaseInsensitive(reg_key, 'lsa\\security packages') > 0
+       OR positionCaseInsensitive(reg_key, 'lsa\\notification packages') > 0
+       OR positionCaseInsensitive(reg_key, 'print\\monitors') > 0
+       OR positionCaseInsensitive(reg_key, 'networkprovider\\order') > 0 )
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), reg_key
+  HAVING hits >= 1
+severity_expr: "4"
+iris:
+  case_title: "Autostart registry write — {{ hostname }} ({{ tenant_id }})"
+  classification: "Persistence"
+fixtures:
+  positive:
+    why: "a Run key pointed at a binary in a user-writable directory"
+    event:
+      rule_id: win_eid_13
+      reg_key: 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\Updater'
+      reg_value: 'C:\Users\Public\svc-update.exe'
+      hostname: srv01
+  negative:
+    - why: "a registry write outside every autostart location"
+      event:
+        rule_id: win_eid_13
+        reg_key: 'HKCU\Software\Microsoft\Office\16.0\Word\Options'
+        reg_value: '1'
+        hostname: srv01
+    - why: "a process event with no registry key at all"
+      event:
+        rule_id: win_eid_1
+        process_name: cmd.exe
+        parent_process_name: explorer.exe
+        hostname: srv01

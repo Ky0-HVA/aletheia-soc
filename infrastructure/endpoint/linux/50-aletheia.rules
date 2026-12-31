@@ -1,0 +1,600 @@
+# =============================================================================
+# Aletheia SOC — Production Linux Auditd Ruleset (50-aletheia.rules)
+# Install  : sudo install -m 0640 50-aletheia.rules /etc/audit/rules.d/
+# Load     : sudo augenrules --load && sudo auditctl -l | grep -c -- '-k '
+# OS       : Debian/Ubuntu, RHEL/Rocky/Alma, Arch Linux (x86_64)
+# Pipeline : auditd -> Wazuh agent / Vector (key emitted as `audit-<key>`)
+# Note     : `-D` is intentionally omitted here so base rules (`10-*`) and
+#            Wazuh FIM whodata watches (`audit-wazuh-w`) are not flushed.
+# =============================================================================
+
+# Kernel backlog buffer — increase if dmesg reports "audit: backlog limit exceeded"
+-b 8192
+
+# Failure mode: 0=silent  1=printk (recommended)  2=panic
+-f 1
+
+# Ignore errors caused by missing binaries/paths on a given Linux distribution
+-i
+
+
+# =============================================================================
+# FILTERS — evaluated first; auditd is first-match for never/exclude
+# =============================================================================
+
+## Drop CWD records (low signal when execve/path records are collected)
+-a always,exclude -F msgtype=CWD
+
+## Drop TLS/SSH session ephemeral key lifecycle chatter
+-a always,exclude -F msgtype=CRYPTO_KEY_USER
+
+## Drop cron daemon SELinux chatter (if crond_t is active)
+-a never,user  -F subj_type=crond_t
+-a never,exit  -F subj_type=crond_t
+
+## Drop high-volume LVM lock dir activity
+## Note: /dev/shm is deliberately NOT excluded because attackers stage/execute payloads there
+-a never,exit -F arch=b64 -F dir=/var/lock/lvm
+
+## Drop VMware Tools self-activity (comment out if unused)
+-a exit,never -F arch=b64 -S all -F exe=/usr/bin/vmtoolsd
+
+## Drop Aletheia / telemetry agent self-activity (prevents feedback loops)
+## wazuh-syscheckd is NOT here: at start it writes a file and waits for its own audit event. Without that event
+## who-data is off, (6642) and (6913) in ossec.log, and a changed file no longer names who changed it.
+-a never,exit -F arch=b64 -F exe=/var/ossec/bin/wazuh-agentd
+-a never,exit -F arch=b64 -F exe=/var/ossec/bin/wazuh-logcollector
+-a never,exit -F arch=b64 -F exe=/var/ossec/bin/wazuh-modulesd
+-a never,exit -F arch=b64 -F exe=/usr/bin/falco
+-a never,exit -F arch=b64 -F exe=/usr/bin/vector
+-a never,exit -F arch=b64 -F exe=/usr/share/auditbeat/bin/auditbeat
+
+
+# =============================================================================
+# ALETHEIA CORE L0 KERNEL / FILELESS / EBPF TELEMETRY
+# Placed first so keys `module-load`, `module-unload`, `ptrace-attach`,
+# `ptrace-poke`, `memfd-create`, and `bpf` always fire consistently.
+# =============================================================================
+
+## Kernel modules loaded or removed — T1547.006
+-a always,exit -F arch=b64 -S init_module,finit_module -k module-load
+-a always,exit -F arch=b32 -S init_module,finit_module -k module-load
+-a always,exit -F arch=b64 -S delete_module            -k module-unload
+-a always,exit -F arch=b32 -S delete_module            -k module-unload
+
+## Cross-process memory injection (PTRACE_ATTACH=0x10, SEIZE=0x4206, POKETEXT=0x4, POKEDATA=0x5) — T1055.008
+-a always,exit -F arch=b64 -S ptrace -F a0=0x10   -k ptrace-attach
+-a always,exit -F arch=b64 -S ptrace -F a0=0x4206 -k ptrace-attach
+-a always,exit -F arch=b64 -S ptrace -F a0=0x4    -k ptrace-poke
+-a always,exit -F arch=b64 -S ptrace -F a0=0x5    -k ptrace-poke
+
+## In-memory fileless execution (T1620) and eBPF rootkits (T1014)
+-a always,exit -F arch=b64 -S memfd_create -k memfd-create
+-a always,exit -F arch=b32 -S memfd_create -k memfd-create
+## a0=1 and a0=2 read and write a map, which a sensor repeats several times a second. Every other command is kept:
+## load, attach, pin. A program cannot reach a map before one of those.
+-a always,exit -F arch=b64 -S bpf -F a0!=1 -F a0!=2 -k bpf
+
+
+# =============================================================================
+# SELF AUDITING
+# =============================================================================
+
+-w /etc/audit/        -p wa -k soc_auditconfig
+-w /etc/libaudit.conf -p wa -k soc_auditconfig
+-w /etc/audisp/       -p wa -k soc_auditconfig
+
+
+# =============================================================================
+# KERNEL & SYSTEM INTEGRITY
+# =============================================================================
+
+## Kernel parameters — T1562.001
+-w /etc/sysctl.conf -p wa -k soc_T1562_sysctl
+-w /etc/sysctl.d    -p wa -k soc_T1562_sysctl
+
+## Module management CLI tools & config — T1547.006
+-a always,exit -F perm=x -F auid!=-1 -F path=/sbin/insmod   -k soc_T1547_kmod
+-a always,exit -F perm=x -F auid!=-1 -F path=/sbin/modprobe -k soc_T1547_kmod
+-a always,exit -F perm=x -F auid!=-1 -F path=/sbin/rmmod    -k soc_T1547_kmod
+-a always,exit -F path=/bin/kmod -F perm=x                  -k soc_T1547_kmod
+-w /etc/modprobe.conf -p wa -k soc_modprobe_config
+-w /etc/modprobe.d    -p wa -k soc_modprobe_config
+
+## KExec live kernel replacement — T1601.001
+-a always,exit -F arch=b64 -S kexec_load -k soc_T1601_kexec
+-w /sbin/kexec     -p x -k soc_T1601_kexec
+-w /usr/sbin/kexec -p x -k soc_T1601_kexec
+
+## Special device creation
+-a always,exit -F arch=b64 -S mknodat -k soc_special_files
+-a always,exit -F arch=b32 -S mknodat -k soc_special_files
+
+## Mount operations (attributable only) — T1052
+-a always,exit -F arch=b64 -S mount -S umount2 -F auid!=-1 -k soc_T1052_mount
+-a always,exit -F arch=b32 -S mount -S umount2 -F auid!=-1 -k soc_T1052_mount
+-a always,exit -F path=/sbin/mount.nfs     -F perm=x -F auid>=500 -F auid!=4294967295 -k soc_T1052_mount_nfs
+-a always,exit -F path=/usr/sbin/mount.nfs -F perm=x -F auid>=500 -F auid!=4294967295 -k soc_T1052_mount_nfs
+
+## Swap changes (attributable only)
+-a always,exit -F arch=b64 -S swapon -S swapoff -F auid!=-1 -k soc_swap
+-a always,exit -F arch=b32 -S swapon -S swapoff -F auid!=-1 -k soc_swap
+
+## Time manipulation — T1070.006 Timestomp
+-a always,exit -F arch=b64 -S adjtimex -S settimeofday -S clock_settime -k soc_T1070_timestomp
+-a always,exit -F arch=b32 -S adjtimex -S settimeofday -S clock_settime -k soc_T1070_timestomp
+-w /etc/localtime -p wa -k soc_T1070_timestomp
+
+## SELinux / AppArmor MAC policy changes — T1562.001
+-w /etc/selinux/  -p wa -k soc_T1562_mac_policy
+-w /etc/apparmor.d/ -p wa -k soc_T1562_mac_policy
+
+## CA trust store manipulation — T1553.004
+-w /usr/bin/update-ca-trust         -p x  -k soc_T1553_ca_trust
+-w /usr/sbin/update-ca-certificates -p x  -k soc_T1553_ca_trust
+-w /usr/local/share/ca-certificates -p wa -k soc_T1553_ca_trust
+-w /usr/share/ca-certificates       -p wa -k soc_T1553_ca_trust
+
+
+# =============================================================================
+# PERSISTENCE & STARTUP (T1547, T1053, T1037, T1543, T1574, T1546)
+# =============================================================================
+
+## Cron scheduled tasks — T1053.003
+-w /etc/cron.allow   -p wa -k soc_T1053_cron
+-w /etc/cron.deny    -p wa -k soc_T1053_cron
+-w /etc/cron.d/      -p wa -k soc_T1053_cron
+-w /etc/cron.daily/  -p wa -k soc_T1053_cron
+-w /etc/cron.hourly/ -p wa -k soc_T1053_cron
+-w /etc/cron.monthly/ -p wa -k soc_T1053_cron
+-w /etc/cron.weekly/ -p wa -k soc_T1053_cron
+-w /etc/crontab      -p wa -k soc_T1053_cron
+-w /var/spool/cron/  -p wa -k soc_T1053_cron
+
+## Systemd service persistence — T1543.002
+-w /bin/systemctl    -p x  -k soc_T1543_systemd
+-w /usr/bin/systemctl -p x -k soc_T1543_systemd
+-w /etc/systemd/     -p wa -k soc_T1543_systemd
+-w /usr/lib/systemd  -p wa -k soc_T1543_systemd
+
+## Systemd generators — T1543.002
+-w /etc/systemd/system-generators/          -p wa -k soc_T1543_systemd_gen
+-w /usr/local/lib/systemd/system-generators/ -p wa -k soc_T1543_systemd_gen
+-w /usr/lib/systemd/system-generators       -p wa -k soc_T1543_systemd_gen
+-w /etc/systemd/user-generators/            -p wa -k soc_T1543_systemd_gen
+-w /usr/local/lib/systemd/user-generators/  -p wa -k soc_T1543_systemd_gen
+-w /lib/systemd/system-generators/          -p wa -k soc_T1543_systemd_gen
+
+## Init scripts — T1037.004
+-w /etc/inittab -p wa -k soc_T1037_init
+-w /etc/init.d/ -p wa -k soc_T1037_init
+-w /etc/init/   -p wa -k soc_T1037_init
+
+## Dynamic linker hijack via LD_PRELOAD — T1574.006
+-w /etc/ld.so.conf    -p wa -k soc_T1574_ld_preload
+-w /etc/ld.so.conf.d  -p wa -k soc_T1574_ld_preload
+-w /etc/ld.so.preload -p wa -k soc_T1574_ld_preload
+
+## Shell profile persistence — T1546.004
+-w /etc/profile.d/ -p wa -k soc_T1546_shell_profile
+-w /etc/profile    -p wa -k soc_T1546_shell_profile
+-w /etc/shells     -p wa -k soc_T1546_shell_profile
+-w /etc/bashrc     -p wa -k soc_T1546_shell_profile
+-w /etc/csh.cshrc  -p wa -k soc_T1546_shell_profile
+-w /etc/csh.login  -p wa -k soc_T1546_shell_profile
+-w /etc/fish/      -p wa -k soc_T1546_shell_profile
+-w /etc/zsh/       -p wa -k soc_T1546_shell_profile
+
+## Stunnel encrypted tunneling — T1572
+-w /usr/sbin/stunnel -p x -k soc_T1572_stunnel
+-w /usr/bin/stunnel  -p x -k soc_T1572_stunnel
+
+
+# =============================================================================
+# IDENTITY & ACCESS MANAGEMENT (T1003, T1078, T1098, T1136, T1556)
+# =============================================================================
+
+## Password/account databases — T1003.008
+-w /etc/group            -p wa -k soc_T1003_passwd_db
+-w /etc/passwd           -p wa -k soc_T1003_passwd_db
+-w /etc/gshadow          -p wa -k soc_T1003_passwd_db
+-w /etc/shadow           -p wa -k soc_T1003_passwd_db
+-w /etc/security/opasswd -p wa -k soc_T1003_passwd_db
+
+## Sudoers modification — T1548.003
+-w /etc/sudoers    -p wa -k soc_T1548_sudoers
+-w /etc/sudoers.d/ -p wa -k soc_T1548_sudoers
+-a always,exit -F arch=b64 -F path=/etc/sudoers -S openat -F auid>=1000 -F auid!=4294967295 -k soc_T1548_sudoers
+-a always,exit -F arch=b32 -F path=/etc/sudoers -S openat -F auid>=1000 -F auid!=4294967295 -k soc_T1548_sudoers
+
+## Account & credential management — T1098 / T1136.001
+-w /usr/bin/passwd    -p x -k soc_T1098_passwd
+-w /usr/sbin/groupadd -p x -k soc_T1136_account_mgmt
+-w /usr/sbin/groupmod -p x -k soc_T1136_account_mgmt
+-w /usr/sbin/addgroup -p x -k soc_T1136_account_mgmt
+-w /usr/sbin/useradd  -p x -k soc_T1136_account_mgmt
+-w /usr/sbin/userdel  -p x -k soc_T1136_account_mgmt
+-w /usr/sbin/usermod  -p x -k soc_T1136_account_mgmt
+-w /usr/sbin/adduser  -p x -k soc_T1136_account_mgmt
+
+## Login config & session tracking
+-w /etc/login.defs   -p wa -k soc_login_config
+-w /etc/securetty    -p wa -k soc_login_config
+-w /var/log/faillog  -p wa -k soc_login_config
+-w /var/log/lastlog  -p wa -k soc_login_config
+-w /var/log/tallylog -p wa -k soc_login_config
+-w /var/run/utmp     -p wa -k soc_session
+-w /var/log/btmp     -p wa -k soc_session
+-w /var/log/wtmp     -p wa -k soc_session
+
+## PAM — Pluggable Authentication Modules — T1556.003
+-w /etc/pam.d/                     -p wa -k soc_T1556_pam
+-w /etc/security/limits.conf       -p wa -k soc_T1556_pam
+-w /etc/security/limits.d          -p wa -k soc_T1556_pam
+-w /etc/security/pam_env.conf      -p wa -k soc_T1556_pam
+-w /etc/security/namespace.conf    -p wa -k soc_T1556_pam
+-w /etc/security/namespace.d       -p wa -k soc_T1556_pam
+-w /etc/security/namespace.init    -p wa -k soc_T1556_pam
+-w /usr/lib64/security/pam_unix.so -p wa -k soc_T1556_pam
+
+## SSH configuration & root SSH key tampering — T1098.004
+-w /etc/ssh/sshd_config   -p wa  -k soc_T1098_ssh_config
+-w /etc/ssh/sshd_config.d -p wa  -k soc_T1098_ssh_config
+-w /root/.ssh             -p wrxa -k soc_root_ssh_key
+
+## SSSD auth helpers & mail relay config
+-a always,exit -F path=/usr/libexec/sssd/p11_child     -F perm=x -F auid>=500 -F auid!=4294967295 -k soc_sssd
+-a always,exit -F path=/usr/libexec/sssd/krb5_child    -F perm=x -F auid>=500 -F auid!=4294967295 -k soc_sssd
+-a always,exit -F path=/usr/libexec/sssd/ldap_child    -F perm=x -F auid>=500 -F auid!=4294967295 -k soc_sssd
+-a always,exit -F path=/usr/libexec/sssd/selinux_child -F perm=x -F auid>=500 -F auid!=4294967295 -k soc_sssd
+-a always,exit -F path=/usr/libexec/sssd/proxy_child   -F perm=x -F auid>=500 -F auid!=4294967295 -k soc_sssd
+-w /etc/aliases  -p wa -k soc_mail_config
+-w /etc/postfix/ -p wa -k soc_mail_config
+-w /etc/exim4/   -p wa -k soc_mail_config
+
+
+# =============================================================================
+# NETWORK CONFIGURATION (T1016, T1036, T1071)
+# =============================================================================
+
+-a always,exit -F arch=b64 -S sethostname -S setdomainname -k soc_T1036_hostname
+-a always,exit -F arch=b32 -S sethostname -S setdomainname -k soc_T1036_hostname
+-w /etc/hostname    -p wa -k soc_T1036_hostname
+-w /etc/hosts       -p wa -k soc_T1071_dns
+-w /etc/resolv.conf -p wa -k soc_T1071_dns
+-w /etc/hosts.allow -p wa -k soc_T1071_dns
+-w /etc/hosts.deny  -p wa -k soc_T1071_dns
+-w /etc/sysconfig/network          -p wa -k soc_T1016_netconfig
+-w /etc/sysconfig/network-scripts  -p w  -k soc_T1016_netconfig
+-w /etc/network/                   -p wa -k soc_T1016_netconfig
+-a always,exit -F dir=/etc/NetworkManager/ -F perm=wa -k soc_T1016_netconfig
+-w /proc/sys/net/ipv4/ip_forward   -p wa -k soc_T1016_netconfig
+-w /etc/issue                      -p wa -k soc_etc_issue
+-w /etc/issue.net                  -p wa -k soc_etc_issue
+
+
+# =============================================================================
+# PRIVILEGE ESCALATION (T1548)
+# =============================================================================
+
+-w /bin/su         -p x -k soc_T1548_priv_esc
+-w /usr/bin/sudo   -p x -k soc_T1548_priv_esc
+-w /usr/bin/visudo -p x -k soc_T1548_priv_esc
+-w /usr/sbin/visudo -p x -k soc_T1548_priv_esc
+-w /usr/bin/pkexec -p x -k soc_T1548_pkexec
+-w /usr/bin/dbus-send -p x -k soc_T1548_dbus
+-w /usr/bin/gdbus     -p x -k soc_T1548_dbus
+-a always,exit -F path=/lib64/dbus-1/dbus-daemon-launch-helper     -F perm=x -F auid>=500 -F auid!=4294967295 -k soc_T1548_dbus
+-a always,exit -F path=/usr/lib64/dbus-1/dbus-daemon-launch-helper -F perm=x -F auid>=500 -F auid!=4294967295 -k soc_T1548_dbus
+-w /usr/bin/chmod      -p x -k soc_T1548_chmod
+-w /usr/sbin/chkconfig -p x -k soc_T1562_chkconfig
+-a always,exit -F path=/usr/bin/setfiles  -F perm=x -F auid>=500 -F auid!=4294967295 -k soc_setfiles
+-a always,exit -F path=/usr/sbin/setfiles -F perm=x -F auid>=500 -F auid!=4294967295 -k soc_setfiles
+
+## Admin snooping inside another user's home dir — T1548
+-a always,exit -F arch=b64 -F dir=/home -F uid=0 -F auid>=1000 -F auid!=4294967295 -C auid!=obj_uid -k soc_T1548_power_abuse
+-a always,exit -F arch=b32 -F dir=/home -F uid=0 -F auid>=1000 -F auid!=4294967295 -C auid!=obj_uid -k soc_T1548_power_abuse
+
+## Root command executions by interactive non-root logins — T1548
+-a always,exit -F arch=b64 -F euid=0 -F auid>=1000 -F auid!=-1 -S execve -k soc_T1548_rootcmd
+-a always,exit -F arch=b32 -F euid=0 -F auid>=1000 -F auid!=-1 -S execve -k soc_T1548_rootcmd
+
+## Power state changes
+-w /sbin/shutdown -p x -k soc_power_state
+-w /sbin/poweroff -p x -k soc_power_state
+-w /sbin/reboot   -p x -k soc_power_state
+-w /sbin/halt     -p x -k soc_power_state
+
+
+# =============================================================================
+# PROCESS INJECTION & TITLE MASQUERADING (T1055, T1036.004)
+# =============================================================================
+
+## Remaining ptrace register-injection / fallback checks after L0 attach/poke rules
+-a always,exit -F arch=b64 -S ptrace -F a0=0x6 -k soc_T1055_reg_inject
+-a always,exit -F arch=b64 -S ptrace           -k soc_T1055_ptrace
+-a always,exit -F arch=b32 -S ptrace           -k soc_T1055_ptrace
+
+## prctl PR_SET_NAME (a0=15) ONLY — process title masquerading without high-volume thread noise
+-a always,exit -F arch=b64 -S prctl -F a0=15 -k soc_T1036_prctl
+-a always,exit -F arch=b32 -S prctl -F a0=15 -k soc_T1036_prctl
+
+## IPC channels
+-a always,exit -F arch=b64 -S msgctl -S msgget -S semctl -S semget -S semop -S semtimedop -S shmctl -S shmget -k soc_ipc
+
+
+# =============================================================================
+# DAC PERMISSION MODIFICATIONS (T1222)
+# =============================================================================
+
+-a always,exit -F arch=b64 -S fchmod -S fchmodat -S fchown -S fchownat -S fremovexattr -S fsetxattr -S lremovexattr -S lsetxattr -S removexattr -S setxattr -F auid>=1000 -F auid!=-1 -k soc_T1222_perm_mod
+
+
+# =============================================================================
+# RECONNAISSANCE
+# =============================================================================
+
+## User/account/system/network/sandbox discovery
+-w /usr/bin/whoami   -p x -k soc_T1033_user_disc
+-w /usr/bin/id       -p x -k soc_T1033_user_disc
+-w /usr/bin/hostname -p x -k soc_T1033_user_disc
+-w /bin/hostname     -p x -k soc_T1033_user_disc
+-w /usr/bin/uname    -p x -k soc_T1033_user_disc
+
+-w /usr/bin/getent             -p x -k soc_T1087_acct_disc
+-w /usr/bin/who                -p x -k soc_T1087_acct_disc
+-w /usr/bin/users              -p x -k soc_T1087_acct_disc
+-w /usr/bin/groups             -p x -k soc_T1087_acct_disc
+-w /usr/bin/ldapsearch         -p x -k soc_T1087_acct_disc
+-w /usr/local/bin/ldapdomaindump -p x -k soc_T1087_acct_disc
+-a always,exit -F arch=b64 -F path=/etc/group -S openat -F auid>=1000 -F auid!=4294967295 -k soc_T1087_acct_disc
+-w /etc/gshadow -p r -k soc_T1087_acct_disc
+
+-w /usr/bin/lscpu       -p x -k soc_T1082_sysinfo
+-w /usr/bin/lsblk       -p x -k soc_T1082_sysinfo
+-w /usr/bin/fdisk       -p x -k soc_T1082_sysinfo
+-w /usr/bin/lsb_release -p x -k soc_T1082_sysinfo
+-w /etc/os-release      -p r -k soc_T1082_sysinfo
+-a always,exit -F arch=b64 -F path=/etc/hostname -S openat -F auid>=1000 -F auid!=4294967295 -k soc_T1082_sysinfo
+
+-w /usr/sbin/ifconfig  -p x -k soc_T1016_netdisc
+-w /bin/ip             -p x -k soc_T1016_netdisc
+-w /usr/bin/ip         -p x -k soc_T1016_netdisc
+-w /usr/sbin/route     -p x -k soc_T1016_netdisc
+-w /bin/sysctl         -p x -k soc_T1016_netdisc
+-w /usr/bin/sysctl     -p x -k soc_T1016_netdisc
+-w /bin/traceroute     -p x -k soc_T1016_netdisc
+-w /bin/tracepath      -p x -k soc_T1016_netdisc
+-w /usr/bin/traceroute -p x -k soc_T1016_netdisc
+-w /usr/bin/tracepath  -p x -k soc_T1016_netdisc
+
+-w /usr/sbin/arp      -p x -k soc_T1018_remote_disc
+-w /usr/bin/arp       -p x -k soc_T1018_remote_disc
+-w /usr/sbin/nslookup -p x -k soc_T1018_remote_disc
+-w /usr/bin/nslookup  -p x -k soc_T1018_remote_disc
+-w /usr/sbin/dig      -p x -k soc_T1018_remote_disc
+-w /usr/bin/dig       -p x -k soc_T1018_remote_disc
+-a always,exit -F arch=b64 -F path=/proc/net/tcp -S openat -F auid>=1000 -F auid!=4294967295 -k soc_T1018_remote_disc
+-a always,exit -F arch=b64 -F path=/proc/net/arp -S openat -F auid>=1000 -F auid!=4294967295 -k soc_T1018_remote_disc
+
+-w /usr/bin/netstat -p x -k soc_T1049_netconn
+-w /usr/bin/ss      -p x -k soc_T1049_netconn
+
+-w /usr/bin/showmount  -p x -k soc_T1135_share_disc
+-w /usr/sbin/showmount -p x -k soc_T1135_share_disc
+-w /usr/bin/exportfs   -p x -k soc_T1135_share_disc
+-w /usr/sbin/exportfs  -p x -k soc_T1135_share_disc
+-w /usr/bin/nmblookup  -p x -k soc_T1135_share_disc
+-w /usr/sbin/nmblookup -p x -k soc_T1135_share_disc
+-w /etc/exports        -p wa -k soc_T1135_share_disc
+-w /etc/fstab          -p wa -k soc_T1135_share_disc
+
+-w /usr/bin/ufw        -p x -k soc_T1518_sec_disc
+-w /usr/sbin/ufw       -p x -k soc_T1518_sec_disc
+-w /usr/bin/pfctl      -p x -k soc_T1518_sec_disc
+-w /usr/sbin/pfctl     -p x -k soc_T1518_sec_disc
+-w /usr/bin/getenforce -p x -k soc_T1518_sec_disc
+-w /usr/sbin/getenforce -p x -k soc_T1518_sec_disc
+
+-w /usr/bin/dmidecode           -p x -k soc_T1497_sandbox
+-w /usr/bin/facter              -p x -k soc_T1497_sandbox
+-w /usr/bin/lshw                -p x -k soc_T1497_sandbox
+-w /usr/bin/dmesg               -p x -k soc_T1497_sandbox
+-w /usr/bin/hostnamectl         -p x -k soc_T1497_sandbox
+-w /usr/bin/systemd-detect-virt -p x -k soc_T1497_sandbox
+-w /usr/bin/imvirt              -p x -k soc_T1497_sandbox
+
+
+# =============================================================================
+# LATERAL MOVEMENT, TRANSFERS & REVERSE SHELLS (T1021, T1059, T1105, T1572)
+# =============================================================================
+
+## Shell initiating outbound connection — reverse shell indicator
+-a always,exit -F arch=b64 -F exe=/bin/bash     -F success=1 -S connect -k soc_T1059_reverse_shell
+-a always,exit -F arch=b64 -F exe=/usr/bin/bash -F success=1 -S connect -k soc_T1059_reverse_shell
+-a always,exit -F arch=b64 -F exe=/bin/sh       -F success=1 -S connect -k soc_T1059_reverse_shell
+-a always,exit -F arch=b64 -F exe=/usr/bin/zsh  -F success=1 -S connect -k soc_T1059_reverse_shell
+
+## Ingress download & remote access / tunneling tools
+-w /usr/bin/wget           -p x -k soc_T1105_download
+-w /usr/bin/curl           -p x -k soc_T1105_download
+-w /usr/bin/rsync          -p x -k soc_T1105_download
+-w /usr/bin/ssh            -p x -k soc_T1021_remote_access
+-w /usr/bin/scp            -p x -k soc_T1021_remote_access
+-w /usr/bin/sftp           -p x -k soc_T1021_remote_access
+-w /usr/bin/ftp            -p x -k soc_T1021_remote_access
+-w /usr/bin/socat          -p x -k soc_T1021_remote_access
+-w /usr/bin/rdesktop       -p x -k soc_T1021_remote_access
+-w /usr/local/bin/rdesktop -p x -k soc_T1021_remote_access
+-w /usr/bin/xfreerdp       -p x -k soc_T1021_remote_access
+-w /usr/local/bin/xfreerdp -p x -k soc_T1021_remote_access
+-w /usr/bin/wlfreerdp      -p x -k soc_T1021_remote_access
+
+## Netcat, port scan, sniffers, proxy chains, UFTP/TFTP
+-w /bin/nc             -p x -k soc_T1059_netcat
+-w /bin/netcat         -p x -k soc_T1059_netcat
+-w /usr/bin/ncat       -p x -k soc_T1059_netcat
+-w /bin/nc.openbsd     -p x -k soc_T1059_netcat
+-w /bin/nc.traditional -p x -k soc_T1059_netcat
+-w /usr/bin/nmap       -p x -k soc_T1046_portscan
+-w /usr/bin/wireshark  -p x -k soc_T1040_sniff
+-w /usr/bin/tshark     -p x -k soc_T1040_sniff
+-w /usr/bin/rawshark   -p x -k soc_T1040_sniff
+-w /usr/sbin/tcpdump   -p x -k soc_T1040_sniff
+-w /usr/bin/bettercap  -p x -k soc_T1040_sniff
+-w /usr/bin/dsniff     -p x -k soc_T1040_sniff
+-w /usr/bin/ettercap   -p x -k soc_T1040_sniff
+-w /usr/bin/netsniff-ng -p x -k soc_T1040_sniff
+-w /usr/bin/ssldump    -p x -k soc_T1040_sniff
+-w /usr/bin/sslsniff   -p x -k soc_T1040_sniff
+-w /usr/bin/tcpick     -p x -k soc_T1040_sniff
+-w /usr/bin/uftp                         -p x  -k soc_T1133_uftp
+-w /usr/sbin/uftp                        -p x  -k soc_T1133_uftp
+-w /lib/systemd/system/uftp.service      -p wa -k soc_T1133_uftp
+-w /usr/lib/systemd/system/uftp.service  -p wa -k soc_T1133_uftp
+-w /usr/bin/atftpd                       -p x  -k soc_T1133_tftp
+-w /usr/sbin/atftpd                      -p x  -k soc_T1133_tftp
+-w /usr/bin/in.tftpd                     -p x  -k soc_T1133_tftp
+-w /usr/sbin/in.tftpd                    -p x  -k soc_T1133_tftp
+-w /lib/systemd/system/atftpd.service    -p wa -k soc_T1133_tftp
+-w /usr/lib/systemd/system/atftpd.service -p wa -k soc_T1133_tftp
+-w /lib/systemd/system/atftpd.socket     -p wa -k soc_T1133_tftp
+-w /usr/lib/systemd/system/atftpd.socket -p wa -k soc_T1133_tftp
+-w /usr/bin/proxychains                  -p x  -k soc_T1090_proxy
+
+
+# =============================================================================
+# CREDENTIAL ACCESS (T1110, T1069)
+# =============================================================================
+
+-w /usr/bin/hydra        -p x -k soc_T1110_bruteforce
+-w /usr/bin/hashcat      -p x -k soc_T1110_bruteforce
+-w /usr/bin/crackmapexec -p x -k soc_T1069_cme
+-w /usr/bin/cme          -p x -k soc_T1069_cme
+
+
+# =============================================================================
+# DEFENSE EVASION & STAGING (T1070, T1027, T1140, T1562, T1115)
+# =============================================================================
+
+## Log removal — strictly scoped to /var/log to avoid OS-wide unlink noise
+-a always,exit -F dir=/var/log -F arch=b64 -S unlinkat -F auid>=1000 -F auid!=4294967295 -F exit=0 -k soc_T1070_log_del
+-a always,exit -F dir=/var/log -F arch=b32 -S unlinkat -F auid>=1000 -F auid!=4294967295 -F exit=0 -k soc_T1070_log_del
+
+## Binary renaming in system directories — T1070
+-a always,exit -F dir=/sbin     -F arch=b64 -S renameat -F auid>=1000 -F auid!=4294967295 -F exit=0 -k soc_T1070_bin_rename
+-a always,exit -F dir=/usr/sbin -F arch=b64 -S renameat -F auid>=1000 -F auid!=4294967295 -F exit=0 -k soc_T1070_bin_rename
+-a always,exit -F dir=/bin      -F arch=b64 -S renameat -F auid>=1000 -F auid!=4294967295 -F exit=0 -k soc_T1070_bin_rename
+-a always,exit -F dir=/usr/bin  -F arch=b64 -S renameat -F auid>=1000 -F auid!=4294967295 -F exit=0 -k soc_T1070_bin_rename
+
+## Deobfuscation, process kill, firewall, compiler, smbd, clipboard
+-w /usr/bin/base64          -p x -k soc_T1140_deobfuscate
+-w /usr/bin/openssl         -p x -k soc_T1140_deobfuscate
+-w /usr/bin/unzip           -p x -k soc_T1140_deobfuscate
+-w /usr/bin/pkill           -p x -k soc_T1562_pkill
+-w /sbin/iptables           -p x -k soc_T1562_firewall
+-w /sbin/ip6tables          -p x -k soc_T1562_firewall
+-w /usr/sbin/iptables       -p x -k soc_T1562_firewall
+-w /sbin/xtables-nft-multi  -p x -k soc_T1562_firewall
+-w /usr/sbin/xtables-multi  -p x -k soc_T1562_firewall
+-w /usr/sbin/nft            -p x -k soc_T1562_firewall
+-w /sbin/ifconfig           -p x -k soc_T1562_firewall
+-w /usr/sbin/arptables      -p x -k soc_T1562_firewall
+-w /usr/sbin/ebtables       -p x -k soc_T1562_firewall
+-w /usr/bin/gcc             -p x -k soc_T1027_compiler
+-a always,exit -F path=/usr/sbin/smbd -F perm=x -k soc_smbd_exec
+-w /usr/bin/xclip           -p x -k soc_T1115_clipboard
+
+
+# =============================================================================
+# SUSPICIOUS SHELLS, PACKAGE MANAGERS, CONTAINERS & ORG CI/CD
+# =============================================================================
+
+-w /bin/ash               -p x  -k soc_T1059_susp_shell
+-w /bin/csh               -p x  -k soc_T1059_susp_shell
+-w /bin/fish              -p x  -k soc_T1059_susp_shell
+-w /bin/tcsh              -p x  -k soc_T1059_susp_shell
+-w /bin/tclsh             -p x  -k soc_T1059_susp_shell
+-w /bin/xonsh             -p x  -k soc_T1059_susp_shell
+-w /usr/local/bin/xonsh   -p x  -k soc_T1059_susp_shell
+-w /bin/rbash             -p x  -k soc_T1059_susp_shell
+-w /bin/open              -p x  -k soc_T1059_susp_shell
+-w /bin/wish              -p x  -k soc_T1059_susp_shell
+-w /usr/bin/wish          -p x  -k soc_T1059_susp_shell
+-w /bin/yash              -p x  -k soc_T1059_susp_shell
+-w /usr/bin/yash          -p x  -k soc_T1059_susp_shell
+-w /bin/clush             -p x  -k soc_T1059_clush
+-w /usr/local/bin/clush   -p x  -k soc_T1059_clush
+-w /etc/clustershell/clush.conf -p wa -k soc_T1059_clush
+-w /bin/tmux              -p x  -k soc_T1059_tmux
+-w /usr/local/bin/tmux    -p x  -k soc_T1059_tmux
+-w /usr/local/bin/xxh.bash -p x -k soc_T1021_xxh
+-w /usr/local/bin/xxh.xsh  -p x -k soc_T1021_xxh
+-w /usr/local/bin/xxh.zsh  -p x -k soc_T1021_xxh
+
+## Software & third-party package management — T1072
+-w /usr/bin/dpkg               -p x -k soc_T1072_pkg_mgmt
+-w /usr/bin/apt                -p x -k soc_T1072_pkg_mgmt
+-w /usr/bin/apt-get            -p x -k soc_T1072_pkg_mgmt
+-w /usr/bin/apt-add-repository -p x -k soc_T1072_pkg_mgmt
+-w /usr/bin/aptitude           -p x -k soc_T1072_pkg_mgmt
+-w /usr/bin/wajig              -p x -k soc_T1072_pkg_mgmt
+-w /usr/bin/snap               -p x -k soc_T1072_pkg_mgmt
+-w /usr/bin/rpm                -p x -k soc_T1072_pkg_mgmt
+-w /bin/rpm                    -p x -k soc_T1072_pkg_mgmt
+-w /usr/bin/yum                -p x -k soc_T1072_pkg_mgmt
+-w /usr/bin/dnf                -p x -k soc_T1072_pkg_mgmt
+-w /sbin/yast                  -p x -k soc_T1072_pkg_mgmt
+-w /sbin/yast2                 -p x -k soc_T1072_pkg_mgmt
+-w /usr/bin/zypper             -p x -k soc_T1072_pkg_mgmt
+-w /usr/bin/pip                -p x -k soc_T1072_third_party_pkg
+-w /usr/local/bin/pip          -p x -k soc_T1072_third_party_pkg
+-w /usr/bin/pip3               -p x -k soc_T1072_third_party_pkg
+-w /usr/local/bin/pip3         -p x -k soc_T1072_third_party_pkg
+-w /usr/bin/pipx               -p x -k soc_T1072_third_party_pkg
+-w /usr/local/bin/pipx         -p x -k soc_T1072_third_party_pkg
+-w /usr/bin/npm                -p x -k soc_T1072_third_party_pkg
+-w /usr/bin/cpan               -p x -k soc_T1072_third_party_pkg
+-w /usr/bin/gem                -p x -k soc_T1072_third_party_pkg
+-w /usr/bin/luarocks           -p x -k soc_T1072_third_party_pkg
+
+## Containers & virtualization — T1610 / T1564.006
+-w /usr/bin/dockerd                      -p x  -k soc_T1610_docker
+-w /usr/bin/docker                       -p x  -k soc_T1610_docker
+-w /usr/bin/docker-containerd            -p x  -k soc_T1610_docker
+-w /usr/bin/docker-runc                  -p x  -k soc_T1610_docker
+-w /var/lib/docker                       -p wa -k soc_T1610_docker
+-w /etc/docker                           -p wa -k soc_T1610_docker
+-w /etc/sysconfig/docker                 -p wa -k soc_T1610_docker
+-w /etc/sysconfig/docker-storage         -p wa -k soc_T1610_docker
+-w /usr/lib/systemd/system/docker.service -p wa -k soc_T1610_docker
+-w /usr/lib/systemd/system/docker.socket  -p wa -k soc_T1610_docker
+-w /usr/bin/qemu-system-x86_64           -p x  -k soc_T1564_virt
+-w /usr/bin/qemu-img                     -p x  -k soc_T1564_virt
+-w /usr/bin/qemu-kvm                     -p x  -k soc_T1564_virt
+-w /usr/bin/qemu                         -p x  -k soc_T1564_virt
+-w /usr/bin/virtualbox                   -p x  -k soc_T1564_virt
+-w /usr/bin/virt-manager                 -p x  -k soc_T1564_virt
+-w /usr/bin/VBoxManage                   -p x  -k soc_T1564_virt
+-w /usr/bin/kubelet                      -p x  -k soc_T1610_kubelet
+
+## IaC / PKI / Vault / CI-CD
+-w /etc/puppet/ssl -p wa -k soc_puppet_ssl
+-w /etc/chef       -p wa -k soc_chef
+-w /etc/salt       -p wa -k soc_salt
+-w /usr/local/etc/salt -p wa -k soc_salt
+-a always,exit -F arch=b64 -S openat -F dir=/opt/BESClient -F success=0 -k soc_bigfix
+-w /var/opt/BESClient/ -p wa -k soc_bigfix
+-w /usr/bin/splunk     -p x  -k soc_splunk
+-w /usr/sbin/splunk    -p x  -k soc_splunk
+-w /etc/pki/           -p rwa -k soc_org_pki
+-w /etc/ssl/private/   -p rwa -k soc_org_pki
+-w /etc/vault.d/       -p wa  -k soc_org_vault
+-w /opt/vault/         -p wa  -k soc_org_vault
+-w /opt/jenkins/       -p wa  -k soc_org_cicd_jenkins
+-w /var/lib/jenkins/   -p wa  -k soc_org_cicd_jenkins
+-w /etc/jenkins/       -p wa  -k soc_org_cicd_jenkins
+-w /var/lib/jenkins/secrets/ -p rwa -k soc_org_cicd_jenkins_secrets
+-w /opt/actions-runner/      -p wa  -k soc_org_cicd_gh_actions
+-w /home/runner/.github/     -p wa  -k soc_org_cicd_gh_actions
+-w /etc/systemd/system/      -p wa  -k soc_org_cicd_gh_actions

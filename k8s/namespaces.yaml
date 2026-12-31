@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aletheia
+  labels:
+    name: aletheia
+    tier: soc-platform

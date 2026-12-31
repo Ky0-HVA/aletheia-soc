@@ -1,0 +1,83 @@
+name: ad_dcsync
+title: "DCSync — directory replication by a non-DC principal"
+hypothesis: |
+  A principal that is not a domain controller requested directory replication
+  (DS-Replication-Get-Changes / -All / -In-Filtered-Set), i.e. DCSync: pulling
+  password hashes straight from AD as if it were a DC. Detected from Windows
+  Security 4662 carrying the replication control-access-right GUID in `Properties`.
+  DC-to-DC replication is legitimate and constant, so a machine account is left out
+  when the log shows its host is a domain controller: only one issues Kerberos tickets
+  (4768/4769). A name ending in `$` proves a machine, not a controller, so any other
+  machine account is reported, and `actor_basis` says what was not shown.
+mitre_tactics:    ["TA0006"]
+mitre_techniques: ["T1003.006"]
+playbook:         identity
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time)                          AS actor,
+    if(endsWith(coalesce(actor, ''), '$'),
+       'machine account: no host of that name issued a Kerberos ticket (4768/4769) in the window, so it is not shown to be a domain controller',
+       'user or service account')                    AS actor_basis,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    coalesce(nullIf(JSONExtractString(raw, 'ObjectServer'), ''),
+             JSONExtractString(raw, 'data', 'win', 'eventdata', 'objectServer')) AS object_server,
+    count()                                          AS replication_ops,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id = 'win_eid_4662'
+    -- Each eventdata field is read in both places it lands: the direct Windows shipper keeps it at
+    -- the top of `raw`, while Wazuh nests it under data.win.eventdata (first letter lower-cased), and
+    -- the gateway snapshots `raw` before it copies any name back up.
+    AND match(lower(coalesce(nullIf(JSONExtractString(raw, 'Properties'), ''),
+                             JSONExtractString(raw, 'data', 'win', 'eventdata', 'properties'))),
+              '(1131f6aa-9c07-11d1-f79f-00c04fc2dcd2|1131f6ad-9c07-11d1-f79f-00c04fc2dcd2|89e95b76-444d-4c62-991a-0facbeda640c)')
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), object_server
+  HAVING replication_ops >= 1
+    -- The domain controllers of the window. A computer's account is the first 15 characters of its name and `$`.
+    AND NOT has((SELECT groupUniqArray(concat(substring(lower(hostname), 1, 15), '$'))
+                 FROM soc.events_all
+                 WHERE tenant_id = '{{ tenant_id }}'
+                   AND {{ window }}
+                   AND rule_id IN ('win_eid_4768', 'win_eid_4769')
+                   AND hostname != ''), lower(coalesce(actor, '')))
+severity_expr: "5"
+iris:
+  case_title: "DCSync by {{ actor }} on {{ hostname }} ({{ tenant_id }})"
+  classification: "Credential access — directory replication"
+fixtures:
+  positive:
+    why: "a user account pulling replication rights — DCSync"
+    event:
+      rule_id: win_eid_4662
+      user_name: svc_backup
+      hostname: dc01
+      raw:
+        Properties: "%%7688 {1131f6aa-9c07-11d1-f79f-00c04fc2dcd2}"
+        ObjectServer: DS
+  also:
+    - why: "a machine account no log shows to be a domain controller — a workstation's, or one an attacker created"
+      event:
+        rule_id: win_eid_4662
+        user_name: WS-0147$
+        hostname: dc01
+        raw:
+          Properties: "%%7688 {1131f6ad-9c07-11d1-f79f-00c04fc2dcd2}"
+          ObjectServer: DS
+  negative:
+    - why: "ordinary 4662 object access — a different control-access-right GUID"
+      event:
+        rule_id: win_eid_4662
+        user_name: jane.doe
+        hostname: dc01
+        raw:
+          Properties: "%%7688 {bf967aba-0de6-11d0-a285-00aa003049e2}"
+          ObjectServer: DS

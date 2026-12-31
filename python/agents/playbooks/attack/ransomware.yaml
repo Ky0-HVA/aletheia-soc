@@ -1,0 +1,240 @@
+category: ransomware
+description: Ransomware — recovery data deleted or security tools tampered with, the spread over admin protocols and shares, the hypervisor reached, data taken first, and whether the backups are intact.
+stages: [TA0005, TA0040]
+checks:
+  - endpoint.defence_evasion
+  - endpoint.suspicious_commands
+  - endpoint.socket_shell_line
+  - endpoint.office_script_line
+  - endpoint.masquerade_line
+  - endpoint.command_timeline
+  - endpoint.file_spread
+  - endpoint.remote_exec
+  - identity.admin_share_sweep
+  - network.admin_out
+  - network.exploit_targets
+  - cloud.hypervisor_control
+  - web_attack.staging
+  - endpoint.credential_access
+  - endpoint.credential_dump_line
+  - endpoint.persistence
+  - tool.binaries
+investigation_phases:
+  - id: 1
+    name: "Recovery touched"
+    todo: "Shadow copies, backup catalogues, recovery settings and backup agents: deleted, stopped or reached — it decides whether recovery is an option"
+    checks: ["endpoint.defence_evasion", "endpoint.suspicious_commands", "endpoint.socket_shell_line", "endpoint.office_script_line", "endpoint.masquerade_line", "endpoint.command_timeline"]
+    evidence: "vssadmin/wbadmin/bcdedit/diskshadow deletion commands, backup service stops, and accessed backup appliance/storage paths."
+    if_found: "Trigger IMMEDIATE backup & hypervisor network isolation (`contain-protect-backups`) and put every touched host + backup system into Tier-0 scope."
+    if_empty: "If 0 recovery-deletion commands occurred (process/command telemetry non-BLIND), verify offline backup status anyway before assuming encryption safety."
+  - id: 2
+    name: "Defences touched"
+    todo: "Logs cleared, security tools disabled or excluded, services stopped, and on which hosts"
+    checks: ["endpoint.defence_evasion", "endpoint.persistence", "tool.binaries"]
+    evidence: "EID 1102/104 log clears, Defender/EDR tamper or exclusion edits, BYOVD/offensive security-killer binaries, and stopped security services."
+    if_found: "Assume imminent encryption/spread; immediately expand EDR tamper sweep to all AD/subnet neighbors and capture volatile memory while still live."
+    if_empty: "If EDR/logging remained fully intact (`0 rows` and heartbeats healthy), determine whether isolated host tampering occurred vs false alarm."
+  - id: 3
+    name: "Spread"
+    todo: "Every host reached over admin shares, remote execution or admin sessions from the hosts already affected"
+    checks: ["endpoint.file_spread", "endpoint.remote_exec", "identity.admin_share_sweep", "network.admin_out", "network.exploit_targets", "endpoint.credential_access", "endpoint.credential_dump_line"]
+    evidence: "SMB admin share sweeps (`ADMIN$`/`C$`), PsExec/WMI/WinRM remote execution, `network.exploit_targets`, and compromised admin credentials."
+    if_found: "Open `outbreak` on active worm/exploit spread, `lateral_movement` on admin protocol spread, and `credential_access` to scope full domain/account reset."
+    if_empty: "If host initiated 0 outbound admin flows/exploits (NetFlow/IDS + AD logs non-BLIND), scope remains limited to current host set."
+  - id: 4
+    name: "Hypervisor"
+    todo: "ESXi or vCenter: SSH or shell enabled, lockdown left, datastores browsed — one hypervisor encrypts many servers"
+    checks: ["cloud.hypervisor_control"]
+    evidence: "ESXi SSH/TSM-SSH enablement, DCUI/lockdown exit, syslog disablement, VMFS datastore browse/script execution, and vCenter logins."
+    if_found: "Sever hypervisor management plane IMMEDIATELY, add vCenter/ESXi hosts and hosted VMs to scope, and snapshot VM datastores safely if clean."
+    if_empty: "If vSphere audit logs are absent (`BLIND`), manually verify ESXi SSH/Lockdown status on management network — never assume hypervisor clean blindly."
+  - id: 5
+    name: "Data taken first"
+    todo: "Archives, dumps and transfers out before the encryption (double extortion)"
+    checks: ["web_attack.staging"]
+    evidence: "Archive creations, DB dumps, `rclone`/transfer tools run hours before impact, and novel external destinations."
+    if_found: "Open `data_exfiltration` branch so legal/DLP extortion assessment runs in parallel with rebuild — restoring backups alone does not resolve leaked data."
+    if_empty: "If 0 staging archives and normal outbound flows held across the dwell window (network/proxy non-BLIND), extortion risk is low."
+  - id: 6
+    name: "Synthesis"
+    todo: "Verdict, affected hosts, the encryptor and its spread path, the state of the backups, and the containment scope"
+    checks: ["endpoint.defence_evasion", "endpoint.file_spread", "identity.admin_share_sweep", "cloud.hypervisor_control", "web_attack.staging"]
+    evidence: "Full intrusion chain from initial dwell stage -> credential theft -> hypervisor/backup impact -> encryption -> extortion staging."
+    if_found: "Coordinate simultaneous host isolation, backup/hypervisor network cut, Tier-0/spread account disablement, and clean rebuild from pre-intrusion backups."
+    if_empty: "Close as benign administration only when change ticket confirms backup software rotation or declared maintenance and 0 anomalies exist."
+checklist:
+  - "Are the backups and the recovery data intact — and can the affected accounts reach them?"
+  - "Which security tools and logs were disabled or cleared, and on which hosts?"
+  - "Which hosts did the affected accounts or hosts reach over shares, remote execution or admin sessions?"
+  - "Was a hypervisor reached?"
+  - "Did data leave before the encryption?"
+tora_hints:
+  - "Were shadow copies, backup catalogues or backup agents deleted or stopped?"
+  - "Which hosts show the same binary or the same commands (endpoint.file_spread)?"
+  - "Which hosts did this source reach over admin shares or remote execution in the window?"
+  - "Was SSH or the shell enabled on a hypervisor, or lockdown left?"
+  - "Was an archive built and sent out before the encryption began?"
+decision_logic: |
+  IF recovery data was deleted AND the same binary or commands appear on more than one host:
+    VERDICT = CONFIRMED_RANSOMWARE · isolate the affected hosts and protect the backups now
+  ELSE IF recovery data was deleted or security tools were disabled on one host:
+    VERDICT = SUSPECTED_RANSOMWARE_PREP · isolate the host, cut it from the backups, look for the spread
+  ELSE IF a hypervisor's SSH or shell was enabled outside a change window:
+    VERDICT = SUSPECTED_RANSOMWARE_PREP · protect the hypervisor management network
+  ELSE IF the tampering is a declared administration task (a maintenance, a backup rotation) AND its `confirm` checks passed or the customer confirmed it AND the spread, encryption and backup checks were read non-BLIND with nothing found:
+    VERDICT = BENIGN_ADMINISTRATION
+  ELSE:
+    VERDICT = INCONCLUSIVE · escalate with the checks that could not run named
+expected_outcomes:
+  benign:
+    - "A backup product rotating its own shadow copies on its schedule"
+    - "An administrator disabling a security agent during a declared maintenance window"
+  malicious:
+    - "vssadmin delete shadows and a security service stopped, then the same binary on several hosts over admin shares"
+    - "SSH enabled on ESXi from a host with no administration history, then datastore browsing"
+    - "An archive sent to a cloud storage provider hours before the encryption"
+  ambiguous_needs_context:
+    - "Shadow copies deleted by a disk-space cleanup script"
+common_mistakes:
+  - "Containing the first host only — the spread is the scope, and it is already wider"
+  - "Restoring before checking the backups — an operator who reached them may have encrypted or planted in them"
+  - "Missing the exfiltration before the encryption — the extortion does not end with the restore"
+  - "Forgetting the hypervisor — one ESXi host encrypts every guest at once"
+escalate_if:
+  - "Recovery data was deleted on any host"
+  - "More than one host shows the encryptor or its commands"
+  - "A hypervisor or the backup infrastructure was reached"
+  - "Data left before the encryption"
+time_budget:
+  total_minutes: 45
+  per_check:
+    endpoint.defence_evasion: 3
+    endpoint.file_spread: 5
+    endpoint.remote_exec: 5
+    identity.admin_share_sweep: 5
+    cloud.hypervisor_control: 5
+    web_attack.staging: 5
+exercises:
+  - { id: "ransomware_encrypt", stage: "impact" }
+  - { id: "vsphere_ransomware_prep", stage: "impact" }
+branches:
+  - when: {check: network.exploit_targets, fact: targets, above: 0}
+    open: outbreak
+    entries: {fact: targets, kind: ip}
+    why: "This machine attacked other inside machines — an outbreak: each target gets the outbreak checks, detected or not (WM-C)."
+  - when: {check: web_attack.staging, fact: runs, above: 0}
+    open: data_exfiltration
+    why: "Data was gathered before the encryption — double extortion: the restore does not end it."
+  - when: {check: network.admin_out, fact: new_peers, above: 0}
+    open: lateral_movement
+    why: "The affected host opened admin sessions to peers new to it — the spread path."
+  - when: {check: endpoint.remote_exec, fact: new_artefacts, above: 0}
+    open: lateral_movement
+    why: "Remote-execution artefacts new to the host — the encryptor arrived or left this way."
+  - when: {check: identity.admin_share_sweep, fact: hosts, above: 0, strong: 1}
+    open: lateral_movement
+    entries: {fact: hosts, kind: host}
+    why: "Admin shares opened on a host, on several at high confidence — the deployment path of a ransomware binary."
+  - when: {check: endpoint.credential_access, fact: hits, above: 0}
+    open: credential_access
+    why: "Credentials were read — the accounts that spread it must be reset before the hosts return."
+response_tasks:
+  - id: preserve-ransomware-evidence
+    action: "capture live memory (encryption keys if unencrypted/in-flight), encryptor binary, ransom note, and pre-wipe forensic image of one host"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation for decryption/forensic attribution"
+    auto_execute: false
+  - id: contain-isolate-affected-hosts
+    action: "isolate every host showing the encryptor, its commands or recovery deletion"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: network
+    service_impact: "every isolated host stops serving; a domain controller or file server among them needs a service plan"
+    precautions:
+      - "Capture memory on one affected host before isolating, if the encryption has not finished"
+      - "List each host's role first"
+    auto_execute: false
+  - id: contain-protect-backups
+    action: "cut the backup and hypervisor management networks from the estate and snapshot what is still clean"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: service
+    service_impact: "backup jobs and hypervisor administration stop until reconnected"
+    precautions:
+      - "Do it before anything else once recovery deletion is seen: the backups are the recovery"
+    auto_execute: false
+  - id: contain-disable-spread-accounts
+    action: "disable the accounts the spread used and revoke their sessions"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: accounts
+    service_impact: "the accounts' users and services stop until re-enabled"
+    precautions:
+      - "A service account used for the spread breaks its services — name them first"
+    auto_execute: false
+  - id: notify-ransomware-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify CISO, executive leadership, internal legal, and IT recovery teams"
+    requires_approval: false
+    approver_role: [ciso]
+    reversible: false
+    blast_radius: none
+    service_impact: "crisis notification and statutory/extortion coordination only"
+    precautions:
+      - "Use out-of-band crisis comms channels assuming corporate mail/AD may be untrusted"
+    auto_execute: false
+  - id: notify-ransomware-external
+    action: "start the external notices to the cyber-insurer, outside counsel, and regulatory contacts per breach policy as soon as containment is in place: insurer conditions and breach clocks run from discovery, not from restore"
+    requires_approval: true
+    approver_role: [ciso]
+    reversible: false
+    blast_radius: none
+    service_impact: "statutory and contractual notice that leaves the organisation; nothing changes on a system"
+    precautions:
+      - "State only what non-BLIND telemetry shows about the affected hosts and data, and use out-of-band channels"
+    auto_execute: false
+  - id: eradicate-remove-encryptor-persistence
+    action: "remove the encryptor, its persistence and the tools it brought from every affected host"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: network
+    service_impact: "may need restarts on each host"
+    precautions:
+      - "Hash and keep one copy of the encryptor and its ransom note"
+    auto_execute: false
+  - id: verify-ransomware-clean-state
+    action: "verify 0 encryptor hashes, 0 tamper tools, rotated KRBTGT/spread credentials, clean scanned backups, and 72h clean EDR telemetry"
+    requires_approval: false
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only estate-wide pre-restore and post-restore verification"
+    auto_execute: false
+  - id: recover-restore-clean-backup
+    action: "restore the affected hosts from a backup older than the first intrusion stage, rebuilt rather than cleaned"
+    requires_approval: true
+    approver_role: [ciso]
+    reversible: false
+    blast_radius: data
+    service_impact: "data written after the backup is lost; the services return in restore order"
+    precautions:
+      - "Restore only from a backup older than the first stage the chain shows"
+      - "Scan each backup before restoring it"
+      - "Reset the spread accounts and rotate the domain's keys before the hosts return"
+    auto_execute: false
+  - id: lessons-offline-backups-tiering
+    action: "keep offline backups, tier admin accounts, alert on recovery deletion, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: true
+    approver_role: [ciso]
+    reversible: true
+    blast_radius: enterprise
+    service_impact: "a policy change for backup and administration across the estate"
+    precautions:
+      - "Plan the rollout in stages"
+    auto_execute: false

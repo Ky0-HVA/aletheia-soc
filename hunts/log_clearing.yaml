@@ -1,0 +1,61 @@
+name: log_clearing
+title: "Security log clearing / tampering"
+hypothesis: |
+  Clearing the Windows event log or truncating Linux logs is a hallmark of
+  post-compromise anti-forensics. Legitimate ops rarely wipe logs wholesale.
+mitre_tactics:    ["TA0005"]
+mitre_techniques: ["T1070.001"]
+playbook:         endpoint
+schedule:         "0 */2 * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    rule_description,
+    any(coalesce(nullIf(cmd_line, ''), rule_description)) AS command,
+    count()   AS events,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    -- A cleared channel is its own record (1102 Security, 104 System); a clearing command is read in
+    -- `cmd_line` alone. `rule_description` also holds the `sys` tenant's query audit — the agents'
+    -- own checks name these commands — and every mapper of a process record fills `cmd_line`.
+    AND ( rule_id IN ('win_eid_1102', 'win_eid_104')
+       OR match(lower(cmd_line),
+          '(wevtutil cl|clear-eventlog|journalctl --vacuum|auditctl -d|rm -[rf]+ /var/log|>/var/log/)') )
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), rule_description
+  HAVING events >= 1
+severity_expr: "5"
+iris:
+  case_title: "Log clearing — {{ hostname }}/{{ actor }} ({{ tenant_id }})"
+  classification: "Defense evasion"
+fixtures:
+  positive:
+    why: "the Security log cleared from the command line"
+    event:
+      class_uid: 1007
+      process_name: wevtutil.exe
+      cmd_line: "wevtutil cl Security"
+  negative:
+    - why: "querying the same log with the same binary is ordinary triage"
+      event:
+        class_uid: 1007
+        process_name: wevtutil.exe
+        cmd_line: "wevtutil qe Security /c:20 /rd:true /f:text"
+    - why: "reading /var/log is not deleting it"
+      event:
+        class_uid: 1007
+        process_name: ls
+        cmd_line: "ls -al /var/log"
+    - why: "the platform's own query naming the command sits in rule_description, never in cmd_line"
+      event:
+        class_uid: 6003
+        rule_id: ch-query-select
+        rule_description: "SELECT rule_id FROM soc.events_all WHERE raw ILIKE '%clear-eventlog%'"

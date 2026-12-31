@@ -1,0 +1,58 @@
+apiVersion: ceph.rook.io/v1
+kind: CephCluster
+metadata:
+  name: rook-ceph
+  namespace: rook-ceph
+spec:
+  cephVersion:
+    image: quay.io/ceph/ceph:v20.2.5
+  dataDirHostPath: /var/lib/rook
+  mon:
+    count: 1
+    allowMultiplePerNode: true
+  mgr:
+    count: 1
+  dashboard:
+    enabled: false
+  monitoring:
+    enabled: false
+    metricsDisabled: true
+  crashCollector:
+    disable: true
+  logCollector:
+    enabled: false
+  storage:
+    useAllNodes: true
+    useAllDevices: false
+    devices:
+    - name: /dev/aletheia-ceph/osd0
+      config: { osdsPerDevice: "1" }
+  cephConfig:
+    global:
+      osd_pool_default_size: "1"
+      mon_warn_on_pool_no_redundancy: "false"
+      mon_data_avail_warn: "6"
+    mon:
+      mon_memory_target: "805306368"
+  resources:
+    mon: { requests: { cpu: 50m, memory: 256Mi },  limits: { cpu: 150m, memory: 1Gi } }
+    mgr: { requests: { cpu: 50m, memory: 256Mi },  limits: { cpu: 150m, memory: 512Mi } }
+    osd: { requests: { cpu: 250m, memory: 2Gi },   limits: { cpu: "1", memory: 2560Mi } }
+    prepareosd: { requests: { cpu: 50m, memory: 128Mi }, limits: { cpu: 500m, memory: 1Gi } }
+  healthCheck:
+    muteHealthWarning:
+      AUTH_INSECURE_ROTATING_SERVICE_KEY_TYPE: { policy: mute }
+      AUTH_INSECURE_CLIENT_KEY_TYPE: { policy: mute }
+      AUTH_INSECURE_KEYS_ALLOWED: { policy: mute }
+      AUTH_INSECURE_KEYS_CREATABLE: { policy: mute }
+---
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  name: builtin-mgr
+  namespace: rook-ceph
+spec:
+  name: .mgr
+  replicated:
+    size: 1
+    requireSafeReplicaSize: false

@@ -1,0 +1,134 @@
+schema: atomic-smoke-basic/v2
+description: >-
+  Basic Atomic Red Team-style smoke tests for a deployed Aletheia SOC. Each entry is one benign, vendor-shaped log
+  event (nothing runs on any host) carrying the run's hostname atomic-smoke-<run_id> and a per-test canary
+  ATOMIC-SMOKE-<run_id>-<technique> in a field the normalizer keeps in `raw`. expected_detection names the detection
+  a test is proven to raise: `make check-smoke-atomic` runs the event through the gateway VRL and, for a Sigma rule
+  raised in real time, the same rule evaluation the Flink matcher runs. Every other test is `none` and its alert is
+  reported as NOT_EXPECTED, never counted as a failure.
+tests:
+  - id: T1059.001
+    name: PowerShell EncodedCommand
+    tactic: TA0002
+    vendor: crowdstrike
+    expected_class_uid: 1007
+    expected_detection: {pillar: none}
+    event:
+      event_simpleName: ProcessRollup2
+      id: "smoke-{{RUN_ID}}-t1059-001"
+      timestamp: "{{TIME_ISO}}"
+      ComputerName: "{{HOST}}"
+      UserName: "atomic.smoke"
+      aid: "atomic-smoke-{{RUN_ID}}"
+      LogonId: "atomic-logon-{{RUN_ID}}"
+      ImageFileName: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+      CommandLine: "powershell.exe -nop -w hidden -EncodedCommand RwBlAHQALQBMAG8AYwBhAHQAaQBvAG4A"
+      ParentCommandLine: "cmd.exe /c atomic-smoke {{CANARY}}"
+      RawProcessId: 4120
+      ParentProcessId: "1001"
+      TargetProcessId: "4120"
+      ProcessStartTime: "{{TIME_EPOCH}}"
+      ParentBaseFileName: "cmd.exe"
+
+  - id: T1490
+    name: Inhibit System Recovery (shadow copies deleted)
+    tactic: TA0040
+    vendor: crowdstrike
+    expected_class_uid: 1007
+    expected_detection: {pillar: sigma, id: SIGMA_REALTIME_ANTI_RECOVERY}
+    event:
+      event_simpleName: ProcessRollup2
+      id: "smoke-{{RUN_ID}}-t1490"
+      timestamp: "{{TIME_ISO}}"
+      ComputerName: "{{HOST}}"
+      UserName: "atomic.smoke"
+      aid: "atomic-smoke-{{RUN_ID}}"
+      LogonId: "atomic-logon-{{RUN_ID}}"
+      ImageFileName: "C:\\Windows\\System32\\vssadmin.exe"
+      CommandLine: "vssadmin.exe Delete Shadows /All /Quiet"
+      ParentCommandLine: "cmd.exe /c atomic-smoke {{CANARY}}"
+      RawProcessId: 4121
+      ParentProcessId: "1001"
+      TargetProcessId: "4121"
+      ProcessStartTime: "{{TIME_EPOCH}}"
+      ParentBaseFileName: "cmd.exe"
+
+  - id: T1059.004
+    name: Unix Shell Suspicious Command Execution
+    tactic: TA0002
+    vendor: auditd
+    expected_class_uid: 1007
+    expected_detection: {pillar: none}
+    event:
+      id: "smoke-{{RUN_ID}}-t1059-004"
+      timestamp: "{{TIME_ISO}}"
+      host: "{{HOST}}"
+      audit:
+        type: execve
+        node: "{{HOST}}"
+        auid: "1000"
+        uid: "1000"
+        pid: "9104"
+        exe: "/bin/sh"
+        cmd: "sh -c 'id; uname -a; echo {{CANARY}}'"
+
+  - id: T1110.001
+    name: SSH Password Brute Force Burst
+    tactic: TA0006
+    vendor: os_linux
+    expected_class_uid: 3002
+    expected_detection: {pillar: none}
+    repeat: 4
+    event:
+      timestamp: "{{TIME_ISO}}"
+      host: "{{HOST}}"
+      appname: "sshd"
+      src_ip: "198.51.100.244"
+      message: "Failed password for invalid user atomic_operator from 198.51.100.244 port 55210 ssh2 ({{CANARY}})"
+
+  - id: T1543.003
+    name: Windows Service Creation Persistence
+    tactic: TA0003
+    vendor: os_windows
+    expected_class_uid: 0
+    expected_detection: {pillar: none}
+    event:
+      EventRecordID: "904501"
+      TimeCreated: "{{TIME_ISO}}"
+      EventID: 7045
+      Computer: "{{HOST}}"
+      UserName: "NT AUTHORITY\\SYSTEM"
+      ServiceName: "AtomicSmokeSvc"
+      ImagePath: "C:\\Temp\\atomic-smoke.exe --canary {{CANARY}}"
+      CommandLine: "sc.exe create AtomicSmokeSvc binPath= C:\\Temp\\atomic-smoke.exe {{CANARY}}"
+
+  - id: T1003.001
+    name: OS Credential Dumping (LSASS access, as Wazuh reports it)
+    tactic: TA0006
+    vendor: wazuh
+    expected_class_uid: 2004
+    expected_detection: {pillar: none}
+    event:
+      id: "smoke-{{RUN_ID}}-t1003-001"
+      timestamp: "{{TIME_ISO}}"
+      agent:
+        id: "901"
+        name: "{{HOST}}"
+        ip: "198.51.100.244"
+      rule:
+        id: "ATOMIC-SMOKE-LSASS"
+        level: 12
+        description: "Atomic Smoke LSASS Memory Access ({{CANARY}})"
+        groups: ["windows", "sysmon", "credential_access"]
+        mitre:
+          id: ["T1003.001"]
+      data:
+        win:
+          system:
+            eventID: "10"
+            computer: "{{HOST}}"
+          eventdata:
+            sourceImage: "C:\\Temp\\atomic_dump.exe"
+            targetImage: "C:\\Windows\\System32\\lsass.exe"
+            grantedAccess: "0x1010"
+            commandLine: "atomic_dump.exe --canary {{CANARY}}"

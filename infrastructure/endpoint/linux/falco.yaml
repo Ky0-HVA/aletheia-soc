@@ -1,0 +1,33 @@
+
+rules_files:
+  - /etc/falco/aletheia_linux_rules.yaml
+
+engine:
+  kind: modern_ebpf
+
+json_output: true
+json_include_output_property: true
+json_include_tags_property: true
+
+file_output:
+  enabled: true
+  keep_alive: false
+  filename: /var/log/falco/events.json
+
+stdout_output:
+  enabled: true
+
+http_output:
+  enabled: false
+
+log_level: info
+priority: notice
+buffered_outputs: false
+
+syscall_event_drops:
+  actions: [log]
+  rate: 0.03
+  max_burst: 10
+
+metrics:
+  enabled: false

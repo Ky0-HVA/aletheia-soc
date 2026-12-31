@@ -1,0 +1,200 @@
+category: email
+description: Email alerts (phishing, malicious attachment, credential-harvest link, BEC).
+investigation_phases:
+  - id: 1
+    name: "Message scope"
+    todo: "Count all recipients who got this sender, subject, or attachment-hash across the tenant. Caveat: no mail-flow source is ingested yet, so `email.message_trace` returns BLIND until mail logs are onboarded — inspect mailbox audit & proxy/endpoint sources alongside."
+    checks: ["email.message_trace", "email.mailbox_operations"]
+    evidence: "Sender address/domain, message-id, recipient list, and M365/mailbox audit operations in 24h."
+    if_found: "Add all recipient accounts and touched mailboxes to immediate purge and click-check scope."
+    if_empty: "Recognize `email.message_trace` BLIND gap explicitly: obtain full recipient list manually from email gateway/M365 before scoping eradication."
+  - id: 2
+    name: "Sender reputation"
+    todo: "Verify sender domain age, lookalike spoofing, SPF/DKIM/DMARC outcome, and sender/URL reputation via ti-enrich-mcp; note TI miss = unknown, not clean."
+    checks: ["email.message_trace", "email.link_visits"]
+    evidence: "Message headers (SPF/DKIM/DMARC, Reply-To mismatch), domain registration age, and TI/phishing verdicts."
+    if_found: "Mark sender domain/IP and payload URLs for perimeter/mail-gateway blocking scope."
+    if_empty: "Do not clear a BEC/compromised-vendor message solely on valid SPF/DKIM from an existing correspondent."
+  - id: 3
+    name: "Payload analysis"
+    todo: "Check attachment hashes, expanded redirect URLs, and consent OAuth app permissions requested."
+    checks: ["email.opened_from_mail", "identity.oauth_grants"]
+    evidence: "Attachment file hash, target URL chain, OAuth consent scopes, and endpoint file drops (`endpoint.file_spread`)."
+    if_found: "Add dropped file paths/hashes and requested OAuth app IDs to eradication and estate-wide hunt scope (`endpoint` branch)."
+    if_empty: "If no attachment/URL hit TI feeds and no endpoints saw execution, verify out-of-band with recipient."
+  - id: 4
+    name: "User interaction"
+    todo: "Check which recipients clicked the URL (`email.link_visits`), opened the attachment (`email.opened_from_mail`), or granted OAuth consent."
+    checks: ["email.link_visits", "email.opened_from_mail", "identity.oauth_consent_sessions"]
+    evidence: "Proxy/DNS click logs, browser/Office child execution events, and OAuth consent grants."
+    if_found: "Open `endpoint` branch on hosts with interaction and `persistence` branch on consented OAuth apps."
+    if_empty: "Only clear user interaction if proxy DNS/HTTP logs AND EDR endpoint logs both confirm coverage on the recipient hosts."
+  - id: 5
+    name: "Post-click blast radius"
+    todo: "Inspect sign-ins from new sources (`identity.signins_by_source`), post-auth activity, mailbox rules, and endpoint process launches within 2h of delivery/click."
+    checks: ["identity.signins_by_source", "identity.activity_after_signin", "identity.mailbox_rules", "identity.oauth_delegated_access", "endpoint.file_spread"]
+    evidence: "Anomalous sign-ins, inbox forwarding/delete rules, delegated Graph mail reads, and host process drops."
+    if_found: "Open `credential_access` and `persistence` branches immediately; add every compromised mailbox, endpoint, and secondary internal phishing target to scope."
+    if_empty: "If 0 clicks, 0 new-IP sign-ins, and 0 mailbox rules across confirmed non-BLIND IdP/endpoint sources, scope stays on gateway quarantine."
+  - id: 6
+    name: "Synthesis"
+    todo: "Finalize verdict, MITRE T1566 mapping, IOCs (sender, hash, URL), impacted users, and state explicitly where mail-flow telemetry is BLIND."
+    checks: ["email.link_visits", "identity.signins_by_source", "identity.mailbox_rules"]
+    evidence: "Unified timeline from delivery through click/consent, post-auth activity, and endpoint impact."
+    if_found: "Execute 7-phase response (preserve raw EML -> reset clickers + block URL -> purge -> verify -> recover -> notify -> close)."
+    if_empty: "Hold for review if mail-flow trace is BLIND and recipient interaction cannot be verified on proxy/endpoint."
+response_tasks:
+  - id: preserve-email-headers-evidence
+    action: "export the raw message (.eml with full SMTP/SPF/DKIM headers), attachment hashes, and mailbox audit trail before purging"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only forensic preservation"
+    auto_execute: false
+  - id: contain-reset-clickers-block-sender
+    action: "reset credentials for clickers + block the sender/URL"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: accounts
+    service_impact: "the clickers sign in again; the sender and URL become unreachable for every user"
+    precautions:
+      - "Take who clicked from email.link_visits, not from the recipient list"
+    auto_execute: false
+  - id: notify-email-owners-recipients
+    action: "as soon as containment is in place (before eradication and recovery), alert helpdesk/finance on BEC fraud risk (at once when a payment may be in flight), notify the affected internal recipients out-of-band, and escalate to CISO/Legal if credentials or data leaked"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "communication only"
+    precautions:
+      - "Use phone/alternate channel when the user's mailbox is compromised"
+    auto_execute: false
+  - id: notify-email-external-recipients
+    action: "as soon as containment is in place, warn the external recipients (partners, customers, suppliers, the bank) who received phishing or fraudulent payment instructions from the compromised mailbox"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "notice that leaves the organisation; nothing changes on a system"
+    precautions:
+      - "Send the warning out-of-band (phone or a separate verified channel), never from the compromised mailbox"
+    auto_execute: false
+  - id: eradicate-purge-message
+    action: "purge the message from every mailbox"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: data
+    service_impact: "the message disappears from every mailbox it reached"
+    precautions:
+      - "Soft-delete first and keep one copy of the message as evidence"
+      - "Scope the purge by message id, never by subject"
+    auto_execute: false
+  - id: verify-email-no-persistence
+    action: "verify 0 residual inbox forwarding/delete rules, unauthorized OAuth grants, or anomalous sign-ins remain for 48h after reset"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only identity and mailbox verification"
+    auto_execute: false
+  - id: recover-restore-payload-host
+    action: "restore any host the payload ran on"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: single_host
+    service_impact: "the user works elsewhere while the host is restored"
+    precautions:
+      - "Capture memory and a disk image before reimaging"
+      - "Confirm the user's data is backed up"
+    auto_execute: false
+  - id: lessons-user-awareness
+    action: "tune mail/proxy blocks, document detection gaps, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; this is the incident record"
+    auto_execute: false
+checklist:
+  - "Determine the full recipient list (message-id / sender / attachment hash) — check email gateway directly since `email.message_trace` is BLIND until mail-flow ingestion is configured"
+  - "Verify SPF/DKIM/DMARC, Reply-To mismatch, and sender domain age; never trust a compromised vendor domain blindly"
+  - "Hash attachments, expand shortened/redirected URLs, and inspect via ti-enrich-mcp"
+  - "Check `email.link_visits`, `email.opened_from_mail`, and `identity.oauth_consent_sessions` to separate recipients who merely received vs those who interacted"
+  - "Inspect `identity.mailbox_rules`, `identity.signins_by_source`, and `endpoint.file_spread` for 2h+ post-delivery impact"
+  - "Preserve a raw `.eml` copy before purging by message-id across mailboxes"
+decision_logic: |
+  IF recipients clicked/opened/consented AND (new-source sign-in OR mailbox forwarding rule OR endpoint payload execution):
+    VERDICT = CONFIRMED_PHISHING_COMPROMISE · preserve EML, reset clickers/revoke OAuth, purge message, isolate payload hosts
+  ELSE IF malicious attachment/credential link delivered with 0 clicks/executions across confirmed proxy and endpoint logs:
+    VERDICT = BLOCKED_OR_CONTAINED_PHISH · purge messages and block sender/URL
+  ELSE IF known marketing/business mailer verified by recipient out-of-band with 0 malicious indicators:
+    VERDICT = BENIGN_MAIL
+  ELSE:
+    VERDICT = HOLD_FOR_REVIEW · verify manual mail-gateway recipient trace while email.message_trace is BLIND
+expected_outcomes:
+  benign:
+    - "Legitimate third-party SaaS notification or marketing campaign with matching tracking links and no post-click compromise"
+    - "Sanctioned phishing simulation campaign declared in advance"
+  malicious:
+    - "Credential-harvest click followed by `identity.signins_by_source` new IP and `identity.mailbox_rules` auto-forward"
+    - "Consent phishing grant (`identity.oauth_grants`) followed by delegated Graph mail access"
+  ambiguous_needs_context:
+    - "Valid SPF/DKIM from an external business partner urging wire transfer / credential reset (potential vendor BEC) when `email.message_trace` is BLIND"
+common_mistakes:
+  - "Resetting every recipient's password instead of checking `email.link_visits` / `email.opened_from_mail` first — OR failing to check when proxy telemetry is missing"
+  - "Purging emails by subject line instead of message-id, deleting legitimate replies or missing variant subjects"
+  - "Resetting a victim's password while leaving attacker-planted `identity.mailbox_rules` or OAuth app consents active"
+escalate_if:
+  - "Any user clicked and subsequently signed in from an unfamiliar IP or consented to an OAuth app"
+  - "Inbox forwarding/deletion rules (`identity.mailbox_rules`) or internal phishing fan-out appeared"
+  - "Endpoint payload execution (`email.opened_from_mail`) hit a privileged user or finance/executive host"
+time_budget:
+  total_minutes: 35
+  per_check:
+    email.mailbox_operations: 5
+    email.opened_from_mail: 5
+    email.link_visits: 5
+    identity.signins_by_source: 5
+    identity.mailbox_rules: 5
+    identity.oauth_grants: 5
+tora_hints:
+  - "Is this sender domain first-seen for the tenant, or an established correspondent?"
+  - "Did any recipient interact (click/open), and did anything execute afterwards?"
+  - "Is the attachment hash known-malicious or the URL on a TI feed?"
+scope:
+  pivot: user_name
+checks:
+  - email.message_trace
+  - email.mailbox_operations
+  - email.opened_from_mail
+  - email.link_visits
+  - endpoint.file_spread
+  - identity.signins_by_source
+  - identity.activity_after_signin
+  - identity.mailbox_rules
+  - identity.oauth_grants
+  - identity.oauth_consent_sessions
+  - identity.oauth_delegated_access
+branches:
+  - when: {check: email.opened_from_mail, fact: hosts, above: 0}
+    open: endpoint
+    entries: {fact: hosts, kind: host}
+    why: "A recipient opened something from the message on these hosts: each gets the endpoint checks."
+  - when: {check: email.link_visits, fact: hosts, above: 0}
+    open: endpoint
+    entries: {fact: hosts, kind: host}
+    why: "Machines reached the link's domain: each gets the endpoint checks."
+  - when: {check: identity.signins_by_source, fact: new_sources, above: 0}
+    open: credential_access
+    why: "A recipient signed in from a source new in its history: a harvested credential in use."
+  - when: {check: identity.mailbox_rules, fact: changes, above: 0}
+    open: persistence
+    why: "A mailbox rule, forwarding or delegation on a recipient's mailbox."
+  - when: {check: identity.oauth_grants, fact: grants, above: 0}
+    open: persistence
+    why: "A recipient consented to an app that reads mail or files: consent phishing."

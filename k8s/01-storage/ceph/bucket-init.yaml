@@ -1,0 +1,167 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ceph-bucket-policies
+  namespace: aletheia
+data:
+  soc-staging.json: |
+    {"Version": "2012-10-17", "Statement": [
+      {"Sid": "WriterJanitorList", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-writer", "arn:aws:iam:::user/soc-janitor"]},
+       "Action": ["s3:ListBucket", "s3:GetBucketLocation", "s3:ListBucketMultipartUploads"],
+       "Resource": ["arn:aws:s3:::soc-staging"]},
+      {"Sid": "WriterJanitorReadWriteTag", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-writer", "arn:aws:iam:::user/soc-janitor"]},
+       "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload",
+                  "s3:ListMultipartUploadParts", "s3:GetObjectTagging", "s3:PutObjectTagging",
+                  "s3:DeleteObjectTagging"],
+       "Resource": ["arn:aws:s3:::soc-staging/*"]},
+      {"Sid": "ReaderList", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-reader"]},
+       "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+       "Resource": ["arn:aws:s3:::soc-staging"]},
+      {"Sid": "ReaderRead", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-reader"]},
+       "Action": ["s3:GetObject"],
+       "Resource": ["arn:aws:s3:::soc-staging/*"]}
+    ]}
+  soc-checkpoints.json: |
+    {"Version": "2012-10-17", "Statement": [
+      {"Sid": "WriterList", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-writer"]},
+       "Action": ["s3:ListBucket", "s3:GetBucketLocation", "s3:ListBucketMultipartUploads"],
+       "Resource": ["arn:aws:s3:::soc-checkpoints"]},
+      {"Sid": "WriterReadWrite", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-writer"]},
+       "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl", "s3:DeleteObject", "s3:AbortMultipartUpload",
+                  "s3:ListMultipartUploadParts"],
+       "Resource": ["arn:aws:s3:::soc-checkpoints/*"]},
+      {"Sid": "JanitorSweepList", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-janitor"]},
+       "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+       "Resource": ["arn:aws:s3:::soc-checkpoints"]},
+      {"Sid": "JanitorSweepDelete", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-janitor"]},
+       "Action": ["s3:DeleteObject"],
+       "Resource": ["arn:aws:s3:::soc-checkpoints/*"]}
+    ]}
+  soc-vault.json: |
+    {"Version": "2012-10-17", "Statement": [
+      {"Sid": "JanitorList", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-janitor"]},
+       "Action": ["s3:ListBucket", "s3:GetBucketLocation", "s3:ListBucketMultipartUploads",
+                  "s3:GetBucketObjectLockConfiguration"],
+       "Resource": ["arn:aws:s3:::soc-vault"]},
+      {"Sid": "JanitorReadWriteTagRetain", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-janitor"]},
+       "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload",
+                  "s3:ListMultipartUploadParts", "s3:GetObjectTagging", "s3:PutObjectTagging",
+                  "s3:DeleteObjectTagging", "s3:GetObjectRetention", "s3:PutObjectRetention"],
+       "Resource": ["arn:aws:s3:::soc-vault/*"]},
+      {"Sid": "ReaderList", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-reader"]},
+       "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+       "Resource": ["arn:aws:s3:::soc-vault"]},
+      {"Sid": "ReaderRead", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-reader"]},
+       "Action": ["s3:GetObject"],
+       "Resource": ["arn:aws:s3:::soc-vault/*"]}
+    ]}
+  soc-backups.json: |
+    {"Version": "2012-10-17", "Statement": [
+      {"Sid": "JanitorListLifecycle", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-janitor"]},
+       "Action": ["s3:ListBucket", "s3:GetBucketLocation", "s3:ListBucketMultipartUploads",
+                  "s3:GetLifecycleConfiguration", "s3:PutLifecycleConfiguration"],
+       "Resource": ["arn:aws:s3:::soc-backups"]},
+      {"Sid": "JanitorReadWrite", "Effect": "Allow",
+       "Principal": {"AWS": ["arn:aws:iam:::user/soc-janitor"]},
+       "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload",
+                  "s3:ListMultipartUploadParts"],
+       "Resource": ["arn:aws:s3:::soc-backups/*"]}
+    ]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ceph-bucket-init-egress
+  namespace: aletheia
+spec:
+  podSelector:
+    matchExpressions:
+    - { key: job-name, operator: In, values: [ceph-bucket-init] }
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: rook-ceph } }
+      podSelector: { matchLabels: { app: rook-ceph-rgw, rook_object_store: soc } }
+    ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ceph-bucket-init
+  namespace: aletheia
+spec:
+  activeDeadlineSeconds: 600
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: init
+        image: amazon/aws-cli:2.41.1
+        env:
+        - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-admin-credentials, key: access-key } } }
+        - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-admin-credentials, key: secret-key } } }
+        - { name: AWS_DEFAULT_REGION, value: us-east-1 }
+        - { name: RGW_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+        command: ["sh", "-c"]
+        args:
+        - |
+          set -eu
+          s3() { aws --cli-connect-timeout 5 --cli-read-timeout 10 --endpoint-url "$RGW_ENDPOINT" "$@"; }
+          deadline=$(( $(date +%s) + 240 ))
+          until s3 s3api list-buckets >/dev/null 2>&1; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "[ceph-bucket-init] $RGW_ENDPOINT did not answer ListBuckets within 240s:"
+              s3 s3api list-buckets 2>&1 | tail -5
+              exit 1
+            fi
+            sleep 2
+          done
+          for B in soc-staging soc-checkpoints soc-backups soc-vault; do
+            if s3 s3api head-bucket --bucket "$B" >/dev/null 2>&1; then
+              echo "[ceph-bucket-init] $B exists"
+            elif [ "$B" = soc-vault ]; then
+              s3 s3api create-bucket --bucket "$B" --object-lock-enabled-for-bucket >/dev/null
+              echo "[ceph-bucket-init] $B created with Object Lock"
+            else
+              s3 s3api create-bucket --bucket "$B" >/dev/null
+              echo "[ceph-bucket-init] $B created"
+            fi
+            s3 s3api put-bucket-policy --bucket "$B" --policy "file:///policies/$B.json"
+          done
+          # Object Lock exists only if the bucket was created with it. A bucket DEFAULT retention would lock
+          # every object, Iceberg's metadata.json included, and the archive table fails on its second commit:
+          # the janitor locks data files one by one instead.
+          lock=$(s3 s3api get-object-lock-configuration --bucket soc-vault \
+                   --query ObjectLockConfiguration.ObjectLockEnabled --output text 2>&1) || true
+          if [ "$lock" != Enabled ]; then
+            echo "[ceph-bucket-init] soc-vault has no Object Lock ($lock). It is set only at creation: while"
+            echo "[ceph-bucket-init] soc-vault is empty, remove it (aws s3 rb s3://soc-vault) and run make deploy-ceph"
+            exit 1
+          fi
+          rule=$(s3 s3api get-object-lock-configuration --bucket soc-vault \
+                   --query ObjectLockConfiguration.Rule --output text)
+          if [ "$rule" != None ]; then
+            echo "[ceph-bucket-init] soc-vault has a default retention ($rule); remove it, the janitor locks per object"
+            exit 1
+          fi
+          echo "[ceph-bucket-init] DONE — four buckets and their policies; soc-vault has Object Lock, no default retention"
+          echo "[ceph-bucket-init]   (enabled is not enforced: prove it with make check-worm-enforced)"
+        volumeMounts:
+        - { name: policies, mountPath: /policies, readOnly: true }
+      volumes:
+      - { name: policies, configMap: { name: ceph-bucket-policies } }

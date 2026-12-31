@@ -1,0 +1,182 @@
+
+driver:
+  kind: modern_ebpf
+
+collectors:
+  containerEngine:
+    engines:
+      cri:
+        enabled: true
+        sockets:
+          - /run/containerd/containerd.sock
+          - /run/k3s/containerd/containerd.sock
+      docker: { enabled: false }
+      podman: { enabled: false }
+      containerd: { enabled: false }
+      lxc: { enabled: false }
+      libvirt_lxc: { enabled: false }
+      bpm: { enabled: false }
+
+falco:
+  json_output: true
+  json_include_output_property: true
+  json_include_tags_property: true
+  stdout_output:
+    enabled: true
+  http_output:
+    enabled: false
+  priority: notice
+  buffered_outputs: false
+  rule_matching: all
+  syscall_event_drops:
+    actions: [log]
+    rate: 0.03
+    max_burst: 10
+  rules_files:
+    - /etc/falco/rules.d/aletheia_k8s_rules.yaml
+
+falcoctl:
+  artifact:
+    install: { enabled: false }
+    follow: { enabled: false }
+
+falcosidekick: { enabled: false }
+responseActions: { enabled: false }
+
+resources:
+  requests: { cpu: 200m, memory: 256Mi }
+  limits:   { cpu: "1",  memory: 1Gi }
+
+customRules:
+  aletheia_k8s_rules.yaml: |-
+    - required_engine_version: 0.31.0
+
+    - macro: spawned_process
+      condition: (evt.type in (execve, execveat) and evt.dir = <)
+
+    - macro: open_read
+      condition: >
+        (evt.type in (open, openat, openat2) and evt.is_open_read = true
+         and fd.typechar = 'f' and fd.num >= 0)
+
+    - macro: open_write
+      condition: >
+        (evt.type in (open, openat, openat2) and evt.is_open_write = true
+         and fd.typechar = 'f' and fd.num >= 0)
+
+    - macro: aletheia_container
+      condition: (container.id != host)
+
+    - macro: aletheia_container_runtime
+      condition: >
+        (proc.name in (kubelet, dockerd) or
+         proc.name startswith "runc" or
+         proc.name startswith "containerd")
+
+    - macro: aletheia_wait_init
+      condition: (container.name startswith "wait")
+
+    - macro: aletheia_expected_shell_pod
+      condition: (k8s.ns.name in (kube-system))
+
+    - list: aletheia_shells
+      items: [bash, sh, zsh, dash, ash, ksh, csh]
+
+    - list: aletheia_recon_bins
+      items: [nsenter, unshare, nmap, ncat, nc, socat, tcpdump]
+
+    - list: aletheia_sensitive_files
+      items: [/etc/shadow, /etc/sudoers, /root/.ssh/authorized_keys, /etc/kubernetes/admin.conf]
+
+    - list: aletheia_miner_bins
+      items: [xmrig, xmr-stak, xmr-stak-rx, minerd, cpuminer, cpuminer-multi, ccminer, t-rex, nbminer,
+              lolminer, gminer, srbminer-multi, nanominer, teamredminer, phoenixminer, ethminer]
+
+    - rule: Shell spawned in a container
+      desc: An interactive shell started inside a running container.
+      condition: >
+        spawned_process and aletheia_container and
+        proc.name in (aletheia_shells) and
+        not aletheia_expected_shell_pod
+      output: >
+        Shell in container (pod=%k8s.pod.name ns=%k8s.ns.name container=%container.name
+        proc=%proc.name exe=%proc.exepath cmd=%proc.cmdline parent=%proc.pname user=%user.name)
+      priority: WARNING
+      tags: [container, shell, mitre_execution, T1059]
+
+    - rule: Recon or pivot tool executed in a container
+      desc: A network or namespace-pivot utility ran inside a container.
+      condition: >
+        spawned_process and aletheia_container and
+        proc.name in (aletheia_recon_bins) and
+        not aletheia_expected_shell_pod and
+        not aletheia_wait_init
+      output: >
+        Recon tool in container (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name exe=%proc.exepath cmd=%proc.cmdline
+        parent=%proc.pname)
+      priority: WARNING
+      tags: [container, mitre_discovery, T1046]
+
+    - rule: Sensitive file opened for reading
+      desc: A container opened a sensitive credential or cluster admin configuration file.
+      condition: >
+        open_read and aletheia_container and
+        (fd.name in (aletheia_sensitive_files) or
+         fd.name endswith "/etc/shadow" or fd.name endswith "/etc/rancher/k3s/k3s.yaml") and
+        not proc.name in (kubelet, kube-proxy)
+      output: >
+        Sensitive file read (pod=%k8s.pod.name ns=%k8s.ns.name file=%fd.name proc=%proc.name
+        cmd=%proc.cmdline parent=%proc.pname user=%user.name)
+      priority: WARNING
+      tags: [container, mitre_credential_access, T1552]
+
+    - rule: Binary written into a container path
+      desc: A file was opened for writing inside a system binary directory at container runtime.
+      condition: >
+        open_write and aletheia_container and
+        (fd.name startswith /bin/ or fd.name startswith /usr/bin/ or
+         fd.name startswith /sbin/ or fd.name startswith /usr/sbin/)
+      output: >
+        Binary written in container (pod=%k8s.pod.name ns=%k8s.ns.name file=%fd.name
+        proc=%proc.name cmd=%proc.cmdline parent=%proc.pname user=%user.name)
+      priority: ERROR
+      tags: [container, mitre_persistence, T1543]
+
+    - rule: Namespace escape attempt from a container
+      desc: setns, mount or chroot invoked inside a container outside runtime initialization.
+      condition: >
+        aletheia_container and evt.type in (setns, mount, chroot) and
+        not aletheia_expected_shell_pod and
+        not aletheia_container_runtime
+      output: >
+        Namespace or mount syscall in container (pod=%k8s.pod.name ns=%k8s.ns.name evt=%evt.type
+        proc=%proc.name cmd=%proc.cmdline parent=%proc.pname user=%user.name)
+      priority: CRITICAL
+      tags: [container, mitre_privilege_escalation, T1611]
+
+    - rule: Crypto miner executed in a container
+      desc: A known crypto-miner binary or Stratum pool argument started inside a pod.
+      condition: >
+        spawned_process and aletheia_container and
+        (proc.name in (aletheia_miner_bins) or
+         proc.cmdline contains "stratum+tcp://" or proc.cmdline contains "stratum+ssl://" or
+         proc.cmdline contains "stratum+tls://" or proc.cmdline contains "stratum2+tcp://" or
+         proc.cmdline contains "--donate-level")
+      output: >
+        Crypto miner in container (pod=%k8s.pod.name ns=%k8s.ns.name container=%container.name
+        proc=%proc.name exe=%proc.exepath cmd=%proc.cmdline parent=%proc.pname image=%container.image.repository)
+      priority: CRITICAL
+      tags: [container, mitre_impact, T1496]
+
+    - rule: Cloud metadata endpoint requested from a container
+      desc: A container process passed an instance metadata endpoint on its command line.
+      condition: >
+        spawned_process and aletheia_container and
+        (proc.cmdline contains "169.254.169.254" or proc.cmdline contains "fd00:ec2::254" or
+         proc.cmdline contains "metadata.google.internal" or
+         proc.cmdline contains "instance-data.ec2.internal")
+      output: >
+        Cloud metadata requested from container (pod=%k8s.pod.name ns=%k8s.ns.name
+        container=%container.name proc=%proc.name exe=%proc.exepath cmd=%proc.cmdline parent=%proc.pname)
+      priority: ERROR
+      tags: [container, mitre_credential_access, T1552.005]

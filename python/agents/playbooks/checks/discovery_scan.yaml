@@ -1,0 +1,143 @@
+domain: discovery_scan
+
+urgency:
+  precise_pairs: 25
+  sweep_ports: 100
+  sweep_hosts: 50
+  open_share: 0.5
+  blocked_share: 0.8
+
+checks:
+  - id: discovery_scan.scan_tool
+    question: Which scanner ran on this host — by its name, the name it was built with, or a command shaped like a scan?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT process_name, original_file_name, process_path, process_hash, parent_process_name, user_name,
+             cmd_line, count() AS runs, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND {window}
+        AND (process_name IN {list:scanners.process} OR lower(original_file_name) IN {list:scanners.process}
+          OR cmd_line ILIKE {list:scanners.marker} OR cmd_line ILIKE {list:scanners.flags})
+      GROUP BY process_name, original_file_name, process_path, process_hash, parent_process_name, user_name, cmd_line
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: runs, take: sum, column: runs}
+      - {fact: tools, take: values, column: process_name}
+      - {fact: commands, take: values, column: cmd_line}
+    supports: "A scanner ran here; a scan-shaped command under another name is a renamed tool (checks.tool_features)."
+    refutes: "No match — which proves nothing about a recompiled tool whose flags differ; the network facts below still count the probes."
+    stage: TA0007
+    mechanism: discovery.network_scan
+    proof_role: precondition
+    bears: {reading: malicious, fact: runs, weight_tier: E2, mechanism: scanner_execution}
+
+  - id: discovery_scan.reach
+    question: How far did this machine's probing reach — distinct hosts, ports and host:port pairs?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    sql: |
+      SELECT uniqExact(dst_ip) AS hosts, uniqExact(dst_port) AS ports, uniqExact(dst_ip, dst_port) AS pairs,
+             count() AS connections, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.src}
+        AND class_uid = 4001
+        AND direction IN ('internal', 'inbound')
+        AND {window}
+      LIMIT 1
+    reads:
+      - {fact: hosts, take: max, column: hosts}
+      - {fact: ports, take: max, column: ports}
+      - {fact: pairs, take: max, column: pairs}
+      - {fact: connections, take: sum, column: connections}
+    supports: "Few pairs: a precise scan by someone who knows where to look. Every port or a whole range: still exploring."
+    refutes: "Nothing on its own — scan_urgency reads it with the outcomes and the targets."
+    stage: TA0007
+    mechanism: discovery.network_scan
+    proof_role: precondition
+
+  - id: discovery_scan.services_probed
+    question: Which services did this machine probe, and which answered?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    sql: |
+      SELECT dst_port, protocol, outcome, uniqExact(dst_ip) AS hosts, count() AS connections,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.src}
+        AND class_uid = 4001
+        AND direction IN ('internal', 'inbound')
+        AND {window}
+      GROUP BY dst_port, protocol, outcome
+      ORDER BY hosts DESC
+      LIMIT 200
+    reads:
+      - {fact: ports, take: values, column: dst_port}
+      - {fact: open_ports, take: values, column: dst_port, where: {outcome: [allowed, success]}}
+      - {fact: allowed, take: sum, column: connections, where: {outcome: [allowed, success]}}
+      - {fact: blocked, take: sum, column: connections, where: {outcome: [blocked, failure]}}
+    supports: "Probes that answered on the services a next step needs (SMB, RDP, WinRM, LDAP, a database) — the port → service map names them."
+    refutes: "Probes mostly refused. A source that records no outcome leaves both counts at zero: unknown, not closed."
+    stage: TA0007
+    mechanism: discovery.network_scan
+    proof_role: precondition
+
+  - id: discovery_scan.targets
+    question: Which machines did the probing touch, and how many ports on each?
+    applies_to: [host, ip]
+    role: any
+    needs: [network]
+    sql: |
+      SELECT dst_ip, dst_hostname, uniqExact(dst_port) AS ports, count() AS connections,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity.src}
+        AND class_uid = 4001
+        AND direction IN ('internal', 'inbound')
+        AND {window}
+      GROUP BY dst_ip, dst_hostname
+      ORDER BY ports DESC
+      LIMIT 200
+    reads:
+      - {fact: targets, take: values, column: dst_ip}
+      - {fact: names, take: values, column: dst_hostname}
+    supports: "A domain controller, database, backup or hypervisor among the few targets (crown_jewels names them)."
+    refutes: "Ordinary peers only. Past the LIMIT the rows say 'at least'; discovery_scan.reach counts them all."
+    stage: TA0007
+    mechanism: discovery.network_scan
+    proof_role: effect
+
+  - id: discovery_scan.capture
+    question: Was traffic captured or sniffed on this host — tcpdump, tshark, pktmon, netsh trace, Responder — or an interface put into promiscuous mode?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT rule_id, process_name, user_name, any(coalesce(cmd_line, rule_description)) AS command,
+             count() AS hits, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND (class_uid IS NULL OR class_uid != 6003 OR rule_id IS NULL
+          OR (rule_id NOT LIKE 'ch-query-%' AND rule_id NOT LIKE 'audit-llm-%'))
+        AND ((class_uid = 1007 AND (process_name IN {list:capture_tools.process}
+                                    OR cmd_line ILIKE {list:capture_tools.marker}))
+          OR raw ILIKE {list:capture_tools.log_marker})
+      GROUP BY rule_id, process_name, user_name
+      ORDER BY first_seen
+      LIMIT 50
+    reads:
+      - {fact: hits, take: sum, column: hits}
+      - {fact: tools, take: values, column: process_name}
+    supports: "Someone listened on the wire beside the scan — credentials and hashes in transit (Responder) are the usual prize."
+    refutes: "No capture tool and no promiscuous interface in the sources that record process starts and kernel lines."
+    stage: TA0006
+    mechanism: credential.packet_capture
+    proof_role: precondition
+    bears: {reading: malicious, fact: hits, weight_tier: E3, mechanism: packet_capture_or_poisoning}

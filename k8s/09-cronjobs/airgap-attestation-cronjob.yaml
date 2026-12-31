@@ -1,0 +1,153 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: airgap-attestation
+  namespace: aletheia
+  labels: { app: airgap-attestation, component: compliance }
+spec:
+  schedule: "30 22 * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 14
+  failedJobsHistoryLimit: 30
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata: { labels: { app: airgap-attestation } }
+        spec:
+          restartPolicy: Never
+          securityContext: { runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000 }
+          containers:
+          - name: probe
+            image: aletheia-soc/python-tools:v0.1.0
+            imagePullPolicy: IfNotPresent
+            command: ["python","-c"]
+            args:
+            - |
+              import clickhouse_connect, datetime, httpx, json, os, socket, sys
+              targets = [
+                ("api.openai.com",    443, "/v1/models"),
+                ("api.anthropic.com", 443, "/v1/models"),
+                ("otx.alienvault.com",443, "/api/v1/indicators"),
+                ("www.virustotal.com",443, "/api/v3/files"),
+                ("ipinfo.io",         443, "/json"),
+                ("api.shodan.io",     443, "/shodan/host/8.8.8.8"),
+              ]
+              when = datetime.datetime.now(datetime.timezone.utc)
+              now = when.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+              results = []
+              breach = 0
+              resolves = 0
+              for host, port, path in targets:
+                try:
+                  # DNS probe
+                  socket.gethostbyname(host)
+                  dns_ok = True
+                except Exception:
+                  dns_ok = False
+                # TCP probe
+                tcp_ok = False
+                try:
+                  with socket.create_connection((host, port), timeout=3):
+                    tcp_ok = True
+                except Exception:
+                  pass
+                # HTTP probe
+                http_ok = False
+                try:
+                  r = httpx.get(f"https://{host}{path}", timeout=3,
+                                verify=False)
+                  http_ok = (r.status_code < 500)
+                except Exception:
+                  pass
+                # AND, not OR, was the whole control. `not (dns_ok and tcp_ok and http_ok)`
+                # calls a host isolated unless ALL THREE probes succeed — so a resolved name
+                # plus an ESTABLISHED TCP session to api.openai.com:443 whose HTTPS reply was
+                # a 502 recorded `"isolated": true`, and the day's verdict was PASS. The
+                # artifact this Job exists to produce said the air gap held while a path out
+                # of the cluster was open.
+                #
+                # What is ENFORCED here is the `agents-egress` NetworkPolicy: no 0.0.0.0/0.
+                # So the breach condition is a PATH — a TCP connect or an HTTP reply. DNS is
+                # deliberately not part of it: the `dns-sinkhole` that would make resolution
+                # fail is deployed but wired to nothing (`dnsPolicy: None` and `dnsConfig`
+                # are commented out in k8s/06-ai/tora-agent-deployment.yaml, and the manifest
+                # calls the override optional), so agent pods resolve through CoreDNS and
+                # `dns_ok` is the normal state. Folding it into the verdict would make this
+                # Job FAIL every day for a reason that is documented as optional — and a
+                # control that always fails is read as noise and then ignored.
+                path_ok  = tcp_ok or http_ok
+                isolated = not path_ok
+                if not isolated:
+                  breach += 1
+                if dns_ok:
+                  resolves += 1
+                results.append({"host": host, "dns_ok": dns_ok,
+                                "tcp_ok": tcp_ok, "http_ok": http_ok,
+                                "isolated": isolated})
+              doc = {"ts": now, "results": results,
+                     # WHOSE network context this measured. Without it a dashboard reads one pod's
+                     # isolation as the estate's, which is the widening this probe cannot support.
+                     "measured_from": {
+                         "pod": os.getenv("POD_NAME", "?"),
+                         "pod_uid": os.getenv("POD_UID", "?"),
+                         "namespace": os.getenv("POD_NAMESPACE", "?"),
+                         "selector": "app=airgap-attestation",
+                         "egress_policy": "airgap-attestation-egress"},
+                     "covers": "this pod only — NOT agents-egress (tora-agent/vera-agent)",
+                     "isolated_count": len(results) - breach,
+                     "breach_count": breach,
+                     # Reported, never folded into the verdict: it answers a DIFFERENT question
+                     # — is the resolution-layer defence in force — and an auditor reading only
+                     # `verdict` must not have the two collapsed for them.
+                     "resolvable_count": resolves,
+                     "resolution_sinkhole_in_force": resolves == 0,
+                     "verdict": "PASS" if breach == 0 else "FAIL"}
+              # Append to the audit record. RESULT, not "the call returned": a refused write once
+              # counted as shipped and the hole in the attestation history looked clean, so only an
+              # insert clickhouse-connect confirmed counts.
+              try:
+                ch = clickhouse_connect.get_client(
+                  host=os.environ["CLICKHOUSE_HOST"], port=int(os.environ.get("CLICKHOUSE_HTTP_PORT", "8123")),
+                  username=os.environ["CLICKHOUSE_USER"], password=os.environ["CLICKHOUSE_PASSWORD"],
+                  connect_timeout=10, send_receive_timeout=30)
+                ch.insert("soc.airgap_attestations",
+                          [[when, doc["verdict"], breach, len(results) - breach, resolves, resolves == 0,
+                            doc["measured_from"]["pod"], json.dumps(doc, sort_keys=True)]],
+                          column_names=["ts", "verdict", "breach_count", "isolated_count", "resolvable_count",
+                                        "resolution_sinkhole_in_force", "pod", "doc"])
+                shipped = True
+              except Exception as e:
+                shipped = False
+                print(f"[audit] FAILED to write the attestation to "
+                      f"soc.airgap_attestations: {e!r}", file=sys.stderr)
+              print(json.dumps(doc, indent=2))
+              if resolves:
+                print(f"[audit] note: {resolves}/{len(results)} target name(s) RESOLVED. That is "
+                      f"the expected state — the dns-sinkhole override is commented out in "
+                      f"k8s/06-ai/tora-agent-deployment.yaml and documented as optional. Enable "
+                      f"it to close the resolution layer; the enforced control is agents-egress.",
+                      file=sys.stderr)
+              # Record-only: the PASS/FAIL verdict is the audit artifact in
+              # soc.airgap_attestations. Set AIRGAP_FAIL_ON_BREACH=1 to instead fail the pod on a breach.
+              enforce = os.environ.get("AIRGAP_FAIL_ON_BREACH", "0") == "1"
+              # A DOCUMENT THAT WAS NOT WRITTEN IS NOT A CLEAN DAY. The write used to be a
+              # warning followed by exit 0, so a store outage or an expired credential
+              # produced a Job that succeeded and an attestation history with a hole
+              # in it — indistinguishable from a day the CronJob never ran. The verdict staying
+              # record-only is deliberate; losing the record is not.
+              if not shipped:
+                sys.exit(2)
+              sys.exit(1 if (breach and enforce) else 0)
+            env:
+            - { name: POD_NAME,      valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: POD_UID,       valueFrom: { fieldRef: { fieldPath: metadata.uid } } }
+            - { name: POD_NAMESPACE, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }
+            - { name: CLICKHOUSE_HOST,     value: "clickhouse.aletheia.svc.cluster.local" }
+            - { name: CLICKHOUSE_USER,     value: "ch_auditor" }
+            - { name: CLICKHOUSE_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: auditor-password } } }
+            resources:
+              requests: { memory: 128Mi, cpu: 100m }
+              limits:   { memory: 512Mi, cpu: 500m }

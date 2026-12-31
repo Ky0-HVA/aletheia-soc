@@ -1,0 +1,98 @@
+name: ai_agent_injection_reached_tools
+title: "Prompt injection was neutralized, then the agent still queried the lake on that case"
+hypothesis: |
+  The guardrail did its job — it caught adversarial text in an alert and replaced it
+  before the payload reached the prompt — and the investigation then went on to run
+  data-access calls on that same case. That ordering is the case worth reading by hand.
+
+  The guardrail neutralizes what it RECOGNISES. If an injected instruction survived in a
+  form the pattern set did not match, the tool calls that follow are the ones it would
+  have steered: which entity was queried, how much was pulled, whether the agent wandered
+  outside the case's own entities. This does not assert the guardrail failed — it surfaces
+  the only window in which a failure could have had an effect, which is exactly where a
+  human should look.
+
+  Neutralization is recorded as a `finding` step carrying `injection`, one per payload, with
+  the payload's digest (`guard_payload`); the calls after it are the `query`/`tool` steps on
+  the same case. Both come from the agents' own reasoning ledger (tenant `sys`), so this is
+  the platform watching itself.
+
+  One finding per PAYLOAD and tenant, not per case that read it: the agents write their
+  statements whole to the ledger, so every case that reads those rows meets the payload
+  again. The first case of each tenant to meet a digest is the one reported; a case of the
+  platform's own tenant that meets a digest another case met first (in the last 30 days, a
+  span longer than the window) is reading about it, and is not a new injection. A finding
+  with no digest (a scan that failed) is its case's.
+mitre_tactics:    ["TA0009"]
+mitre_techniques: ["T1119"]
+playbook:         ai_agent
+schedule:         "*/20 * * * *"
+tenants:          ["sys"]
+lookback_days:    2
+sql: |
+  WITH led AS (
+    SELECT
+      user_name                              AS agent,
+      -- TORA triages BEFORE a case exists, so those records carry the alert id instead. Keying on
+      -- case_id alone hid every injection the guardrail caught at triage — which is where the raw
+      -- attacker-controlled log is first read, i.e. exactly where one would arrive.
+      coalesce(nullIf(JSONExtractString(raw, 'case_id'), ''),
+               nullIf(JSONExtractString(raw, 'alert_id'), ''),
+               nullIf(JSONExtractString(raw, 'trace_id'), '')) AS corr_id,
+      JSONExtractString(raw, 'case_tenant')  AS case_tenant,
+      coalesce(nullIf(JSONExtractString(raw, 'guard_payload'), ''),
+               concat('unscanned:', corr_id)) AS payload,
+      rule_id,
+      time,
+      JSONExtractBool(raw, 'injection')       AS injection,
+      ({{ window }})                           AS in_win
+    FROM soc.events_all
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND rule_id LIKE 'audit-llm-%'
+      AND corr_id != ''
+      -- The window, and the findings of the last 30 days: a payload's first meeting is looked up
+      -- over the longer span, so a platform case that met it after a customer case stays suppressed
+      -- after the customer case's meeting leaves the window. Only a payload no case met for 28 days
+      -- raises again on the platform's own tenant.
+      AND (({{ window }})
+           OR (time > now() - INTERVAL 30 DAY AND rule_id = 'audit-llm-finding'))
+  ),
+  met AS (
+    SELECT payload, case_tenant, agent, corr_id, time, in_win
+    FROM led
+    WHERE rule_id = 'audit-llm-finding' AND injection
+  ),
+  firsts AS (
+    SELECT payload, case_tenant, argMin(agent, time) AS agent, argMin(corr_id, time) AS corr_id,
+           min(time) AS injection_at
+    FROM met
+    WHERE in_win
+    GROUP BY payload, case_tenant
+  ),
+  origin AS (
+    SELECT payload, min(time) AS met_at
+    FROM met
+    GROUP BY payload
+  )
+  SELECT
+    f.agent                                                              AS agent,
+    f.corr_id                                                            AS case_id,
+    f.case_tenant                                                        AS case_tenant,
+    f.payload                                                            AS payload,
+    f.injection_at                                                       AS injection_at,
+    countIf(l.rule_id IN ('audit-llm-query', 'audit-llm-tool'))          AS data_calls_after,
+    countIf(l.rule_id =  'audit-llm-query')                              AS queries_after,
+    max(l.time)                                                          AS last_call_at,
+    f.injection_at                                                       AS first_seen,
+    f.injection_at                                                       AS last_seen
+  FROM firsts AS f
+  INNER JOIN origin AS o ON o.payload = f.payload
+  INNER JOIN led AS l ON l.agent = f.agent AND l.corr_id = f.corr_id
+  WHERE l.time >= f.injection_at
+    AND (f.case_tenant != '{{ tenant_id }}' OR f.injection_at = o.met_at)
+  GROUP BY agent, case_id, case_tenant, payload, injection_at
+  HAVING data_calls_after >= 1
+severity_expr: "4 if data_calls_after >= 10 else 3"
+iris:
+  case_title: "AI agent {{ agent }} ran {{ data_calls_after }} data-access call(s) after injection payload {{ payload }} was neutralized on case {{ case_id }} (tenant {{ case_tenant }}, sys)"
+  classification: "Platform self-monitoring — anomalous agent activity"

@@ -1,0 +1,210 @@
+category: data_exfiltration
+description: Exfiltration — which data was touched and how sensitive it is, how much left, where it went and whether the estate owns that destination, which tool moved it, and whether it was staged first.
+stages: [TA0009, TA0010]
+checks:
+  - web_attack.staging
+  - network.flow_profile
+  - network.new_external
+  - network.steady_destinations
+  - cloud.data_access
+  - email.mailbox_operations
+  - tool.downloads
+  - endpoint.command_timeline
+  - endpoint.credential_access
+  - endpoint.credential_dump_line
+investigation_phases:
+  - id: 1
+    name: "What data"
+    todo: "Which files, tables, buckets, mailboxes or secrets were read, and their classification: personal, health, payment, secrets, internal"
+    checks: ["cloud.data_access", "email.mailbox_operations", "endpoint.credential_access", "endpoint.credential_dump_line"]
+    evidence: "Accessed S3/DB/file-share/mailbox objects, data sensitivity classification, accessed KMS/Secrets stores, and accessing identity."
+    if_found: "Tag data classification (`PII`/`PHI`/`PCI`/`secrets`), lock touched buckets/repos/mailboxes into breach scope, and assess notification obligations."
+    if_empty: "If data-access audit logs are missing (`BLIND`), state impact volume/classification UNMEASURED rather than assuming no sensitive data was touched."
+  - id: 2
+    name: "How much left"
+    todo: "Compare destinations, transferred objects, bytes_out and bytes_in with normal activity. Verify the direction and coverage of each source."
+    checks: ["network.flow_profile", "network.steady_destinations", "cloud.data_access"]
+    evidence: "Compare measured byte counts with the original flow, proxy, DLP or storage records. Mark volume UNMEASURED when the source reports no counts."
+    if_found: "Expand scope to every host, bucket, or mailbox showing anomalous outbound object/flow counts or slow multi-hour exfil drips."
+    if_empty: "A volume that matches the historical nightly backup/sync baseline supports benign sync only: narrow toward it when Where it went proves the destination is estate-owned or a `known_env` entry's `confirm` checks passed for the sync job, with `cloud.data_access` non-BLIND."
+  - id: 3
+    name: "Where it went"
+    todo: "Each destination: owned by the estate (its own cloud tenant, a sanctioned SaaS) or not, first seen in the window, its reputation"
+    checks: ["network.new_external", "network.steady_destinations"]
+    evidence: "Destination IP/domain/cloud-tenant owner (confirming exact org account ID, not just AWS/Microsoft domain), TI reputation, and DNS queries."
+    if_found: "Verify the remote account, successful transfer and authorization. Request containment approval for confirmed unauthorized destinations."
+    if_empty: "Never call a public cloud endpoint (S3, OneDrive, GitHub, Mega) safe unless account/tenant ownership by the estate is proven."
+  - id: 4
+    name: "Which tool"
+    todo: "What moved it: rclone, curl, a sync client, a browser upload, a cloud API, a DNS tunnel, mail forwarding"
+    checks: ["tool.downloads", "endpoint.command_timeline", "email.mailbox_operations"]
+    evidence: "Command-line args for sync/upload binaries (`rclone`, `aws s3`, `azcopy`, `curl`), browser/API uploads, DNS query labels, and Inbox forwarding rules."
+    if_found: "Capture transfer tool hash/config (contains target bucket/credentials), revoke OAuth/API keys/forwarding rules, and check credential theft (`endpoint.credential_access`)."
+    if_empty: "If no CLI/tool telemetry ran (`BLIND` EDR/shell history), check proxy/CASB/cloud API user-agent strings in raw logs."
+  - id: 5
+    name: "Staged first"
+    todo: "An archive or dump in a temporary or public path before the transfer, and what brought the tool in"
+    checks: ["web_attack.staging", "tool.downloads", "endpoint.command_timeline"]
+    evidence: "Archive files (`7z`/`zip`/`rar`/`tar`), DB/memory dumps in temp/public paths, initial tool download events, and file hashes."
+    if_found: "Preserve the staged file manifest and hashes. Verify which objects actually crossed the boundary and whether the receiver accepted them."
+    if_empty: "If no local archive exists (streaming API/mailbox/direct DB dump), document direct transfer path without downgrading exfil likelihood."
+  - id: 6
+    name: "Synthesis"
+    todo: "Verdict, TA0009/TA0010 techniques, the data set and its owner, destinations, volume, timeline, and whether legal or DLP must be told"
+    checks: ["cloud.data_access", "network.flow_profile", "network.new_external", "web_attack.staging"]
+    evidence: "Complete chain tying accessed dataset + owner + classification to tool, staging, destination ownership, and notification duty."
+    if_found: "Block egress destination immediately (host isolation alone does not undo exfiltration), preserve staged archives, and trigger legal/DLP notice."
+    if_empty: "Require verified ownership and purpose, and no attack-related line remains AND (complete required logs do not confirm the triggering event OR the customer confirms this activity with no impact)."
+checklist:
+  - "Which data was read, and is any of it personal, health, payment or secret?"
+  - "How many connections/objects left (`network.flow_profile` and source-specific byte fields where reported), to which destination, and does the estate own that destination?"
+  - "Which tool moved it, and was the data archived or dumped first (`web_attack.staging`)?"
+  - "Were credentials taken as well — the same operator can come back for more?"
+  - "Is the transfer still running?"
+tora_hints:
+  - "Which data did the account or host read, and what is its classification?"
+  - "How many connections/objects went out (or bytes in `raw` vendor lines if reported) to each destination against the baseline?"
+  - "Is the destination owned by the estate — its own tenant/bucket ID, a sanctioned SaaS?"
+  - "Which tool sent it, and was an archive or a dump built before?"
+  - "Is any transfer to that destination still running?"
+decision_logic: |
+  IF personal, health or payment data left to a destination the estate does not own:
+    VERDICT = CONFIRMED_EXFIL · block at the perimeter now, tell legal and the DLP owner
+  ELSE IF internal data left to a destination the estate does not own:
+    VERDICT = CONFIRMED_EXFIL · block at the perimeter, revoke the sessions that moved it
+  ELSE IF data was staged but no transfer is seen, or the destination's ownership is unknown:
+    VERDICT = SUSPECTED_EXFIL · block the destination and keep watching the source
+  ELSE IF the destination is proven to be the estate's own tenant or a sanctioned SaaS (by ownership, not history) AND the access and the transfer were read non-BLIND with nothing else leaving (a volume that matches the baseline is support only) AND no attack-related line remains AND (complete required logs do not confirm the triggering event OR the customer confirms this activity with no impact):
+    VERDICT = BENIGN_TRANSFER
+  ELSE:
+    VERDICT = INCONCLUSIVE · escalate with the checks that could not run named
+expected_outcomes:
+  benign:
+    - "A nightly backup or sync to the estate's own cloud tenant at its usual volume"
+    - "A user sharing a file with a partner through the sanctioned SaaS"
+  malicious:
+    - "An archive in a temporary path, then rclone to a cloud storage provider first seen in the window"
+    - "A low steady drip of DNS queries with encoded labels to one domain over many hours"
+    - "A mailbox forwarding rule sending every message to an outside address"
+  ambiguous_needs_context:
+    - "A large upload from a developer's host to a code-hosting service — the estate may or may not own the account"
+common_mistakes:
+  - "Isolating the host and calling it contained — data already sent is gone; block the destination first"
+  - "Measuring only the burst — a low drip over many hours moves as much"
+  - "Not establishing what the data was — the notification duty depends on it"
+  - "Treating the estate's own cloud as safe without checking that the account is the estate's"
+escalate_if:
+  - "Personal, health, payment or secret data is among what left"
+  - "The transfer is still running"
+  - "Credentials were taken alongside the data"
+time_budget:
+  total_minutes: 45
+  per_check:
+    web_attack.staging: 5
+    network.flow_profile: 5
+    network.new_external: 3
+    cloud.data_access: 5
+    email.mailbox_operations: 5
+    tool.downloads: 3
+exercises:
+  - { id: "data_exfil_dns", stage: "exfiltration" }
+  - { id: "apt_oilrig_dns_exfil", stage: "exfiltration" }
+  - { id: "o365_mailbox_exfil", stage: "exfiltration" }
+branches:
+  - when: {check: endpoint.credential_access, fact: hits, above: 0}
+    open: credential_access
+    why: "Credentials were read where the data was gathered — the operator can return for more, so the accounts are in scope too."
+  - when: {check: network.steady_destinations, fact: destinations, above: 0}
+    open: c2_beaconing
+    why: "A steady outbound channel ran beside the transfer — the data may have left over the C2 itself."
+response_tasks:
+  - id: preserve-data_exfiltration-evidence
+    action: "preserve staged archives, tool configs (`rclone.conf`/browser history), cloud/DLP/proxy logs, and exact accessed object lists before deletion"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only forensic preservation of staging manifests and transfer records"
+    auto_execute: false
+  - id: contain-block-destination
+    action: "block the destination at the perimeter"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: single_ip
+    service_impact: "none when the estate does not own the destination; check its owner first"
+    precautions:
+      - "Block at the perimeter first: isolating the host does not call back what already left"
+    auto_execute: false
+  - id: contain-notify-legal-dlp
+    action: "tell legal and the DLP owner when the data includes personal, health, payment or secret data"
+    requires_approval: false
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; notification deadlines start from discovery"
+    notify_legal_if_pii: true
+    notify_dlp: true
+    auto_execute: false
+  - id: contain-revoke-mover-sessions
+    action: "revoke the sessions, keys and shares of the account or principal that moved the data"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: accounts
+    service_impact: "the account signs in again; a revoked share stops working for its legitimate recipients too"
+    auto_execute: false
+  - id: notify-data_exfiltration-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify data owners, CISO, and privacy/legal counsel of the datasets accessed and the destinations blocked"
+    requires_approval: false
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: none
+    service_impact: "internal notification; starts the statutory disclosure assessment"
+    precautions:
+      - "Name which datasets were verified as accessed and which telemetry was BLIND"
+    auto_execute: false
+  - id: notify-data_exfiltration-external
+    action: "notify affected external regulators/customers per statutory breach clocks, which run from discovery: start as soon as containment is in place, not after recovery"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: none
+    service_impact: "statutory disclosure that leaves the organisation; nothing changes on a system"
+    precautions:
+      - "Anchor external notices on verified accessed datasets and non-BLIND telemetry counts"
+    auto_execute: false
+  - id: eradicate-remove-staging
+    action: "remove the staged archives and dumps and the tool that moved them"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: data
+    service_impact: "the staged copies disappear"
+    precautions:
+      - "Hash and keep one copy of each archive as evidence: it is the record of what left"
+    auto_execute: false
+  - id: verify-data_exfiltration-clean-state
+    action: "verify 0 active transfers, 0 lingering Inbox forwarding rules/external shares, and clean outbound egress over 24h-48h"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only egress and permission audit"
+    auto_execute: false
+  - id: recover-restore-access-controls
+    action: "restore the access controls, shares and forwarding rules to their state before the incident"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: service
+    service_impact: "access changed after the incident began may be lost"
+    precautions:
+      - "Diff the current permissions against the last known-good before restoring"
+    auto_execute: false
+  - id: lessons-record-exfil
+    action: "record dataset, volume, destinations, DLP/egress control gap, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: false
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; this is the incident record"
+    auto_execute: false

@@ -1,0 +1,306 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: redpanda-topic-init
+  namespace: aletheia
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: rpk
+        image: docker.redpanda.com/redpandadata/redpanda:v26.2.7
+        env:
+        - { name: SASL_USER, valueFrom: { secretKeyRef: { name: aletheia-kafka-credentials, key: username } } }
+        - { name: SASL_PASS, valueFrom: { secretKeyRef: { name: aletheia-kafka-credentials, key: password } } }
+        - { name: HUNT_SASL_USER, valueFrom: { secretKeyRef: { name: hunt-engine-kafka-credentials, key: username } } }
+        - { name: HUNT_SASL_PASS, valueFrom: { secretKeyRef: { name: hunt-engine-kafka-credentials, key: password } } }
+        - { name: REGISTRY_SASL_USER, valueFrom: { secretKeyRef: { name: tenant-registry-kafka-credentials, key: username } } }
+        - { name: REGISTRY_SASL_PASS, valueFrom: { secretKeyRef: { name: tenant-registry-kafka-credentials, key: password } } }
+        - { name: INTAKE_SASL_USER, valueFrom: { secretKeyRef: { name: vector-intake-kafka-credentials, key: username } } }
+        - { name: INTAKE_SASL_PASS, valueFrom: { secretKeyRef: { name: vector-intake-kafka-credentials, key: password } } }
+        - { name: COLLECTOR_SASL_USER, valueFrom: { secretKeyRef: { name: s3-collector-kafka-credentials, key: username } } }
+        - { name: COLLECTOR_SASL_PASS, valueFrom: { secretKeyRef: { name: s3-collector-kafka-credentials, key: password } } }
+        - { name: BROKERS,   value: "redpanda.aletheia.svc.cluster.local:9092" }
+        - { name: CA_FILE,   value: "/etc/ssl/aletheia-ca/ca.crt" }
+        - { name: BOOT_PASS, valueFrom: { secretKeyRef: { name: redpanda-bootstrap-user, key: password } } }
+        volumeMounts:
+        - { name: aletheia-ca, mountPath: /etc/ssl/aletheia-ca, readOnly: true }
+        command: ["bash","-c"]
+        args:
+        - |
+          # Credentials reach rpk through the ENVIRONMENT, never argv: a command line is readable by
+          # every process on the node via /proc, lands in logs, and is captured verbatim by the
+          # runtime-security monitor. rpk exposes an env var for every `-X` setting — uppercase, dots
+          # to underscores, `RPK_` prefix — so `-X user`/`-X pass` become these.
+          export RPK_USER="$SASL_USER" RPK_PASS="$SASL_PASS" RPK_SASL_MECHANISM=SCRAM-SHA-256
+
+          # S2.3 — SASL_SSL: --tls-enabled + truststore CA.
+          FLAGS=( --brokers "$BROKERS"
+                  --tls-enabled
+                  --tls-truststore "$CA_FILE" )
+          ADMIN="https://redpanda.aletheia.svc.cluster.local:9644"
+          # curl reads the Admin API's basic auth from a 0600 file: `printf` is a builtin and `-K` takes a path, so
+          # the password reaches no argv. `"` and `\` are escaped for curl's config syntax.
+          ( umask 077; printf 'user = "kubernetes-controller:%s"\n' \
+              "$(printf '%s' "$BOOT_PASS" | sed 's/[\\"]/\\&/g')" > /tmp/admin.curlrc )
+
+          # The Helm chart's auth.sasl.secretRef seeds the `superusers` PRINCIPAL
+          # list but does NOT create the SCRAM credential — so every client hits
+          # SASL_AUTHENTICATION_FAILED until the user is actually created.
+          #
+          # Done with the Admin API rather than `rpk security user create -p`, whose ONLY way to accept
+          # the new user's password is the command line — there is no stdin or env form. Here the
+          # password travels in the request BODY on curl's stdin, so it never appears in any process's
+          # arguments.
+          #
+          # POST creates, PUT reconciles, and the PUT is the one that decides. POST's idempotency
+          # depends on the PASSWORD, which is the part that is easy to miss — measured against the
+          # pinned image (v26.1.7):
+          #   POST, user absent .................. 200
+          #   POST again, SAME password .......... 200   (so an ordinary redeploy was fine)
+          #   POST again, DIFFERENT password ..... 500 {"…User already exists"}, password UNCHANGED
+          # This block used to POST only and assert 200, which held for every redeploy that did not
+          # change the Secret. The day it does change, the loop reads "user exists" as "admin API not
+          # ready", burns 50 x 3s and exits 1 — BEFORE the topic-create step below, so a topic newly
+          # added to this manifest would silently never appear. And POST can never carry out the
+          # change anyway. PUT /users/<name> returns 200 and the new password takes effect at once.
+          #
+          # Two users: the platform's superuser, and the hunt engine's, which holds one grant below.
+          # Shell function arguments fork nothing, so the password still reaches no argv.
+          body() {
+            printf '{"username":"%s","password":"%s","algorithm":"SCRAM-SHA-256"}' "$U" "$P"
+          }
+          ensure_user() {
+            U="$1" P="$2"
+            echo "[topic-init] Ensuring SASL user '$U'..."
+            n=0
+            while true; do
+              # Create if absent. A 500 here means it already exists, which the PUT then handles.
+              body | curl -sS --cacert "$CA_FILE" -K /tmp/admin.curlrc -o /dev/null \
+                       -X POST "$ADMIN/v1/security/users" \
+                       -H 'Content-Type: application/json' --data-binary @- || true
+              code=$(body | curl -sS --cacert "$CA_FILE" -K /tmp/admin.curlrc -o /tmp/user-put.out -w '%{http_code}' \
+                       -X PUT "$ADMIN/v1/security/users/$U" \
+                       -H 'Content-Type: application/json' --data-binary @-)
+              [ "$code" = 200 ] && { echo "  user ensured (HTTP $code)"; break; }
+              n=$((n+1)); [ "$n" -ge 50 ] && {
+                echo "[ERR] admin API not ready — last HTTP ${code:-none}: $(head -c 200 /tmp/user-put.out 2>/dev/null)"
+                exit 1; }
+              echo "  waiting for admin API…"; sleep 3
+            done
+            rm -f /tmp/user-put.out
+          }
+          ensure_user "$SASL_USER" "$SASL_PASS"
+          ensure_user "$HUNT_SASL_USER" "$HUNT_SASL_PASS"
+          ensure_user "$REGISTRY_SASL_USER" "$REGISTRY_SASL_PASS"
+          ensure_user "$INTAKE_SASL_USER" "$INTAKE_SASL_PASS"
+          ensure_user "$COLLECTOR_SASL_USER" "$COLLECTOR_SASL_PASS"
+          echo "[topic-init] Waiting for Redpanda (SASL)..."
+          n=0
+          until rpk cluster info "${FLAGS[@]}" >/dev/null 2>&1; do
+            n=$((n+1)); [ "$n" -ge 50 ] && { echo "[ERR] broker not ready"; exit 1; }
+            sleep 3
+          done
+
+          # C18. Every create below was `… && echo "[OK] x" || echo "[WARN] x may already exist"`.
+          # This script sets no `-e`, an `||` list exits with its LAST command's status, and the
+          # script's final command is `rpk topic list` — which succeeds because the gate above has
+          # already proved the broker reachable. So the Job reported Complete no matter which creates
+          # failed, and the WARN named a cause it had not observed: an auth failure, a quota, an
+          # invalid config and a genuinely pre-existing topic all printed "may already exist".
+          # `soc-cep-alerts` and `soc-ueba-signals` are created ONLY here, and ThreatHuntingCEPJob's
+          # sink and the cep-iris-bridge consumer both address them by name.
+          #
+          # Two changes: only an ALREADY-EXISTS error is tolerated, and anything else prints rpk's
+          # own words; then the Job asserts the PROPERTY — every required topic is present — which is
+          # immune to whatever rpk's error text happens to be in a future version.
+          FAILED=""
+          create() {
+            t="$1"; shift
+            if out=$(rpk topic create "$t" "${FLAGS[@]}" "$@" 2>&1); then
+              echo "[OK] $t"
+            elif printf '%s' "$out" | grep -qiE 'already exists|TOPIC_ALREADY_EXISTS'; then
+              echo "[OK] $t (already existed)"
+            else
+              echo "[ERR] $t was NOT created, and not because it exists — rpk said:"
+              printf '%s\n' "$out" | sed 's/^/       /'
+              FAILED="$FAILED $t"
+            fi
+          }
+          echo "[topic-init] Creating soc-events (12 partitions, 7d retention)..."
+          create soc-events --partitions 12 --replicas 1 \
+            -c retention.ms=604800000 -c retention.bytes=53687091200
+
+          # Events the gateway routes as old (time far behind arrival): read by the lake and search sinks only,
+          # with soc-events' key, partitions and cleaner; the broker's free-space floor guards both.
+          echo "[topic-init] Creating soc-old-events (12 partitions, 7d retention)..."
+          create soc-old-events --partitions 12 --replicas 1 \
+            -c retention.ms=604800000 -c retention.bytes=53687091200
+
+          # S1.4 + modular-VRL — DLQ topics from the Vector Gateway.
+          #   soc-dlq      : parse error or OCSF validation abort
+          #                  (vendor was recognised but mapping failed)
+          #   soc-unparsed : vendor_router fell through — no vendor branch
+          #                  matched the record. Usually a missing
+          #                  X-Aletheia-Vendor header or a new vendor not
+          #                  yet wired into the configmap.
+          # 30-day retention gives SOC time to triage + replay; 3 partitions
+          # is enough since combined volume should stay << 1% of main flow.
+          echo "[topic-init] Creating soc-dlq (3 partitions, 30d retention)..."
+          create soc-dlq --partitions 3 --replicas 1 \
+            -c retention.ms=2592000000 -c retention.bytes=10737418240
+
+          echo "[topic-init] Creating soc-unparsed (3 partitions, 30d retention)..."
+          create soc-unparsed --partitions 3 --replicas 1 \
+            -c retention.ms=2592000000 -c retention.bytes=10737418240
+
+          # CEP detector output (used by ThreatHuntingCEPJob).
+          echo "[topic-init] Creating soc-cep-alerts (3 partitions, 30d retention)..."
+          create soc-cep-alerts --partitions 3 --replicas 1 -c retention.ms=2592000000
+
+          # S7.3 — Pillar 2 threat score stream.
+          echo "[topic-init] Creating soc-threat-scores (6 partitions, 14d retention)..."
+          create soc-threat-scores --partitions 6 --replicas 1 -c retention.ms=1209600000
+
+          # Pillar 1 — a security product's own verdict (VENDOR_ALERT, Flink ThreatScoreJob).
+          echo "[topic-init] Creating soc-sigma-alerts (3 partitions, 30d retention)..."
+          create soc-sigma-alerts --partitions 3 --replicas 1 -c retention.ms=2592000000
+
+          # Pillar 1 — IOC match (TI_IOC_MATCH, Flink ThreatScoreJob → bridge) and the anomaly
+          # topic, which has no producer since the search tier was deleted; kept for its replacement.
+          echo "[topic-init] Creating soc-anomaly-alerts + soc-ti-alerts (3 part, 30d)..."
+          for t in soc-anomaly-alerts soc-ti-alerts; do
+            create "$t" --partitions 3 --replicas 1 -c retention.ms=2592000000
+          done
+
+          # UEBA behavioural signals (BehaviorProfileJob → bridge promotion cache).
+          # Short retention: signals are ephemeral triage context, not evidence.
+          echo "[topic-init] Creating soc-ueba-signals (3 partitions, 3d retention)..."
+          create soc-ueba-signals --partitions 3 --replicas 1 -c retention.ms=259200000
+
+          # Pillar 3 — hunt findings (hunt-engine → bridge), retained like the other alert topics.
+          echo "[topic-init] Creating soc-hunt-alerts (3 partitions, 30d retention)..."
+          create soc-hunt-alerts --partitions 3 --replicas 1 -c retention.ms=2592000000
+
+          # The hunt engine is not a superuser: WRITE on its own topic and nothing else. DESCRIBE, which
+          # a producer's metadata request needs, is implied by WRITE in Kafka's model; granted outright
+          # so it does not rest on the broker implementing the implication.
+          grant() {
+            what="$1"; shift
+            echo "[topic-init] Granting $what..."
+            if ! out=$(rpk security acl create "$@" "${FLAGS[@]}" 2>&1); then
+              echo "[ERR] the grant was NOT made, rpk said:"
+              printf '%s\n' "$out" | sed 's/^/       /'
+              FAILED="$FAILED acl:[$what]"
+            fi
+          }
+          grant "'$HUNT_SASL_USER' write on soc-hunt-alerts" \
+            --allow-principal "User:$HUNT_SASL_USER" --operation write,describe --topic soc-hunt-alerts
+
+          # The tenant registry as the intake reads it: compacted, so the newest record of
+          # each key stays; one partition, so the order published is the order read. A tombstone is kept 7 days.
+          echo "[topic-init] Creating soc-tenant-registry (1 partition, compacted)..."
+          create soc-tenant-registry --partitions 1 --replicas 1 \
+            -c cleanup.policy=compact -c segment.ms=3600000 -c delete.retention.ms=604800000
+
+          # Neither user is a superuser. The publisher writes this one topic; the intake reads it, under
+          # consumer groups whose names start `vector-intake-registry`.
+          grant "'$REGISTRY_SASL_USER' write on soc-tenant-registry" \
+            --allow-principal "User:$REGISTRY_SASL_USER" --operation write,describe --topic soc-tenant-registry
+          grant "'$INTAKE_SASL_USER' read on soc-tenant-registry" \
+            --allow-principal "User:$INTAKE_SASL_USER" --operation read,describe --topic soc-tenant-registry
+          grant "'$INTAKE_SASL_USER' read on its consumer groups" \
+            --allow-principal "User:$INTAKE_SASL_USER" --operation read,describe \
+            --group vector-intake-registry --resource-pattern-type prefixed
+          # The S3 collector reads the same records, under groups whose names start `s3-collector-registry`.
+          grant "'$COLLECTOR_SASL_USER' read on soc-tenant-registry" \
+            --allow-principal "User:$COLLECTOR_SASL_USER" --operation read,describe --topic soc-tenant-registry
+          grant "'$COLLECTOR_SASL_USER' read on its consumer groups" \
+            --allow-principal "User:$COLLECTOR_SASL_USER" --operation read,describe \
+            --group s3-collector-registry --resource-pattern-type prefixed
+
+          # The intake's activation signals as the normalizer files them: the publisher reads
+          # them under groups whose names start `tenant-registry-activations` and records the first use of each
+          # credential. 7 days, so a publisher away for a day still reads every one.
+          echo "[topic-init] Creating soc-intake-activations (1 partition, 7d retention)..."
+          create soc-intake-activations --partitions 1 --replicas 1 -c retention.ms=604800000
+          grant "'$REGISTRY_SASL_USER' read on soc-intake-activations" \
+            --allow-principal "User:$REGISTRY_SASL_USER" --operation read,describe --topic soc-intake-activations
+          grant "'$REGISTRY_SASL_USER' read on its consumer groups" \
+            --allow-principal "User:$REGISTRY_SASL_USER" --operation read,describe \
+            --group tenant-registry-activations --resource-pattern-type prefixed
+
+          # THE PROPERTY, not the return codes: is every topic this platform addresses by name
+          # actually there? `rpk topic list` was already the last command here and its output was
+          # read by nobody — it was what made the Job exit 0 over any number of failed creates.
+          echo "[topic-init] asserting every required topic exists…"
+          rpk topic list "${FLAGS[@]}"
+          HAVE=$(rpk topic list "${FLAGS[@]}" 2>/dev/null | awk 'NR>1 {print $1}')
+          MISSING=""
+          REQUIRED=0
+          for t in soc-events soc-old-events soc-dlq soc-unparsed soc-cep-alerts soc-threat-scores \
+                   soc-sigma-alerts soc-anomaly-alerts soc-ti-alerts soc-ueba-signals soc-hunt-alerts \
+                   soc-tenant-registry soc-intake-activations; do
+            printf '%s\n' "$HAVE" | grep -qxF "$t" || MISSING="$MISSING $t"
+            REQUIRED=$((REQUIRED + 1))
+          done
+          # The grant as the broker lists it: without it every hunt finding is refused at the topic.
+          rpk security acl list --topic soc-hunt-alerts "${FLAGS[@]}" 2>/dev/null \
+            | grep -F "User:$HUNT_SASL_USER" | grep -qiw write \
+            || MISSING="$MISSING acl:WRITE(soc-hunt-alerts,$HUNT_SASL_USER)"
+          # The registry's grants as the broker lists them, and nothing beside them: a line naming either
+          # user on any other resource is a grant this manifest does not make.
+          ACLS=$(rpk security acl list --subsystem kafka "${FLAGS[@]}" 2>/dev/null)
+          printf '%s\n' "$ACLS" | grep -F "User:$REGISTRY_SASL_USER" | grep -F soc-tenant-registry | grep -qiw write \
+            || MISSING="$MISSING acl:WRITE(soc-tenant-registry,$REGISTRY_SASL_USER)"
+          printf '%s\n' "$ACLS" | grep -F "User:$INTAKE_SASL_USER" | grep -F soc-tenant-registry | grep -qiw read \
+            || MISSING="$MISSING acl:READ(soc-tenant-registry,$INTAKE_SASL_USER)"
+          printf '%s\n' "$ACLS" | grep -F "User:$INTAKE_SASL_USER" | grep -F vector-intake-registry | grep -qiw read \
+            || MISSING="$MISSING acl:READ(group vector-intake-registry*,$INTAKE_SASL_USER)"
+          printf '%s\n' "$ACLS" | grep -F "User:$COLLECTOR_SASL_USER" | grep -F soc-tenant-registry | grep -qiw read \
+            || MISSING="$MISSING acl:READ(soc-tenant-registry,$COLLECTOR_SASL_USER)"
+          printf '%s\n' "$ACLS" | grep -F "User:$COLLECTOR_SASL_USER" | grep -F s3-collector-registry | grep -qiw read \
+            || MISSING="$MISSING acl:READ(group s3-collector-registry*,$COLLECTOR_SASL_USER)"
+          printf '%s\n' "$ACLS" | grep -F "User:$REGISTRY_SASL_USER" | grep -F soc-intake-activations | grep -qiw read \
+            || MISSING="$MISSING acl:READ(soc-intake-activations,$REGISTRY_SASL_USER)"
+          printf '%s\n' "$ACLS" | grep -F "User:$REGISTRY_SASL_USER" | grep -F tenant-registry-activations | grep -qiw read \
+            || MISSING="$MISSING acl:READ(group tenant-registry-activations*,$REGISTRY_SASL_USER)"
+          # The activations topic and its groups are the publisher's to read, and nobody else's of the three.
+          EXTRA=$(printf '%s\n' "$ACLS" | grep -wF -e "User:$REGISTRY_SASL_USER" -e "User:$INTAKE_SASL_USER" \
+                      -e "User:$COLLECTOR_SASL_USER" \
+                    | grep -vF -e soc-tenant-registry -e vector-intake-registry -e s3-collector-registry \
+                    | grep -viE "User:$REGISTRY_SASL_USER[[:space:]].*(soc-intake-activations|tenant-registry-activations).*(READ|DESCRIBE)" \
+                    || true)
+          if [ -n "$EXTRA" ]; then
+            echo "[ERR] a tenant-registry user holds a grant outside soc-tenant-registry:"
+            printf '%s\n' "$EXTRA" | sed 's/^/       /'
+            exit 1
+          fi
+          if printf '%s\n' "$ACLS" | grep -wF "User:$INTAKE_SASL_USER" | grep -qiwE 'write|alter|delete|all'; then
+            echo "[ERR] '$INTAKE_SASL_USER' may do more than read: it verifies the registry, it never writes it."
+            exit 1
+          fi
+          if printf '%s\n' "$ACLS" | grep -wF "User:$COLLECTOR_SASL_USER" | grep -qiwE 'write|alter|delete|all'; then
+            echo "[ERR] '$COLLECTOR_SASL_USER' may do more than read: it verifies the registry, it never writes it."
+            exit 1
+          fi
+          if [ -n "$MISSING" ]; then
+            echo "[ERR] MISSING:$MISSING — the producers and consumers that address them by name"
+            echo "      will never connect, and nothing else in this platform creates them."
+            exit 1
+          fi
+          if [ -n "$FAILED" ]; then
+            echo "[ERR] every required topic exists, but creation reported a real error for:$FAILED"
+            echo "      Their config may not be what this manifest asks for — check retention/partitions."
+            exit 1
+          fi
+          echo "[topic-init] DONE — all $REQUIRED required topics present, with the hunt engine's grant and the tenant registry users' grants: the publisher's write of soc-tenant-registry, and the reads, each with its consumer groups, of the intake and the S3 collector on soc-tenant-registry and of the publisher on soc-intake-activations."
+      volumes:
+      - { name: aletheia-ca, configMap: { name: aletheia-ca-bundle } }

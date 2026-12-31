@@ -1,0 +1,71 @@
+name: ad_graph_collection
+title: "Active Directory collection — BloodHound/SharpHound, bulk AdFind/dsquery, goddi"
+hypothesis: |
+  One command collected the domain's graph: BloodHound's collectors (Invoke-BloodHound,
+  SharpHound, AzureHound, bloodhound.py, any `-CollectionMethod`), goddi's domain dump, or AdFind
+  and dsquery run as a bulk export (AdFind with an objectCategory filter, a `-sc …dmp` shortcut or
+  the global catalog; dsquery with no result limit). The output is every account, group, session
+  and trust of the domain — the operator's map to its admins — and it comes before the move to them.
+
+  One command is enough, by design. `internal_recon_burst` counts five DISTINCT enumeration tools
+  from one host, and a single collector run is one tool: it never reaches that threshold, which is
+  why this is its own hunt rather than an extension of that one. `lotl_volt_typhoon` counts
+  ldifde in a five-binary toolkit; ldifde and csvde exports are not read here.
+
+  Read on `cmd_line` and `original_file_name` (a renamed SharpHound keeps its PE name), never
+  `rule_description`: the `sys` tenant's query audit holds the agents' own checks, which name
+  these tools. The LDAP query burst a collector makes is not read: no source here logs LDAP
+  queries (directory-service EID 1644 or a DC's 389/636 flows per client).
+mitre_tactics:    ["TA0007"]
+mitre_techniques: ["T1087.002", "T1069.002", "T1482", "T1018"]
+playbook:         endpoint
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    groupUniqArray(process_name) AS tools,
+    any(cmd_line) AS command,
+    count()   AS runs,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND ( match(lower(cmd_line),
+                '(invoke-bloodhound|sharphound|azurehound|bloodhound\\.py|-collectionmethods?\\b|goddi|adfind.*(objectcategory|-sc +[a-z_]*dmp|-gcb\\b)|dsquery.*-limit +0\\b)')
+       OR lower(original_file_name) IN ('sharphound.exe') )
+  GROUP BY hostname, user_key, ifNull(user_key, user_name)
+  HAVING runs >= 1
+severity_expr: "4"
+iris:
+  case_title: "AD collection — {{ hostname }}/{{ actor }} ({{ tenant_id }})"
+  classification: "Discovery"
+fixtures:
+  positive:
+    why: "BloodHound's PowerShell collector gathering every collection method"
+    event:
+      class_uid: 1007
+      process_name: powershell.exe
+      cmd_line: "powershell.exe -c Invoke-BloodHound -CollectionMethod All"
+  negative:
+    - why: "one AdFind lookup of a single account is a helpdesk question, not an export"
+      event:
+        class_uid: 1007
+        process_name: adfind.exe
+        cmd_line: "adfind.exe -b dc=corp,dc=example -f samaccountname=jdoe mail"
+    - why: "dsquery with its default 100-row limit answers one question"
+      event:
+        class_uid: 1007
+        process_name: dsquery.exe
+        cmd_line: "dsquery.exe user -name jdoe*"
+    - why: "the platform's own query naming the collectors sits in rule_description, never in cmd_line"
+      event:
+        class_uid: 6003
+        rule_id: ch-query-select
+        rule_description: "SELECT user_name FROM soc.events_all WHERE raw ILIKE '%sharphound%' OR raw ILIKE '%bloodhound%'"

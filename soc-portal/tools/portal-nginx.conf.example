@@ -1,0 +1,24 @@
+# Internal VPN ingress. Replace the host, certificates and upstream before testing.
+# Restrict access to Next to this proxy. Bind IRIS to the same hostname on a separate TLS port.
+server {
+    listen 443 ssl;
+    server_name soc.example.invalid;
+    ssl_certificate /etc/nginx/tls/tls.crt;
+    ssl_certificate_key /etc/nginx/tls/tls.key;
+    access_log off;
+    if ($host != soc.example.invalid) { return 421; }
+    location / {
+        limit_except GET { deny all; }
+        proxy_pass http://portal-next:3000;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Portal-Client-Address "";
+        proxy_set_header X-Middleware-Subrequest "";
+        proxy_set_header Authorization "";
+        proxy_cache off;
+        proxy_read_timeout 35s;
+    }
+}

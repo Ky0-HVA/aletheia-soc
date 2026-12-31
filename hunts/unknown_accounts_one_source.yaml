@@ -1,0 +1,98 @@
+name: unknown_accounts_one_source
+title: "One address was refused for several accounts nobody here signs in with"
+hypothesis: |
+  Whoever feels out a sign-in flow, by hand, with a tool or with an agent, tries accounts first: made-up ones to
+  learn how the flow answers, names taken from a leak or a guess, then real ones. Within ten minutes, twenty at most,
+  one address is refused for 5 different accounts. At least 3 of them had not signed in here for a month, and nobody had
+  signed in from that address in that month. The hunt counts accounts, never attempts or machines (`root` refused on five
+  servers is one), and reads no name: the tester's usual `test@example.org` and an invented surname count the same.
+
+  It is the narrow end of `password_spray` (10 accounts of any kind in a day) and does not need the made-up names
+  `idp_canary_username_probe` knows. A person who mistypes their own name does not reach 5 accounts. An office behind one
+  address, refused while its directory is down, has signed in from there before and is left out.
+
+  Severity 3, because this says that somebody asked, not that they got in: every address of the internet that knocks on
+  an exposed SSH or VPN port looks the same. 4 when an account signed in from the address after the refusals.
+  What it cannot tell from ordinary work: a new application or a scanner set up with several wrong accounts, on an
+  address used for the first time. BLIND where a source reports refusals but not successful sign-ins: every account
+  then looks unknown. An attacker who changes address with each try, who works from a machine whose user signs in
+  daily, or who first signed in from the address with an account of their own, is not seen here.
+mitre_tactics:    ["TA0006", "TA0043"]
+mitre_techniques: ["T1110", "T1589.001"]
+playbook:         identity
+schedule:         "*/15 * * * *"
+lookback_days:    1
+tenants:          ["all"]
+sql: |
+  SELECT
+    src_ip,
+    max(accounts)                         AS distinct_accounts,
+    max(unknown)                          AS unknown_accounts,
+    max(attempts)                         AS refusals,
+    max(got_in)                           AS signed_in_after,
+    -- The person the case is about, once somebody got in; before that a row has only an address.
+    max(let_in)                           AS principal,
+    groupUniqArrayArray(20)(names)        AS involved_users,
+    groupUniqArrayArray(sim_run_id)       AS sim_run_id,
+    groupUniqArrayArray(sim_scenario)     AS sim_scenario,
+    groupUniqArrayArray(102)(event_ids)   AS event_ids,
+    min(first_try)                        AS first_seen,
+    max(last_try)                         AS last_seen
+  FROM (
+    SELECT
+      src_ip,
+      uniqExact(name)                     AS accounts,
+      uniqExactIf(name, account_unknown)  AS unknown,
+      uniqExact(event_id)                 AS attempts,
+      max(address_signs_in_later)         AS got_in,
+      max(if(address_signs_in_later, first_in_as, '')) AS let_in,
+      groupUniqArray(20)(user_name)       AS names,
+      {{ provenance }},
+      min(time)                           AS first_try,
+      max(time)                           AS last_try
+    FROM (
+      SELECT
+        r.src_ip AS src_ip, r.user_name AS user_name, r.time AS time, r.raw AS raw, r.event_id AS event_id,
+        -- A local account is keyed `<host>\<name>`: one name refused on five machines is one name.
+        replaceRegexpOne(r.account, '^.*\\\\', '') AS name,
+        -- 0 when the account, or the address, never signed in within the month read.
+        ifNull(toUnixTimestamp(a.first_in), 0) NOT BETWEEN 1 AND toUnixTimestamp(r.time) AS account_unknown,
+        ifNull(toUnixTimestamp(s.first_in), 0) > toUnixTimestamp(r.time)                 AS address_signs_in_later,
+        ifNull(s.first_in_as, '')         AS first_in_as,
+        -- Each try counts in two windows of 20 minutes, ten minutes apart, so any ten minutes lie whole inside one.
+        arrayJoin([0, 600])               AS shift
+      FROM (
+        SELECT src_ip, user_name, ifNull(user_key, user_name) AS account, time, raw, event_id
+        FROM soc.events_all
+        WHERE tenant_id = '{{ tenant_id }}'
+          AND {{ window }}
+          AND rule_id LIKE 'auth-fail%'
+          AND coalesce(src_ip, '') != ''
+          AND coalesce(user_name, '') != ''
+      ) AS r
+      LEFT JOIN (
+        SELECT ifNull(user_key, user_name) AS account, min(time) AS first_in
+        FROM soc.events_all
+        WHERE tenant_id = '{{ tenant_id }}'
+          AND (time > now() - INTERVAL 31 DAY OR ({{ window }}))
+          AND rule_id LIKE 'auth-success%'
+        GROUP BY account
+      ) AS a ON a.account = r.account
+      LEFT JOIN (
+        SELECT src_ip, min(time) AS first_in, argMin(user_name, time) AS first_in_as
+        FROM soc.events_all
+        WHERE tenant_id = '{{ tenant_id }}'
+          AND (time > now() - INTERVAL 31 DAY OR ({{ window }}))
+          AND rule_id LIKE 'auth-success%'
+        GROUP BY src_ip
+      ) AS s ON s.src_ip = r.src_ip
+      WHERE ifNull(toUnixTimestamp(s.first_in), 0) NOT BETWEEN 1 AND toUnixTimestamp(r.time)
+    )
+    GROUP BY src_ip, shift, intDiv(toUnixTimestamp(time) + shift, 1200)
+    HAVING accounts >= 5 AND unknown >= 3
+  )
+  GROUP BY src_ip
+severity_expr: "4 if signed_in_after > 0 else 3"
+iris:
+  case_title: "Sign-in probe — {{ src_ip }} was refused for {{ distinct_accounts }} accounts, {{ unknown_accounts }} of them unknown here ({{ tenant_id }})"
+  classification: "Credential access — account probing"

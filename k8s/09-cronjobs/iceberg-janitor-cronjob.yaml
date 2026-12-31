@@ -1,0 +1,51 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: iceberg-janitor
+  namespace: aletheia
+  labels: { app: iceberg-janitor }
+spec:
+  schedule: "0 21 * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata: { labels: { app: iceberg-janitor } }
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser:    1000
+            fsGroup:      1000
+          containers:
+          - name: janitor
+            image: aletheia-soc/python-tools:v0.1.0
+            imagePullPolicy: IfNotPresent
+            command: ["python","-m","iceberg_janitor.janitor"]
+            env:
+            - { name: RETENTION_DAYS,        value: "7" }
+            - { name: WORM_RETAIN_DAYS,      value: "365" }
+            - { name: STAGING_BUCKET,        value: "soc-staging" }
+            - { name: VAULT_BUCKET,          value: "soc-vault" }
+            - { name: ICEBERG_TABLE_HOT,     value: "soc.events" }
+            - { name: ICEBERG_TABLE_ARCHIVE, value: "soc.events_archive" }
+            - { name: CATALOG_URI,           value: "http://iceberg-rest-catalog.aletheia.svc.cluster.local:8181" }
+            - { name: CATALOG_REST_BEARER_TOKEN, valueFrom: { secretKeyRef: { name: iceberg-catalog-token, key: token } } }
+            - { name: S3_ENDPOINT,           valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+            - { name: AWS_REGION,            value: "us-east-1" }
+            - { name: JANITOR_CHECKPOINT_SWEEP, value: "report" }
+            - { name: FLINK_REST,            value: "http://flink-jobmanager:8081" }
+            - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: access-key } } }
+            - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: secret-key } } }
+            resources:
+              requests: { memory: 256Mi, cpu: 200m }
+              limits:   { memory: 1Gi,   cpu: 1000m }
+            volumeMounts:
+            - { name: flink-jobs, mountPath: /jobs, readOnly: true }
+          volumes:
+          - { name: flink-jobs, persistentVolumeClaim: { claimName: flink-jobs-pvc, readOnly: true } }

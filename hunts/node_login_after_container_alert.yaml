@@ -1,0 +1,65 @@
+name: node_login_after_container_alert
+title: "Login on a node after a runtime alert in one of its containers"
+hypothesis: |
+  A container escape ends on the node: the next thing the operator does is use
+  it, a login or a sudo in the node's own auth.log. A Falco alert of severity 4
+  or more (ERROR and above) raised inside a container on a node, followed
+  within the hour by a successful login or sudo on that same node, is the break-
+  out reaching the host. The node is the Falco record's `hostname` (the node
+  Falco runs on) and the auth.log line's own host, compared in lower case.
+
+  An administrator who logs in to look at the alert matches too; that is the
+  case's first question, and the login's account and source say which. A root
+  shell taken with chroot from the container writes no auth.log line and is the
+  Falco leg's alone.
+mitre_tactics:    ["TA0004"]
+mitre_techniques: ["T1611"]
+playbook:         endpoint
+schedule:         "55 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    l.hostname                                           AS hostname,
+    argMax(l.user_name, l.login_at)                      AS actor,
+    l.user_key                                           AS user_key,
+    min(l.user_key_basis)                                AS user_key_basis,
+    groupUniqArray(l.rule_id)                            AS logins,
+    groupUniqArray(l.src_ip)                             AS login_sources,
+    groupUniqArray(a.alert_rule)                         AS container_alerts,
+    groupUniqArray(a.alert_pod)                          AS pods,
+    min(a.alert_at)                                      AS first_alert,
+    count()                                              AS node_logins,
+    {{ provenance }},
+    min(l.login_at)                                      AS first_seen,
+    max(l.login_at)                                      AS last_seen
+  FROM (
+    SELECT hostname, user_name, user_key, user_key_basis, rule_id, src_ip, raw, event_id,
+           lowerUTF8(coalesce(hostname, '')) AS login_node, assumeNotNull(time) AS login_at
+    FROM soc.events_all
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND {{ window }}
+      AND rule_id IN ('auth-success-linux', 'auth-sudo-linux')
+      AND coalesce(hostname, '') != ''
+  ) AS l
+  ASOF INNER JOIN (
+    SELECT lowerUTF8(coalesce(hostname, '')) AS alert_node, assumeNotNull(time) AS alert_at,
+           rule_id AS alert_rule,
+           concat(JSONExtractString(raw, 'output_fields', 'k8s.ns.name'), '/',
+                  JSONExtractString(raw, 'output_fields', 'k8s.pod.name')) AS alert_pod
+    FROM soc.events_all
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND {{ window }}
+      AND JSONExtractString(raw, 'aletheia', 'vendor') = 'falco'
+      AND severity_id >= 4
+      AND coalesce(hostname, '') != ''
+      AND ( JSONExtractString(raw, 'output_fields', 'container.id') NOT IN ('', 'host')
+         OR JSONExtractString(raw, 'output_fields', 'k8s.pod.name') != '' )
+  ) AS a ON a.alert_node = l.login_node AND l.login_at >= a.alert_at
+  WHERE l.login_at <= a.alert_at + INTERVAL 1 HOUR
+  GROUP BY l.hostname, l.user_key, ifNull(l.user_key, l.user_name)
+  HAVING node_logins >= 1
+severity_expr: "5"
+iris:
+  case_title: "Node login after a container alert — {{ hostname }} by {{ actor }} ({{ tenant_id }})"
+  classification: "Privilege escalation"

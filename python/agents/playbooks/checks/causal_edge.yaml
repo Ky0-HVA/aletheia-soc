@@ -1,0 +1,200 @@
+domain: causal_edge
+pair: true
+pad_minutes: 5
+max_units: 48
+
+checks:
+  - id: causal_edge.same_session
+    question: Which logon sessions did this stage's events run in, by issuer and logon id?
+    applies_to: [stage]
+    role: any
+    needs: [on_host, idp]
+    sql: |
+      SELECT hostname, session_issuer, session_id, count() AS events,
+             min(concat(toString(time), '|', ifNull(event_id, ''), '|', ifNull(rule_id, ''))) AS line
+      FROM {events}
+      WHERE {side}
+        AND session_id IS NOT NULL
+        AND session_id != ''
+        AND session_id NOT IN {list:machine_sessions.session}
+      GROUP BY hostname, session_issuer, session_id
+      ORDER BY line
+      LIMIT 200
+    reads:
+      - {fact: sessions, take: lines, column: [session_issuer, session_id]}
+    joins:
+      - {name: one_session, cause: sessions, effect: sessions, form: lower, ordered: false, strong: true,
+         means: "both stages ran in one logon session: one logon of one account did both"}
+    supports: "One logon session — the same issuer (the machine, or the identity provider) and logon id — ran both stages: Windows LogonId (4624 TargetLogonId, then SubjectLogonId), Linux `ses`, an IdP session id."
+    refutes: "No session both stages ran in. A machine's shared logon ids (SYSTEM, the service accounts, no subject, auditd's unset session) are no one's session and never join; a source that records no session says nothing either way."
+    scope_exempt: true
+
+  - id: causal_edge.process_lineage
+    question: Which processes ran in this stage, by pid and name, and under which parent pid and name?
+    applies_to: [stage]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT hostname, process_pid, process_name, parent_pid, parent_process_name, count() AS events,
+             min(concat(toString(time), '|', ifNull(event_id, ''), '|', ifNull(rule_id, ''))) AS line
+      FROM {events}
+      WHERE {side}
+        AND process_pid IS NOT NULL
+      GROUP BY hostname, process_pid, process_name, parent_pid, parent_process_name
+      ORDER BY line
+      LIMIT 200
+    reads:
+      - {fact: processes, take: lines, column: [process_pid, process_name]}
+      - {fact: parents, take: lines, column: [parent_pid, parent_process_name]}
+    joins:
+      - {name: parent_of, cause: processes, effect: parents, form: lower, same_host: true, ordered: true,
+         strong: true, ignore: ['0', '4'],
+         means: "a process of the earlier stage is the parent of a process of the later one, on the same machine"}
+      - {name: same_process, cause: processes, effect: processes, form: lower, same_host: true, ordered: false,
+         strong: true, ignore: ['0', '4'],
+         means: "one process, by pid and name on the same machine, acted in both stages"}
+    supports: "The later stage's process was started by the earlier stage's process (its parent pid and name), or one process did both — on the same machine."
+    refutes: "No direct parent → child link and no shared process. A chain through an intermediate process is not read here (the host's process tree is), and Linux records no parent name, so there a parent is matched on its pid alone and the link is weak."
+    scope_exempt: true
+
+  - id: causal_edge.artefact_flow
+    question: Which files did this stage write or name, which binaries did it run or load, and with which hashes?
+    applies_to: [stage]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT hostname, lower(file_path) AS written_path, lower(file_hash) AS written_hash,
+             lower(process_path) AS ran_path, lower(process_hash) AS ran_hash, lower(image_loaded) AS loaded_path,
+             count() AS events,
+             min(concat(toString(time), '|', ifNull(event_id, ''), '|', ifNull(rule_id, ''))) AS line
+      FROM {events}
+      WHERE {side}
+        AND (file_path IS NOT NULL OR file_hash IS NOT NULL OR process_path IS NOT NULL
+          OR process_hash IS NOT NULL OR image_loaded IS NOT NULL)
+      GROUP BY hostname, written_path, written_hash, ran_path, ran_hash, loaded_path
+      ORDER BY line
+      LIMIT 200
+    reads:
+      - {fact: written, take: lines, column: [written_path]}
+      - {fact: written_hashes, take: lines, column: [written_hash]}
+      - {fact: ran, take: lines, column: [ran_path]}
+      - {fact: ran_hashes, take: lines, column: [ran_hash]}
+      - {fact: loaded, take: lines, column: [loaded_path]}
+    joins:
+      - {name: written_then_ran, cause: written, effect: ran, form: lower, same_host: true, ordered: true,
+         strong: true, means: "a file the earlier stage wrote is the binary a process of the later stage ran"}
+      - {name: written_then_loaded, cause: written, effect: loaded, form: lower, same_host: true, ordered: true,
+         strong: true, means: "a file the earlier stage wrote is a module the later stage loaded"}
+      - {name: same_hash_ran, cause: written_hashes, effect: ran_hashes, form: lower, ordered: true, strong: true,
+         ignore: ['md5:d41d8cd98f00b204e9800998ecf8427e', 'sha1:da39a3ee5e6b4b0d3255bfef95601890afd80709',
+                  'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'],
+         means: "the hash of a file the earlier stage wrote is the hash of a binary the later stage ran, on any machine"}
+      - {name: same_hash_written, cause: written_hashes, effect: written_hashes, form: lower, ordered: true,
+         strong: true,
+         ignore: ['md5:d41d8cd98f00b204e9800998ecf8427e', 'sha1:da39a3ee5e6b4b0d3255bfef95601890afd80709',
+                  'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'],
+         means: "the file the earlier stage wrote was written again, with the same hash, by the later stage — a copy"}
+    supports: "A file written in the earlier stage runs, loads or is copied in the later one: by its path on the same machine, or by its hash on any machine."
+    refutes: "No file or hash both stages touch. A path is compared on one machine only (the same path on two machines is two files); an empty file's hash never joins; a source that records no file or hash says nothing either way."
+    scope_exempt: true
+
+  - id: causal_edge.credential_flow
+    question: Which accounts did this stage obtain, create or log on as, and which accounts acted in it, by SID and name?
+    applies_to: [stage]
+    role: any
+    needs: [on_host, domain_controller, idp]
+    sql: |
+      SELECT hostname, logon_type, target_uid, lower(target_user) AS target, actor_uid, lower(actor_user) AS actor,
+             lower(user_name) AS account, count() AS events,
+             min(concat(toString(time), '|', ifNull(event_id, ''), '|', ifNull(rule_id, ''))) AS line
+      FROM {events}
+      WHERE {side}
+        AND (target_uid IS NOT NULL OR target_user IS NOT NULL OR actor_uid IS NOT NULL OR actor_user IS NOT NULL
+          OR user_name IS NOT NULL)
+      GROUP BY hostname, logon_type, target_uid, target, actor_uid, actor, account
+      ORDER BY line
+      LIMIT 200
+    reads:
+      - {fact: target_uids, take: lines, column: [target_uid]}
+      - {fact: targets, take: lines, column: [target]}
+      - {fact: actor_uids, take: lines, column: [actor_uid]}
+      - {fact: actors, take: lines, column: [actor]}
+      - {fact: accounts, take: lines, column: [account]}
+      - {fact: logon_uids, take: lines, column: [target_uid], where: {logon_type: ['2', '3', '4', '5', '7', '8', '9', '10', '11', '12', '13']}}
+      - {fact: logons, take: lines, column: [target], where: {logon_type: ['2', '3', '4', '5', '7', '8', '9', '10', '11', '12', '13']}}
+    joins:
+      - {name: obtained_then_acted, cause: target_uids, effect: actor_uids, form: lower, ordered: true, strong: true,
+         ignore: ['s-1-5-18', 's-1-5-19', 's-1-5-20', 's-1-0-0'],
+         means: "the account the earlier stage created, obtained or logged on as (by SID) acted in the later stage"}
+      - {name: obtained_then_logged_on, cause: target_uids, effect: logon_uids, form: lower, ordered: true,
+         strong: true, ignore: ['s-1-5-18', 's-1-5-19', 's-1-5-20', 's-1-0-0'],
+         means: "the account the earlier stage created or obtained (by SID) logged on in the later stage"}
+      - {name: obtained_then_acted_by_name, cause: targets, effect: actors, form: account, ordered: true,
+         strong: true, ignore: [system, 'local service', 'network service', 'anonymous logon', localsystem, '-'],
+         ignore_suffix: ['$'],
+         means: "the account the earlier stage created, obtained or logged on as (by name) acted in the later stage"}
+      - {name: obtained_then_used_by_name, cause: targets, effect: accounts, form: account, ordered: true,
+         strong: true, ignore: [system, 'local service', 'network service', 'anonymous logon', localsystem, '-'],
+         ignore_suffix: ['$'],
+         means: "the account the earlier stage created, obtained or logged on as (by name) is the later stage's account"}
+      - {name: obtained_then_logged_on_by_name, cause: targets, effect: logons, form: account, ordered: true,
+         strong: true, ignore: [system, 'local service', 'network service', 'anonymous logon', localsystem, '-'],
+         ignore_suffix: ['$'],
+         means: "the account the earlier stage created or obtained (by name) logged on in the later stage"}
+    supports: "An account the earlier stage created (4720, useradd), obtained, or logged on as is the one the later stage acts with or logs on as — by SID where both sides carry one, else by name without its domain."
+    refutes: "No account flows from one stage to the next. SYSTEM, the service identities, the NULL SID and a machine's own `HOST$` never join: they are on every host. One actor doing both stages is the fold's actor rule, not a flow; an account named only by a bare name is matched by that name and may be another person's."
+    scope_exempt: true
+
+  - id: causal_edge.network_flow
+    question: Which addresses did this stage come from and reach, and which names did it look up?
+    applies_to: [stage]
+    role: any
+    needs: [network, on_host]
+    sql: |
+      SELECT hostname, src_ip, dst_ip, lower(dns_query) AS query, count() AS events,
+             min(concat(toString(time), '|', ifNull(event_id, ''), '|', ifNull(rule_id, ''))) AS line
+      FROM {events}
+      WHERE {side}
+        AND (src_ip IS NOT NULL OR dst_ip IS NOT NULL OR dns_query IS NOT NULL)
+      GROUP BY hostname, src_ip, dst_ip, query
+      ORDER BY line
+      LIMIT 200
+    reads:
+      - {fact: sources, take: lines, column: [src_ip]}
+      - {fact: destinations, take: lines, column: [dst_ip]}
+      - {fact: queries, take: lines, column: [query]}
+    joins:
+      - {name: source_reached, cause: sources, effect: destinations, form: address, ordered: true, strong: true,
+         means: "the address the earlier stage came from is one the later stage reached"}
+      - {name: destination_acted, cause: destinations, effect: sources, form: address, ordered: true, strong: true,
+         means: "an address the earlier stage reached is the one the later stage came from"}
+      - {name: same_destination, cause: destinations, effect: destinations, form: address, ordered: false,
+         strong: false, external_only: true,
+         means: "both stages reached one public address — a shared C2 when the estate does not share it"}
+      - {name: same_lookup, cause: queries, effect: queries, form: domain, ordered: false, strong: false,
+         ignore_list: common_destinations.domain,
+         means: "both stages looked up one name — a shared C2 domain when the estate does not share it"}
+    supports: "The earlier stage's source is the later stage's destination (the attacker's address called back to, the host reached next) or its source (reached, then acting); or both stages reach one public address or name — the same C2."
+    refutes: "No address or name both stages share in those roles. A public resolver, loopback and the estate's own infrastructure never join; a shared destination or name supports, never carries, a merge: no rarity across the estate is read yet, so it may be a service every machine uses."
+    scope_exempt: true
+
+  - id: causal_edge.time_order
+    question: When did this stage's events begin and end, on each host?
+    applies_to: [stage]
+    role: any
+    needs: [on_host, network, idp]
+    sql: |
+      SELECT hostname, count() AS events,
+             min(concat(toString(time), '|', ifNull(event_id, ''), '|', ifNull(rule_id, ''))) AS line,
+             max(concat(toString(time), '|', ifNull(event_id, ''), '|', ifNull(rule_id, ''))) AS last_line
+      FROM {events}
+      WHERE {side}
+      GROUP BY hostname
+      ORDER BY line
+      LIMIT 200
+    reads:
+      - {fact: span, take: lines, column: [events]}
+    orders: true
+    supports: "The earlier stage's first line comes before the later stage's first line: the time order matches the kill chain."
+    refutes: "The later stage was over before the earlier began (REVERSED), or the two overlap. Order alone links nothing — two unrelated things always happen in some order — so it carries no merge; it tells a link's direction."
+    scope_exempt: true

@@ -1,0 +1,297 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: iris-mcp, namespace: aletheia, labels: { app: iris-mcp, component: mcp-tool } }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: iris-mcp } }
+  template:
+    metadata: { labels: { app: iris-mcp, component: mcp-tool } }
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: server
+        image: aletheia-soc/agents:v0.1.0
+        imagePullPolicy: IfNotPresent
+        command: ["python", "-m", "iris_mcp.iris_mcp_server"]
+        env:
+        - { name: MCP_TRANSPORT, value: "streamable-http" }
+        - { name: IRIS_URL,      value: "http://dfir-iris.aletheia.svc.cluster.local:8000" }
+        - { name: IRIS_ADMIN_API_KEY, valueFrom: { secretKeyRef: { name: aletheia-credentials, key: iris-api-key } } }
+        - { name: IRIS_ROLE_ADOPT_IDS, value: "kira=2,vera=3,tora=4" }
+        - { name: IRIS_ANALYST_ACCOUNTS, valueFrom: { secretKeyRef: { name: iris-analyst-accounts, key: accounts, optional: true } } }
+        - { name: IRIS_WEBHOOK_SECRET, valueFrom: { secretKeyRef: { name: iris-webhook-secret, key: secret } } }
+        - { name: SUMMARY_MARKER_KEY, valueFrom: { secretKeyRef: { name: summary-marker-key, key: key } } }
+        - { name: CLICKHOUSE_HOST,      value: "clickhouse.aletheia.svc.cluster.local" }
+        - { name: CLICKHOUSE_HTTP_PORT, value: "8123" }
+        - { name: CH_STATE_WRITER_PASSWORD,    valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: state-writer-password, optional: true } } }
+        - { name: CH_DECISION_WRITER_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: decision-writer-password, optional: true } } }
+        - { name: SLA_AI_LIMITS,        value: "P1=1h,P2=4h,P3=24h" }
+        - { name: SLA_ANALYST_LIMITS,   value: "P1=1h,P2=4h,P3=24h" }
+        - { name: CHAT_PROGRESS_CASES,  value: "20" }
+        - { name: CHAT_PROGRESS_READ_S, value: "20" }
+        - { name: IRIS_ALERT_STATUS,         value: "closed" }
+        - { name: IRIS_ALERT_RESOLUTION_KE,  value: "legitimate,not applicable" }
+        - { name: IRIS_ALERT_RESOLUTION_FP,  value: "false positive" }
+        ports:
+        - { containerPort: 8080, name: mcp }
+        - { containerPort: 8081, name: mcp-kira }
+        - { containerPort: 8082, name: mcp-tora }
+        - { containerPort: 8083, name: mcp-vera }
+        - { containerPort: 8084, name: mcp-chat }
+        - { containerPort: 8085, name: mcp-replay }
+        readinessProbe: { httpGet: { path: /ready, port: 8080 }, initialDelaySeconds: 10, periodSeconds: 10, timeoutSeconds: 5 }
+        livenessProbe:  { tcpSocket: { port: 8080 }, initialDelaySeconds: 20, periodSeconds: 30 }
+        volumeMounts:
+        - { name: infra-cm, mountPath: /etc/aletheia-infrastructure, readOnly: true }
+        - { name: known-env, mountPath: /etc/aletheia-known-env, readOnly: true }
+        - { name: content,   mountPath: /etc/aletheia-content, readOnly: true }
+        - { name: content-key, mountPath: /etc/aletheia-content-key, readOnly: true }
+        - { name: crown-jewels, mountPath: /etc/aletheia-crown-jewels, readOnly: true }
+        - { name: tenant-customers, mountPath: /etc/aletheia-tenant-customers, readOnly: true }
+        resources: { requests: { memory: 256Mi, cpu: 100m }, limits: { memory: 2Gi, cpu: 1000m } }
+      volumes:
+      - { name: infra-cm, configMap: { name: aletheia-infrastructure, optional: true } }
+      - { name: known-env, configMap: { name: aletheia-known-env, optional: true } }
+      - { name: content,   secret: { secretName: aletheia-content, optional: true } }
+      - { name: content-key, secret: { secretName: aletheia-content-verify-key, optional: true } }
+      - { name: crown-jewels, configMap: { name: aletheia-crown-jewels, optional: true } }
+      - { name: tenant-customers, secret: { secretName: aletheia-tenant-iris-customers, optional: true } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: iris-mcp, namespace: aletheia }
+spec:
+  selector: { app: iris-mcp }
+  ports:
+  - { name: mcp,      port: 8080, targetPort: 8080 }
+  - { name: mcp-kira, port: 8081, targetPort: 8081 }
+  - { name: mcp-tora, port: 8082, targetPort: 8082 }
+  - { name: mcp-vera, port: 8083, targetPort: 8083 }
+  - { name: mcp-chat, port: 8084, targetPort: 8084 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: soc-data-mcp, namespace: aletheia, labels: { app: soc-data-mcp, component: mcp-tool } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: soc-data-mcp } }
+  template:
+    metadata: { labels: { app: soc-data-mcp, component: mcp-tool } }
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: server
+        image: aletheia-soc/agents:v0.1.0
+        imagePullPolicy: IfNotPresent
+        command: ["python", "-m", "soc_data_mcp.soc_data_mcp_server"]
+        env:
+        - { name: MCP_TRANSPORT,   value: "streamable-http" }
+        - { name: MCP_PORT,        value: "8080" }
+        - { name: CLICKHOUSE_HOST, value: "clickhouse.aletheia.svc.cluster.local" }
+        - { name: CLICKHOUSE_HTTP_PORT, value: "8123" }
+        - { name: CLICKHOUSE_PASSWORD_LAB, valueFrom: { secretKeyRef: { name: clickhouse-agent-reader-credentials, key: lab-password } } }
+        - { name: CLICKHOUSE_PASSWORD_SYS, valueFrom: { secretKeyRef: { name: clickhouse-agent-reader-credentials, key: sys-password } } }
+        ports: [{ containerPort: 8080, name: mcp }]
+        readinessProbe: { tcpSocket: { port: 8080 }, initialDelaySeconds: 5, periodSeconds: 10 }
+        livenessProbe:  { tcpSocket: { port: 8080 }, initialDelaySeconds: 20, periodSeconds: 30 }
+        resources: { requests: { memory: 128Mi, cpu: 200m }, limits: { memory: 768Mi, cpu: 2000m } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: soc-data-mcp, namespace: aletheia }
+spec: { selector: { app: soc-data-mcp }, ports: [{ name: mcp, port: 8080, targetPort: 8080 }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: ti-enrich-mcp, namespace: aletheia, labels: { app: ti-enrich-mcp, component: mcp-tool } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: ti-enrich-mcp } }
+  template:
+    metadata: { labels: { app: ti-enrich-mcp, component: mcp-tool } }
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: server
+        image: aletheia-soc/agents:v0.1.0
+        imagePullPolicy: IfNotPresent
+        command: ["python", "-m", "ti_enrich_mcp.ti_enrich_mcp_server"]
+        env:
+        - { name: MCP_TRANSPORT,   value: "streamable-http" }
+        - { name: MCP_PORT,        value: "8080" }
+        - { name: CACHE_REDIS_URL, value: "redis://redis.aletheia.svc.cluster.local:6379/0" }
+        - { name: TI_CACHE_TTL_S,  value: "21600" }
+        - { name: VT_API_KEY,     valueFrom: { secretKeyRef: { name: aletheia-credentials, key: ti-vt-key,     optional: true } } }
+        - { name: OTX_API_KEY,    valueFrom: { secretKeyRef: { name: aletheia-credentials, key: ti-otx-key,    optional: true } } }
+        - { name: SHODAN_API_KEY, valueFrom: { secretKeyRef: { name: aletheia-credentials, key: ti-shodan-key, optional: true } } }
+        ports: [{ containerPort: 8080, name: mcp }]
+        readinessProbe: { tcpSocket: { port: 8080 }, initialDelaySeconds: 5, periodSeconds: 10 }
+        livenessProbe:  { tcpSocket: { port: 8080 }, initialDelaySeconds: 20, periodSeconds: 30 }
+        volumeMounts:
+        - { name: threat-lists, mountPath: /etc/aletheia/threat-lists, readOnly: true }
+        resources: { requests: { memory: 128Mi, cpu: 100m }, limits: { memory: 512Mi, cpu: 1000m } }
+      volumes:
+      - { name: threat-lists, configMap: { name: aletheia-threat-lists, optional: true } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: ti-enrich-mcp, namespace: aletheia }
+spec: { selector: { app: ti-enrich-mcp }, ports: [{ name: mcp, port: 8080, targetPort: 8080 }] }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: iris-mcp-allow, namespace: aletheia }
+spec:
+  podSelector: { matchLabels: { app: iris-mcp } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - { podSelector: { matchLabels: { app: kira-agent } } }
+    - { podSelector: { matchLabels: { app: vera-agent } } }
+    - { podSelector: { matchLabels: { app: cep-iris-bridge } } }
+    - { podSelector: { matchLabels: { app: tora-agent } } }
+    - { podSelector: { matchLabels: { app: feedback-collector } } }
+    ports: [{ protocol: TCP, port: 8080 }]
+  - from: [{ podSelector: { matchLabels: { app: kira-agent } } }]
+    ports: [{ protocol: TCP, port: 8081 }]
+  - from: [{ podSelector: { matchLabels: { app: tora-agent } } }]
+    ports: [{ protocol: TCP, port: 8082 }]
+  - from: [{ podSelector: { matchLabels: { app: vera-agent } } }]
+    ports: [{ protocol: TCP, port: 8083 }]
+  - from: [{ podSelector: { matchLabels: { app: chatops } } }]
+    ports: [{ protocol: TCP, port: 8084 }]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: dfir-iris } } }]
+    ports: [{ protocol: TCP, port: 8000 }]
+  - to: [{ podSelector: { matchLabels: { app: clickhouse } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: soc-data-mcp-allow, namespace: aletheia }
+spec:
+  podSelector: { matchLabels: { app: soc-data-mcp } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - { podSelector: { matchLabels: { app: tora-agent } } }
+    - { podSelector: { matchLabels: { app: vera-agent } } }
+    - { podSelector: { matchLabels: { app: cep-iris-bridge } } }
+    - { podSelector: { matchLabels: { app: kira-agent } } }
+    ports: [{ protocol: TCP, port: 8080 }]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: clickhouse } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: ti-enrich-mcp-allow, namespace: aletheia }
+spec:
+  podSelector: { matchLabels: { app: ti-enrich-mcp } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - { podSelector: { matchLabels: { app: cep-iris-bridge } } }
+    - { podSelector: { matchLabels: { app: vera-agent } } }
+    - { podSelector: { matchLabels: { app: tora-agent } } }
+    - { podSelector: { matchLabels: { app: kira-agent } } }
+    ports: [{ protocol: TCP, port: 8080 }]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: redis } } }]
+    ports: [{ protocol: TCP, port: 6379 }]
+  - to:
+    - ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10] }
+    ports: [{ protocol: TCP, port: 443 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: mcp-clients-egress, namespace: aletheia }
+spec:
+  podSelector:
+    matchExpressions:
+    - { key: app, operator: In, values: [tora-agent, vera-agent, kira-agent, cep-iris-bridge] }
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - { podSelector: { matchLabels: { app: iris-mcp } } }
+    - { podSelector: { matchLabels: { app: soc-data-mcp } } }
+    - { podSelector: { matchLabels: { app: ti-enrich-mcp } } }
+    ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: kira-iris-mcp-role-egress, namespace: aletheia }
+spec:
+  podSelector: { matchLabels: { app: kira-agent } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: iris-mcp } } }]
+    ports: [{ protocol: TCP, port: 8081 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: tora-iris-mcp-role-egress, namespace: aletheia }
+spec:
+  podSelector: { matchLabels: { app: tora-agent } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: iris-mcp } } }]
+    ports: [{ protocol: TCP, port: 8082 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: vera-iris-mcp-role-egress, namespace: aletheia }
+spec:
+  podSelector: { matchLabels: { app: vera-agent } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: iris-mcp } } }]
+    ports: [{ protocol: TCP, port: 8083 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: feedback-collector-iris-mcp-egress, namespace: aletheia }
+spec:
+  podSelector: { matchLabels: { app: feedback-collector } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: iris-mcp } } }]
+    ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: dfir-iris-allow-mcp, namespace: aletheia }
+spec:
+  podSelector: { matchLabels: { app: dfir-iris } }
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{ podSelector: { matchLabels: { app: iris-mcp } } }]
+    ports: [{ protocol: TCP, port: 8000 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: clickhouse-allow-mcp, namespace: aletheia }
+spec:
+  podSelector: { matchLabels: { app: clickhouse } }
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{ podSelector: { matchLabels: { app: soc-data-mcp } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: redis-allow-mcp, namespace: aletheia }
+spec:
+  podSelector: { matchLabels: { app: redis } }
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{ podSelector: { matchLabels: { app: ti-enrich-mcp } } }]
+    ports: [{ protocol: TCP, port: 6379 }]

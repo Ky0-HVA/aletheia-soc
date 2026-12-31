@@ -1,0 +1,91 @@
+# =============================================================================
+# Aletheia SOC — Opt-In High-Volume Linux Auditd Rules (90-aletheia-high-volume.rules.example)
+# Use only on low-concurrency jump hosts, bastion servers, or crown-jewel nodes
+# AFTER measuring host EPS and confirming Wazuh client_buffer (< 1000 EPS)
+# and kernel audit backlog (`auditctl -s`) stay healthy.
+# =============================================================================
+
+## Credential hunting via string search — T1552.001
+-w /usr/bin/grep      -p x -k soc_T1552_string_search
+-w /usr/bin/egrep     -p x -k soc_T1552_string_search
+-w /usr/bin/rg        -p x -k soc_T1552_string_search
+-w /usr/bin/ag        -p x -k soc_T1552_string_search
+-w /usr/bin/ack       -p x -k soc_T1552_string_search
+-w /usr/local/bin/ack -p x -k soc_T1552_string_search
+-w /usr/bin/bgrep     -p x -k soc_T1552_string_search
+-w /usr/bin/ngrep     -p x -k soc_T1552_string_search
+-w /usr/bin/cgrep     -p x -k soc_T1552_string_search
+-w /usr/bin/vgrep     -p x -k soc_T1552_string_search
+-w /usr/bin/pt        -p x -k soc_T1552_string_search
+-w /usr/bin/ucg       -p x -k soc_T1552_string_search
+-w /usr/bin/semgrep   -p x -k soc_T1552_string_search
+-w /usr/bin/ugrep     -p x -k soc_T1552_string_search
+
+## High-frequency process & file discovery — T1057 / T1083
+-w /usr/bin/ps     -p x -k soc_T1057_proc_disc
+-w /usr/bin/top    -p x -k soc_T1057_proc_disc
+-w /usr/bin/pgrep  -p x -k soc_T1057_proc_disc
+-w /usr/bin/lsof   -p x -k soc_T1057_proc_disc
+-w /usr/sbin/lsof  -p x -k soc_T1057_proc_disc
+-w /usr/sbin/pidof -p x -k soc_T1057_proc_disc
+-w /usr/bin/ls     -p x -k soc_T1083_file_disc
+-w /usr/bin/dir    -p x -k soc_T1083_file_disc
+-w /usr/bin/tree   -p x -k soc_T1083_file_disc
+-w /usr/bin/find   -p x -k soc_T1083_file_disc
+-w /usr/bin/locate -p x -k soc_T1083_file_disc
+-w /usr/bin/pwd    -p x -k soc_T1083_file_disc
+
+## Archive & compression tools — T1560.001
+-w /usr/bin/zip          -p x -k soc_T1560_archive
+-w /usr/bin/gzip         -p x -k soc_T1560_archive
+-w /usr/bin/tar          -p x -k soc_T1560_archive
+-w /usr/bin/bzip2        -p x -k soc_T1560_archive
+-w /usr/bin/lzip         -p x -k soc_T1560_archive
+-w /usr/local/bin/lzip   -p x -k soc_T1560_archive
+-w /usr/bin/lz4          -p x -k soc_T1560_archive
+-w /usr/local/bin/lz4    -p x -k soc_T1560_archive
+-w /usr/bin/lzop         -p x -k soc_T1560_archive
+-w /usr/bin/plzip        -p x -k soc_T1560_archive
+-w /usr/bin/pbzip2       -p x -k soc_T1560_archive
+-w /usr/bin/lbzip2       -p x -k soc_T1560_archive
+-w /usr/bin/pixz         -p x -k soc_T1560_archive
+-w /usr/bin/pigz         -p x -k soc_T1560_archive
+-w /usr/bin/unpigz       -p x -k soc_T1560_archive
+-w /usr/bin/zstd         -p x -k soc_T1560_archive
+
+## All successful IPv4 / IPv6 outbound connect syscalls
+-a always,exit -F arch=b64 -S connect -F a2=16 -F success=1 -k soc_net_connect_4
+-a always,exit -F arch=b64 -S connect -F a2=28 -F success=1 -k soc_net_connect_6
+
+## Common shell executions (very high volume on CI/automation hosts) — T1059
+-w /bin/bash    -p x -k soc_T1059_shell_exec
+-w /bin/dash    -p x -k soc_T1059_shell_exec
+-w /bin/sh      -p x -k soc_T1059_shell_exec
+-w /bin/zsh     -p x -k soc_T1059_shell_exec
+-w /bin/ksh     -p x -k soc_T1059_shell_exec
+-w /bin/busybox -p x -k soc_T1059_shell_exec
+
+## Web server execve webshell detection — set euid from `id -u www-data` / `id -u nginx`
+# -a always,exit -F arch=b64 -S execve -F euid=33 -k soc_T1059_webshell
+
+## Unauthorized access attempts & EACCES/EPERM file failures
+-a always,exit -F arch=b64 -S openat -F dir=/etc      -F success=0 -k soc_unauth_access
+-a always,exit -F arch=b64 -S openat -F dir=/bin      -F success=0 -k soc_unauth_access
+-a always,exit -F arch=b64 -S openat -F dir=/sbin     -F success=0 -k soc_unauth_access
+-a always,exit -F arch=b64 -S openat -F dir=/usr/bin  -F success=0 -k soc_unauth_access
+-a always,exit -F arch=b64 -S openat -F dir=/usr/sbin -F success=0 -k soc_unauth_access
+-a always,exit -F arch=b64 -S openat -F dir=/var      -F success=0 -k soc_unauth_access
+-a always,exit -F arch=b64 -S openat -F dir=/home     -F success=0 -k soc_unauth_access
+-a always,exit -F arch=b64 -S openat -F dir=/srv      -F success=0 -k soc_unauth_access
+-a always,exit -F arch=b64 -S openat -S open_by_handle_at -S truncate -S ftruncate -F exit=-EACCES -F auid>=1000 -F auid!=-1 -k soc_file_access_fail
+-a always,exit -F arch=b64 -S openat -S open_by_handle_at -S truncate -S ftruncate -F exit=-EPERM  -F auid>=1000 -F auid!=4294967295 -k soc_file_access_fail
+-a always,exit -F arch=b64 -S mkdirat,openat,linkat,symlinkat,mknodat -F exit=-EACCES -k soc_file_create_fail
+-a always,exit -F arch=b64 -S mkdirat,linkat,symlinkat               -F exit=-EPERM  -k soc_file_create_fail
+-a always,exit -F arch=b64 -S renameat -S truncate -S fchmodat -S setxattr -S lsetxattr -S removexattr -S lremovexattr -F exit=-EACCES -k soc_file_mod_fail
+-a always,exit -F arch=b64 -S renameat -S truncate -S fchmodat -S setxattr -S lsetxattr -S removexattr -S lremovexattr -F exit=-EPERM  -k soc_file_mod_fail
+
+## 32-bit syscall compatibility abuse on 64-bit kernels (high volume)
+# -a always,exit -F arch=b32 -S all -k soc_32bit_api
+
+## Lock audit configuration immutable until next reboot (uncomment ONLY after validation)
+## -e 2

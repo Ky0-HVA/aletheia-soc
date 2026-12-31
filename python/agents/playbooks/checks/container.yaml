@@ -1,0 +1,476 @@
+domain: container
+
+checks:
+  - id: container.host_spec_writes
+    question: Was this workload written in the window with a spec that asks for its node — privileged, the node's PID or IPC namespace, the node's root, a container-runtime socket — by whom and from where?
+    applies_to: [workload]
+    role: any
+    needs: [cloud_audit]
+    sql: |
+      SELECT rule_id, user_name, user_key, src_ip, http_user_agent, count() AS writes,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND {window}
+        AND outcome = 'success'
+        AND rule_id IN ('create:pods', 'update:pods', 'patch:pods', 'create:deployments', 'update:deployments',
+                        'patch:deployments', 'create:daemonsets', 'update:daemonsets', 'patch:daemonsets',
+                        'create:statefulsets', 'update:statefulsets', 'patch:statefulsets', 'create:replicasets',
+                        'update:replicasets', 'patch:replicasets', 'create:jobs', 'update:jobs', 'patch:jobs',
+                        'create:cronjobs', 'update:cronjobs', 'patch:cronjobs')
+        AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+        AND user_name NOT LIKE 'system:node:%'
+        AND (user_name NOT IN ('system:kube-controller-manager', 'system:kube-scheduler')
+          OR ifNull(src_ip, '') NOT IN ('127.0.0.1', '::1')
+          OR (ifNull(http_user_agent, '') NOT LIKE 'kube-controller-manager/%'
+            AND ifNull(http_user_agent, '') NOT LIKE 'kube-scheduler/%'))
+        AND (raw ILIKE '%"privileged":true%' OR raw ILIKE '%"hostPID":true%' OR raw ILIKE '%"hostIPC":true%'
+          OR raw ILIKE '%"hostPath":{"path":"/"%' OR raw ILIKE '%containerd.sock%' OR raw ILIKE '%docker.sock%'
+          OR raw ILIKE '%crio.sock%')
+      GROUP BY rule_id, user_name, user_key, src_ip, http_user_agent
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: writes, take: sum, column: writes}
+      - {fact: writers, take: values, column: user_name}
+    supports: "A person or a service account writing a spec that hands its container the node — the first step of a container escape."
+    refutes: "No write in the window asked for the node: the spec came from before, or from a controller copying its template."
+    stage: TA0004
+    mechanism: privesc.container_host_spec
+    proof_role: precondition
+    bears: {reading: malicious, fact: writes, weight_tier: E1, mechanism: privileged_host_spec}
+
+  - id: container.host_spec_rewritten
+    question: Did a writer that wrote this workload with a spec asking for its node in the window write it so before the window too — an agent or a DaemonSet re-applied on an upgrade?
+    applies_to: [workload]
+    role: any
+    needs: [cloud_audit]
+    baseline: true
+    sql: |
+      SELECT user_name, user_key, count() AS writes, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND ({baseline} OR {window})
+        AND outcome = 'success'
+        AND rule_id IN ('create:pods', 'update:pods', 'patch:pods', 'create:deployments', 'update:deployments',
+                        'patch:deployments', 'create:daemonsets', 'update:daemonsets', 'patch:daemonsets',
+                        'create:statefulsets', 'update:statefulsets', 'patch:statefulsets', 'create:replicasets',
+                        'update:replicasets', 'patch:replicasets', 'create:jobs', 'update:jobs', 'patch:jobs',
+                        'create:cronjobs', 'update:cronjobs', 'patch:cronjobs')
+        AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+        AND user_name NOT LIKE 'system:node:%'
+        AND user_name != 'system:kube-controller-manager'
+        AND (raw ILIKE '%"privileged":true%' OR raw ILIKE '%"hostPID":true%' OR raw ILIKE '%"hostIPC":true%'
+          OR raw ILIKE '%"hostPath":{"path":"/"%' OR raw ILIKE '%containerd.sock%' OR raw ILIKE '%docker.sock%'
+          OR raw ILIKE '%crio.sock%')
+      GROUP BY user_name, user_key
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: rewritten_by, take: values, column: user_name, before: first_seen, since: last_seen}
+      - {fact: new_writers, take: new, column: first_seen}
+    supports: "The writer wrote this workload with the same host access before the window: an agent, a CNI or a storage DaemonSet re-applied."
+    refutes: "Every writer in the window is new to this workload's host-level spec."
+    stage: TA0004
+    mechanism: privesc.container_host_spec
+    proof_role: anchor
+    bears: {reading: benign, fact: rewritten_by, weight_tier: B1}
+
+  - id: container.exec_into
+    question: Who opened a shell in or attached to this workload's pods in the window, from where, and with which commands?
+    applies_to: [workload]
+    role: any
+    needs: [cloud_audit]
+    sql: |
+      SELECT rule_id, user_name, user_key, src_ip, url_query, count() AS execs,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND {window}
+        AND outcome = 'success'
+        AND rule_id IN ('create:pods/exec', 'get:pods/exec', 'create:pods/attach', 'get:pods/attach')
+      GROUP BY rule_id, user_name, user_key, src_ip, url_query
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: execs, take: sum, column: execs}
+      - {fact: users, take: values, column: user_name}
+      - {fact: commands, take: values, column: url_query}
+    supports: "A shell in a pod that asks for its node is a shell on the node one command away; a service account doing it is a foothold moving."
+    refutes: "No exec or attach into the workload's pods in the window."
+    stage: TA0002
+    mechanism: execution.pod_exec
+    proof_role: precondition
+    bears: {reading: malicious, fact: execs, weight_tier: E1, mechanism: pod_exec}
+
+  - id: container.runtime_alerts
+    question: What did the runtime sensor see inside this workload's pods — a shell, a credential file read, a namespace or mount call — and on which node?
+    applies_to: [workload]
+    role: any
+    needs: [runtime]
+    sql: |
+      SELECT hostname, rule_id, process_name, parent_process_name, cmd_line, file_path, count() AS hits,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 1007
+        AND rule_id != 'Process entered an AI agent container from outside'
+        AND {window}
+      GROUP BY hostname, rule_id, process_name, parent_process_name, cmd_line, file_path
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: hits, take: sum, column: hits}
+      - {fact: rules, take: values, column: rule_id}
+      - {fact: nodes, take: values, column: hostname}
+    supports: "A shell, a read of a credential file or a namespace change inside the pod: code running in the container, and the path out of it."
+    refutes: "The sensor raised nothing inside the workload's pods in the window."
+    stage: TA0002
+    mechanism: execution.pod_exec
+    proof_role: precondition
+    bears: {reading: malicious, tests: support, fact: hits, above: 0, weight_tier: E1, mechanism: runtime_exec}
+
+  - id: container.metadata_requests
+    question: Did this workload's pods name the cloud instance-metadata service in their own output — an SSRF proxy logging the address it fetched, a tool printing the credentials it read?
+    applies_to: [workload]
+    role: any
+    needs: [pod_log]
+    sql: |
+      SELECT rule_id, rule_description, count() AS lines, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid IN (0, 8001)
+        AND {window}
+        AND rule_description ILIKE {list:cloud_metadata.marker}
+      GROUP BY rule_id, rule_description
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: lines, take: sum, column: lines}
+    supports: "A pod reaching for the node's cloud credentials: the step after an SSRF or a foothold in a container."
+    refutes: "No line of the workload's pods named the metadata service in the window."
+    stage: TA0006
+    mechanism: credential.imds_harvest
+    proof_role: precondition
+    bears: {reading: malicious, fact: lines, weight_tier: E1, mechanism: imds_credential_access}
+
+  - id: container.miner_output
+    question: Did this workload's pods print a miner's output — a Stratum pool URI, a new job from a pool, an accepted share — or resolve a mining-pool domain through CoreDNS?
+    applies_to: [workload]
+    role: any
+    needs: [pod_log]
+    sql: |
+      SELECT event_id, outcome,
+             rule_id, rule_description, count() AS lines, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid IN (0, 8001)
+        AND {window}
+        AND (rule_description ILIKE '%stratum+tcp://%' OR rule_description ILIKE '%stratum+ssl://%'
+          OR rule_description ILIKE '%stratum+tls://%' OR rule_description ILIKE '%stratum2+tcp://%'
+          OR rule_description ILIKE '%new job from %:% diff %' OR rule_description ILIKE '%accepted (%/%) diff %'
+          OR (rule_id = 'k8s-pod-coredns' AND (rule_description ILIKE '%minexmr%'
+            OR rule_description ILIKE '%supportxmr%' OR rule_description ILIKE '%moneroocean%'
+            OR rule_description ILIKE '%hashvault%' OR rule_description ILIKE '%pool.hashvault.pro%'
+            OR rule_description ILIKE '%nanopool%' OR rule_description ILIKE '%2miners%'
+            OR rule_description ILIKE '%f2pool%' OR rule_description ILIKE '%c3pool%'
+            OR rule_description ILIKE '%herominers%' OR rule_description ILIKE '%nicehash%'
+            OR rule_description ILIKE '%unmineable%' OR rule_description ILIKE '%minergate%'
+            OR rule_description ILIKE '%xmrpool%' OR rule_description ILIKE '%monerohash%')))
+      GROUP BY event_id, outcome, rule_id, rule_description
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: lines, take: sum, column: lines}
+    supports: "The workload mines: its own output names a pool and the shares it sends, or CoreDNS logged its mining-pool lookup."
+    refutes: "No line of the workload's pods carried a miner's output or mining-pool DNS query in the window."
+    stage: TA0040
+    mechanism: impact.cryptomining
+    proof_role: effect
+    bears: {reading: malicious, fact: lines, weight_tier: E3, mechanism: cryptominer_stratum}
+
+  - id: container.operator_exec_baseline
+    question: Did an operator or controller routinely create, attach to or open a shell in this non-privileged workload before the incident window — routine troubleshooting or layer inspection rather than a new intrusion?
+    applies_to: [workload]
+    role: any
+    needs: [cloud_audit]
+    baseline: true
+    sql: |
+      SELECT rule_id, user_name, user_key, count() AS execs, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND ({baseline} OR {window})
+        AND outcome = 'success'
+        AND rule_id IN ('create:pods', 'create:pods/exec', 'get:pods/exec', 'create:pods/attach', 'get:pods/attach')
+        AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+        AND user_name NOT LIKE 'system:node:%'
+        AND user_name != 'system:kube-controller-manager'
+        AND raw NOT ILIKE '%"privileged":true%'
+        AND raw NOT ILIKE '%"hostPID":true%'
+        AND raw NOT ILIKE '%"hostIPC":true%'
+        AND raw NOT ILIKE '%"hostPath":{"path":"/"%'
+      GROUP BY rule_id, user_name, user_key
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: seen_before_execs, take: seen_before, column: first_seen}
+      - {fact: operators, take: values, column: user_name, before: first_seen, since: last_seen}
+    supports: "Non-privileged pod creation, attach or exec activity seen on this workload before the window: routine operator troubleshooting or layer inspection."
+    refutes: "No prior non-privileged exec, attach or pod creation history exists for this workload before the window."
+    stage: TA0002
+    mechanism: execution.pod_exec
+    proof_role: anchor
+    bears: {reading: benign, fact: seen_before_execs, weight_tier: B1}
+
+  - id: container.new_writers
+    question: Did someone who never wrote this workload in the baseline write it in the window, or a known writer from a source it never wrote from?
+    applies_to: [workload]
+    role: any
+    needs: [cloud_audit]
+    baseline: true
+    sql: |
+      SELECT user_name, user_key, src_ip, count() AS writes, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND ({baseline} OR {window})
+        AND outcome = 'success'
+        AND rule_id IN ('create:pods', 'update:pods', 'patch:pods', 'delete:pods', 'create:deployments',
+                        'update:deployments', 'patch:deployments', 'create:daemonsets', 'update:daemonsets',
+                        'patch:daemonsets', 'create:statefulsets', 'update:statefulsets', 'patch:statefulsets',
+                        'create:replicasets', 'update:replicasets', 'patch:replicasets', 'create:jobs', 'update:jobs',
+                        'patch:jobs', 'create:cronjobs', 'update:cronjobs', 'patch:cronjobs')
+        AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+        AND user_name NOT LIKE 'system:node:%'
+        AND (user_name NOT IN ('system:kube-controller-manager', 'system:kube-scheduler')
+          OR ifNull(src_ip, '') NOT IN ('127.0.0.1', '::1')
+          OR (ifNull(http_user_agent, '') NOT LIKE 'kube-controller-manager/%'
+            AND ifNull(http_user_agent, '') NOT LIKE 'kube-scheduler/%'))
+      GROUP BY user_name, user_key, src_ip
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: new_pairs, take: new, column: first_seen}
+      - {fact: writers, take: values, column: user_name}
+    supports: "A writer, or a writer's source, this workload has not seen: the shape of a stolen token or a foothold deploying (Binance B06)."
+    refutes: "Every write in the window came from a writer and a source that wrote this workload before it."
+    stage: TA0002
+    mechanism: execution.workload_deploy
+    proof_role: precondition
+    bears: {reading: malicious, fact: new_pairs, weight_tier: E1, mechanism: new_writer}
+
+  - id: container.image_and_cron_writes
+    question: Was this workload deployed or updated in the window from an unpinned or insecure registry image without a digest lock, or created/updated as a batch CronJob persistence workload?
+    applies_to: [workload, user]
+    role: any
+    needs: [cloud_audit]
+    sql: |
+      SELECT rule_id, user_name, user_key, src_ip, count() AS writes, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND {window}
+        AND outcome = 'success'
+        AND rule_id IN ('create:pods', 'update:pods', 'patch:pods', 'create:deployments', 'update:deployments',
+                        'patch:deployments', 'create:daemonsets', 'update:daemonsets', 'patch:daemonsets',
+                        'create:statefulsets', 'update:statefulsets', 'patch:statefulsets', 'create:jobs',
+                        'update:jobs', 'patch:jobs', 'create:cronjobs', 'update:cronjobs', 'patch:cronjobs')
+        AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+        AND user_name NOT LIKE 'system:node:%'
+        AND (user_name NOT IN ('system:kube-controller-manager', 'system:kube-scheduler')
+          OR ifNull(src_ip, '') NOT IN ('127.0.0.1', '::1')
+          OR (ifNull(http_user_agent, '') NOT LIKE 'kube-controller-manager/%'
+            AND ifNull(http_user_agent, '') NOT LIKE 'kube-scheduler/%'))
+        AND (rule_id IN ('create:cronjobs', 'update:cronjobs', 'patch:cronjobs')
+          OR (raw NOT ILIKE '%@sha256:%'
+            AND (raw ILIKE '%poor-registry%' OR raw ILIKE '%:5000/%' OR raw ILIKE '%:latest"%')))
+      GROUP BY rule_id, user_name, user_key, src_ip
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: risky_specs, take: sum, column: writes}
+      - {fact: writers, take: values, column: user_name}
+    supports: "An unpinned or internal-registry image deployment or a newly registered CronJob outside system namespaces: supply-chain substitution or scheduled persistence."
+    refutes: "The workload uses an immutable digest-pinned image and registered no new CronJob schedule."
+    stage: TA0003
+    mechanism: persistence.workload_spec
+    proof_role: precondition
+    bears: {reading: malicious, fact: risky_specs, weight_tier: E1, mechanism: workload_spec_write}
+
+  - id: container.image_lineage_baseline
+    question: Did this workload already run unpinned registry specs or CronJob schedules before the incident window by the same writer, indicating an established dev workflow or recurring batch job?
+    applies_to: [workload, user]
+    role: any
+    needs: [cloud_audit]
+    baseline: true
+    sql: |
+      SELECT user_name, user_key, count() AS writes, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND ({baseline} OR {window})
+        AND outcome = 'success'
+        AND rule_id IN ('create:pods', 'update:pods', 'patch:pods', 'create:deployments', 'update:deployments',
+                        'patch:deployments', 'create:daemonsets', 'update:daemonsets', 'patch:daemonsets',
+                        'create:statefulsets', 'update:statefulsets', 'patch:statefulsets', 'create:jobs',
+                        'update:jobs', 'patch:jobs', 'create:cronjobs', 'update:cronjobs', 'patch:cronjobs')
+        AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+        AND user_name NOT LIKE 'system:node:%'
+        AND user_name != 'system:kube-controller-manager'
+        AND (rule_id IN ('create:cronjobs', 'update:cronjobs', 'patch:cronjobs')
+          OR (raw NOT ILIKE '%@sha256:%'
+            AND (raw ILIKE '%poor-registry%' OR raw ILIKE '%:5000/%' OR raw ILIKE '%:latest"%')))
+      GROUP BY user_name, user_key
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: seen_before_images, take: seen_before, column: first_seen}
+      - {fact: writers, take: values, column: user_name, before: first_seen, since: last_seen}
+    supports: "An established writer deployed this workload with the same unpinned registry or CronJob template prior to the incident window."
+    refutes: "No prior unpinned image deploy or CronJob history exists for this workload before the window."
+    stage: TA0003
+    mechanism: persistence.workload_spec
+    proof_role: anchor
+    bears: {reading: benign, fact: seen_before_images, weight_tier: B1}
+
+  - id: container.deployment_context_drift
+    question: Did a non-privileged workload deployment or update happen in the window from a first-seen container image or administrative source IP while prior deployment baseline exists?
+    applies_to: [workload, user]
+    role: any
+    needs: [cloud_audit]
+    baseline: true
+    sql: |
+      SELECT {workload} AS workload, rule_id, user_name, user_key, src_ip,
+             concat(JSONExtractString(raw, 'requestObject', 'spec', 'containers', 1, 'image'), '|',
+                    JSONExtractString(raw, 'requestObject', 'spec', 'containers', 2, 'image'), '|',
+                    JSONExtractString(raw, 'requestObject', 'spec', 'containers', 3, 'image'), '|',
+                    JSONExtractString(raw, 'requestObject', 'spec', 'initContainers', 1, 'image'), '|',
+                    JSONExtractString(raw, 'requestObject', 'spec', 'initContainers', 2, 'image'), '|',
+                    JSONExtractString(raw, 'requestObject', 'spec', 'template', 'spec', 'containers', 1, 'image'), '|',
+                    JSONExtractString(raw, 'requestObject', 'spec', 'template', 'spec', 'containers', 2, 'image'), '|',
+                    JSONExtractString(raw, 'requestObject', 'spec', 'template', 'spec', 'containers', 3, 'image'), '|',
+                    JSONExtractString(raw, 'requestObject', 'spec', 'template', 'spec', 'initContainers', 1, 'image'), '|',
+                    JSONExtractString(raw, 'requestObject', 'spec', 'template', 'spec', 'initContainers', 2, 'image'), '|',
+                    JSONExtractString(raw, 'requestObject', 'spec', 'jobTemplate', 'spec', 'template', 'spec', 'containers', 1, 'image')) AS image,
+             count() AS writes, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND ({baseline} OR {window})
+        AND outcome = 'success'
+        AND rule_id IN ('create:pods', 'update:pods', 'patch:pods', 'create:deployments', 'update:deployments',
+                        'patch:deployments', 'create:daemonsets', 'update:daemonsets', 'patch:daemonsets',
+                        'create:statefulsets', 'update:statefulsets', 'patch:statefulsets', 'create:replicasets',
+                        'update:replicasets', 'patch:replicasets', 'create:jobs', 'update:jobs', 'patch:jobs',
+                        'create:cronjobs', 'update:cronjobs', 'patch:cronjobs')
+        AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+        AND user_name NOT LIKE 'system:node:%'
+        AND (user_name NOT IN ('system:kube-controller-manager', 'system:kube-scheduler')
+          OR ifNull(src_ip, '') NOT IN ('127.0.0.1', '::1')
+          OR (ifNull(http_user_agent, '') NOT LIKE 'kube-controller-manager/%'
+            AND ifNull(http_user_agent, '') NOT LIKE 'kube-scheduler/%'))
+        AND raw NOT ILIKE '%"privileged":true%'
+        AND raw NOT ILIKE '%"hostPID":true%'
+        AND raw NOT ILIKE '%"hostIPC":true%'
+        AND raw NOT ILIKE '%"hostPath":{"path":"/"%'
+      GROUP BY workload, rule_id, user_name, user_key, src_ip, image
+      ORDER BY last_seen DESC
+      LIMIT 1000
+    reads:
+      - {fact: new_contexts, take: new, column: first_seen}
+      - {fact: baseline_writes, take: seen_before, column: first_seen}
+      - {fact: sources, take: values, column: src_ip, since: first_seen}
+      - {fact: images, take: values, column: image, since: first_seen}
+      - {fact: writers, take: values, column: user_name, since: first_seen}
+    supports: "A non-privileged workload deployment used an image or source IP never seen in the baseline while prior workload history exists (compromised DevOps context drift)."
+    refutes: "Every workload deployment in the window used an image and source IP already seen in the baseline."
+    stage: TA0002
+    mechanism: execution.workload_deploy
+    proof_role: precondition
+    bears: {reading: malicious, tests: support, fact: new_contexts, above: 0, weight_tier: E1, mechanism: deployment_context_drift}
+
+  - id: container.suspicious_exec_or_secret_harvest
+    question: Did the entity execute interactive shells or downloaders inside a pod (excluding read-only diagnostics such as rpk or df) or read Kubernetes secrets across three or more non-system namespaces?
+    applies_to: [workload, user]
+    role: any
+    needs: [cloud_audit]
+    sql: |
+      SELECT {workload} AS workload, rule_id, user_name, user_key, src_ip, url_query, http_user_agent,
+             JSONExtractString(raw, 'objectRef', 'namespace') AS target_ns,
+             count() AS hits, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND {window}
+        AND outcome = 'success'
+        AND (
+          (rule_id IN ('create:pods/exec', 'get:pods/exec', 'create:pods/attach', 'get:pods/attach')
+            AND (url_query ILIKE '%/bin/sh%' OR url_query ILIKE '%/bin/bash%'
+              OR url_query ILIKE '%2fbin%2fsh%' OR url_query ILIKE '%2fbin%2fbash%'
+              OR url_query ILIKE '%command=sh&%' OR url_query ILIKE '%command=sh+%'
+              OR url_query ILIKE '%command=sh%20%' OR url_query ILIKE '%command=sh'
+              OR url_query ILIKE '%command=bash&%' OR url_query ILIKE '%command=bash+%'
+              OR url_query ILIKE '%command=bash%20%' OR url_query ILIKE '%command=bash'
+              OR url_query ILIKE '%command=curl%' OR url_query ILIKE '%/curl%' OR url_query ILIKE '%2fcurl%'
+              OR url_query ILIKE '%+curl%' OR url_query ILIKE '%20curl%'
+              OR url_query ILIKE '%command=wget%' OR url_query ILIKE '%/wget%' OR url_query ILIKE '%2fwget%'
+              OR url_query ILIKE '%+wget%' OR url_query ILIKE '%20wget%'
+              OR url_query ILIKE '%command=nc&%' OR url_query ILIKE '%command=nc+%'
+              OR url_query ILIKE '%command=nc%20%' OR url_query ILIKE '%command=nc'
+              OR url_query ILIKE '%/nc%' OR url_query ILIKE '%2fnc%'
+              OR url_query ILIKE '%=nc&%' OR url_query ILIKE '%=nc' OR url_query ILIKE '%nc %'
+              OR url_query ILIKE '%command=python%' OR url_query ILIKE '%/python%' OR url_query ILIKE '%2fpython%'
+              OR url_query ILIKE '%+python%' OR url_query ILIKE '%20python%'
+              OR url_query ILIKE '%command=base64%' OR url_query ILIKE '%/base64%' OR url_query ILIKE '%2fbase64%'
+              OR url_query ILIKE '%+base64%' OR url_query ILIKE '%20base64%')
+            AND NOT (
+              ((url_query ILIKE '%command=rpk%' AND (url_query ILIKE '%group%' OR url_query ILIKE '%topic%' OR url_query ILIKE '%cluster%'))
+                OR url_query ILIKE '%command=df%')
+              AND url_query NOT ILIKE '%/bin/sh%' AND url_query NOT ILIKE '%/bin/bash%'
+              AND url_query NOT ILIKE '%2fbin%2fsh%' AND url_query NOT ILIKE '%2fbin%2fbash%'
+              AND url_query NOT ILIKE '%command=sh&%' AND url_query NOT ILIKE '%command=sh+%'
+              AND url_query NOT ILIKE '%command=sh%20%' AND url_query NOT ILIKE '%command=sh'
+              AND url_query NOT ILIKE '%command=bash&%' AND url_query NOT ILIKE '%command=bash+%'
+              AND url_query NOT ILIKE '%command=bash%20%' AND url_query NOT ILIKE '%command=bash'
+              AND url_query NOT ILIKE '%command=curl%' AND url_query NOT ILIKE '%/curl%' AND url_query NOT ILIKE '%2fcurl%'
+              AND url_query NOT ILIKE '%+curl%' AND url_query NOT ILIKE '%20curl%'
+              AND url_query NOT ILIKE '%command=wget%' AND url_query NOT ILIKE '%/wget%' AND url_query NOT ILIKE '%2fwget%'
+              AND url_query NOT ILIKE '%+wget%' AND url_query NOT ILIKE '%20wget%'
+              AND url_query NOT ILIKE '%command=python%' AND url_query NOT ILIKE '%/python%' AND url_query NOT ILIKE '%2fpython%'
+              AND url_query NOT ILIKE '%+python%' AND url_query NOT ILIKE '%20python%'
+              AND url_query NOT ILIKE '%command=base64%' AND url_query NOT ILIKE '%/base64%' AND url_query NOT ILIKE '%2fbase64%'
+              AND url_query NOT ILIKE '%+base64%' AND url_query NOT ILIKE '%20base64%'
+              AND url_query NOT ILIKE '%command=nc%' AND url_query NOT ILIKE '%/nc%' AND url_query NOT ILIKE '%2fnc%'
+              AND url_query NOT ILIKE '%=nc%' AND url_query NOT ILIKE '%nc %'
+              AND url_query NOT ILIKE '%;%' AND url_query NOT ILIKE '%3b%'
+              AND url_query NOT ILIKE '%&&%' AND url_query NOT ILIKE '%26%26%'
+              AND url_query NOT ILIKE '%|%' AND url_query NOT ILIKE '%7c%'))
+          OR (rule_id IN ('get:secrets', 'list:secrets', 'watch:secrets')
+            AND JSONExtractString(raw, 'objectRef', 'namespace') NOT IN ('kube-system', '')
+            AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+            AND user_name NOT LIKE 'system:node:%'
+            AND (user_name NOT IN ('system:kube-controller-manager', 'system:kube-scheduler')
+              OR ifNull(src_ip, '') NOT IN ('127.0.0.1', '::1')
+              OR (ifNull(http_user_agent, '') NOT LIKE 'kube-controller-manager/%'
+                AND ifNull(http_user_agent, '') NOT LIKE 'kube-scheduler/%')))
+        )
+      GROUP BY workload, rule_id, user_name, user_key, src_ip, url_query, http_user_agent, target_ns
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: suspicious_execs, take: sum, column: hits, where: {rule_id: ['create:pods/exec', 'get:pods/exec', 'create:pods/attach', 'get:pods/attach']}}
+      - {fact: secret_namespaces, take: values, column: target_ns, where: {rule_id: ['get:secrets', 'list:secrets', 'watch:secrets']}}
+      - {fact: users, take: values, column: user_name}
+      - {fact: commands, take: values, column: url_query}
+    supports: "An interactive shell, payload fetcher or cross-namespace non-system secret enumeration occurred inside the cluster."
+    refutes: "Only read-only diagnostic commands or normal single-namespace reads occurred, with no interactive exec or cross-namespace secret harvesting."
+    stage: TA0006
+    mechanism: credential.k8s_secret_harvest
+    proof_role: precondition
+    bears:
+      - {reading: malicious, tests: support, fact: suspicious_execs, above: 0, weight_tier: E1, mechanism: interactive_exec_or_secret_harvest}
+      - {reading: malicious, tests: support, fact: secret_namespaces, above: 2, weight_tier: E1, mechanism: interactive_exec_or_secret_harvest}

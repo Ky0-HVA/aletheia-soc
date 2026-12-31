@@ -1,0 +1,33 @@
+title: Executable Started From a World-Writable Directory
+id: b7c0f3a2-9d14-4c6e-8a53-2f1e6d40a9c8
+status: experimental
+description: |
+  A Linux process whose executable lies under /tmp, /var/tmp or /dev/shm, directories no package
+  manager installs into. Build tools and installers do this too, and the event carries no field
+  that tells a container from a host, so the rule only adds to the score. It raises no alert of
+  its own.
+author: Aletheia SOC
+date: 2026-12-29
+tags:
+  - attack.execution
+  - attack.command_and_control
+  - attack.t1105
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_direct_exec:
+    Image|startswith:
+      - '/tmp/'
+      - '/var/tmp/'
+      - '/dev/shm/'
+      - '/run/user/'
+  filter_pkg_cmd:
+    CommandLine|contains:
+      - '/var/lib/dpkg/'
+      - '/var/cache/apt/'
+      - '/var/cache/apk/'
+  condition: selection_direct_exec and not filter_pkg_cmd
+falsepositives:
+  - Build tools, installers and CI steps that unpack and run a helper from a temporary directory
+level: medium

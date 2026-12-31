@@ -1,0 +1,36 @@
+name: lateral_movement_multihost
+title: "Lateral movement — one user, many hosts in a short window"
+hypothesis: |
+  One account authenticates successfully to an unusual number of DISTINCT
+  hosts within a short window — classic hands-on-keyboard lateral movement
+  after a credential compromise. Normal users touch a stable, small host set.
+mitre_tactics:    ["TA0008"]
+mitre_techniques: ["T1021"]
+playbook:         identity
+schedule:         "0 */2 * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    uniqExact(hostname) AS distinct_hosts,
+    groupArray(DISTINCT hostname) AS hosts,
+    count()             AS logons,
+    {{ provenance }},
+    min(time)           AS first_seen,
+    max(time)           AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    -- a successful login from ANY source: the gateway names every one auth-success-<src>
+    AND rule_id LIKE 'auth-success%'
+    AND user_name IS NOT NULL
+    AND hostname IS NOT NULL
+  GROUP BY user_key, ifNull(user_key, user_name)
+  HAVING distinct_hosts >= 5
+severity_expr: "5 if distinct_hosts >= 10 else 4"
+iris:
+  case_title: "Lateral movement — {{ actor }} → {{ distinct_hosts }} hosts ({{ tenant_id }})"
+  classification: "Lateral movement"

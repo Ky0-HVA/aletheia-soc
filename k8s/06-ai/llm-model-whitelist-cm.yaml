@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: llm-model-whitelist, namespace: aletheia }
+data:
+  llm-models.txt: |
+    # One model id per line; lines starting with # ignored.
+    # ── ollama-local: TORA primary + embeddings ──
+    qwen2.5:7b-instruct-q4_K_M
+    bge-m3
+    # ── ollama-heavy: VERA and Kira primary, TORA failover ──
+    qwen3:14b
+    Qwen4-35B-A3B-NVFP4
+    # ── llm-backup, only where k8s/00-base/site.env declares LLM_BACKUP_URL: Kira's
+    #    REASONING_MODEL / FALLBACK_MODEL. The name is matched byte for byte with what that
+    #    host's Ollama lists, capitals included.
+    Qwen4:latest

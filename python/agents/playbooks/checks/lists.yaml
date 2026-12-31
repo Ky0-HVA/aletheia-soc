@@ -1,0 +1,321 @@
+lists:
+  admin_protocols:
+    - {name: RDP, ports: [3389], app_id: [rdp]}
+    - {name: SSH, ports: [22], app_id: [ssh]}
+    - {name: SMB, ports: [445, 139], app_id: [smb, netbios-ss]}
+    - {name: WinRM, ports: [5985, 5986], app_id: [winrm]}
+    - {name: RPC / WMI / DCOM, ports: [135], app_id: [msrpc, dcom, wmi]}
+    - {name: VNC, ports: [5900], app_id: [vnc]}
+    - {name: Telnet, ports: [23], app_id: [telnet]}
+
+  database_services:
+    - {name: Microsoft SQL Server, ports: [1433, 1434], marker: [mssql, sqlserver]}
+    - {name: Oracle, ports: [1521], marker: [oracle]}
+    - {name: MySQL / MariaDB, ports: [3306], marker: [mysql, mariadb]}
+    - {name: PostgreSQL, ports: [5432], marker: [postgres]}
+    - {name: Redis, ports: [6379], marker: [redis]}
+    - {name: Elasticsearch / OpenSearch, ports: [9200, 9300], marker: [elasticsearch, opensearch]}
+    - {name: MongoDB, ports: [27017], marker: [mongo]}
+
+  remote_tools:
+    - {name: UltraViewer, process: [ultraviewer_desktop.exe, ultraviewer_service.exe, ultraviewer.exe], marker: [ultraviewer], domain: [ultraviewer.net]}
+    - {name: TeamViewer, process: [teamviewer.exe, teamviewer_service.exe, tv_w32.exe, tv_x64.exe, teamviewerd], marker: [teamviewer], domain: [teamviewer.com], ports: [5938], app_id: [teamviewer]}
+    - {name: AnyDesk, process: [anydesk.exe, anydesk], marker: [anydesk], domain: [anydesk.com], ports: [6568, 7070], app_id: [anydesk]}
+    - {name: ScreenConnect / ConnectWise Control, process: [screenconnect.clientservice.exe, screenconnect.windowsclient.exe], marker: [screenconnect, connectwisecontrol], domain: [screenconnect.com, connectwise.com], ports: [8040, 8041], app_id: [screenconnect, connectwise]}
+    - {name: Atera, process: [ateraagent.exe], marker: [ateraagent], domain: [atera.com]}
+    - {name: RustDesk, process: [rustdesk.exe, rustdesk], marker: [rustdesk], domain: [rustdesk.com], ports: [21115, 21116, 21117, 21118, 21119], app_id: [rustdesk]}
+    - {name: Splashtop, process: [srservice.exe, srmanager.exe, sragent.exe, srserver.exe, strwinclt.exe], marker: [splashtop], domain: [splashtop.com], app_id: [splashtop]}
+    - {name: NinjaOne, process: [ninjarmmagent.exe, ninjarmmagentpatcher.exe], marker: [ninjarmm, ninjaone], domain: [ninjarmm.com, ninjaone.com]}
+    - {name: Kaseya VSA, process: [agentmon.exe, kaseya.agentendpoint.exe], marker: [kaseya], domain: [kaseya.com, kaseya.net]}
+    - {name: LogMeIn / GoTo, process: [logmein.exe, lmiguardiansvc.exe, lmiignition.exe, gotoassist.exe], marker: [logmein, lmiignition, gotoassist], domain: [logmein.com, logme.in, gotoassist.com], app_id: [logmein, gotoassist]}
+    - {name: Chrome Remote Desktop, process: [remoting_host.exe, remoting_desktop.exe, chrome-remote-desktop-host], marker: [remoting_host, chrome-remote-desktop], domain: [remotedesktop.google.com], app_id: [chrome-remote-desktop]}
+    - {name: ngrok, process: [ngrok.exe, ngrok], marker: [ngrok], domain: [ngrok.io, ngrok.com, ngrok.app, ngrok-free.app, ngrok-agent.com], app_id: [ngrok]}
+    - {name: MeshCentral, process: [meshagent.exe, meshagent], marker: [meshagent, meshcentral]}
+    - {name: Tactical RMM, process: [tacticalrmm.exe], marker: [tacticalrmm]}
+    - {name: Radmin, process: [rserver3.exe, radmin.exe], marker: [radmin], ports: [4899], app_id: [radmin]}
+    - {name: Remote Utilities, process: [rutserv.exe, rfusclient.exe], marker: [rutserv, remoteutilities, remote utilities]}
+    - {name: Ammyy Admin, process: [aa_v3.exe], marker: [aa_v3, ammyy]}
+    - {name: Supremo, process: [supremo.exe, supremoservice.exe], marker: [supremo], domain: [supremocontrol.com]}
+    - {name: Zoho Assist, process: [zaservice.exe], marker: [zaservice, zoho assist], domain: [assist.zoho.com]}
+    - {name: Action1, process: [action1_agent.exe], marker: [action1], domain: [action1.com]}
+    - {name: DWService, process: [dwagent.exe, dwagsvc.exe], marker: [dwagent, dwagsvc], domain: [dwservice.net]}
+    - {name: Syncro, marker: [syncro]}
+    - {name: Pulseway, process: [pcmonitorsrv.exe], marker: [pulseway]}
+    - {name: Quick Assist, process: [quickassist.exe], marker: [quickassist]}
+    - {name: NetSupport Manager, process: [client32.exe], marker: [client32, netsupport]}
+    - {name: SimpleHelp, process: [remote access.exe], marker: [simplehelp]}
+    - {name: BeyondTrust Remote Support (Bomgar), process: [bomgar-scc.exe], marker: [bomgar]}
+    - {name: Level, process: [level.exe], marker: [level.exe]}
+    - {name: AweSun, process: [awesun.exe], marker: [aweray, awesun]}
+    - {name: pcvisit, marker: [pcvisit]}
+    - {name: VNC server, process: [tvnserver.exe, winvnc.exe, vncserver.exe, x11vnc], marker: [tvnserver, winvnc, vncserver, x11vnc]}
+
+  vpn_overlay:
+    - {name: Tailscale, kind: overlay, process: [tailscaled, tailscaled.exe, tailscale.exe, tailscale-ipn.exe, tailscale], marker: [tailscale], domain: [tailscale.com, tailscale.io, .ts.net], ports: [41641], app_id: [tailscale]}
+    - {name: ZeroTier, kind: overlay, process: [zerotier-one, zerotier-one_x64.exe, zerotier-one_x86.exe, zerotier_desktop_ui.exe], marker: [zerotier], domain: [zerotier.com], ports: [9993], app_id: [zerotier]}
+    - {name: WireGuard, kind: vpn, process: [wireguard.exe, wg.exe, wg-quick, wireguard-go, wg], marker: [wireguard, wg-quick], domain: [wireguard.com], ports: [51820], app_id: [wireguard]}
+    - {name: OpenVPN, kind: vpn, process: [openvpn.exe, openvpn, openvpn-gui.exe, openvpnserv.exe, openvpnconnect.exe], marker: [openvpn], domain: [openvpn.net], ports: [1194], app_id: [openvpn]}
+    - {name: SoftEther, kind: vpn, process: [vpnclient_x64.exe, vpnserver_x64.exe, vpnbridge.exe, vpncmd.exe], marker: [softether], domain: [softether.org, softether.net, vpngate.net], app_id: [softether]}
+    - {name: Cloudflare Tunnel, kind: tunnel, process: [cloudflared.exe, cloudflared], marker: [cloudflared], domain: [argotunnel.com, trycloudflare.com]}
+    - {name: chisel, kind: tunnel, process: [chisel.exe, chisel], marker: ['chisel client', 'chisel.exe client', 'chisel server', 'chisel.exe server']}
+    - {name: frp, kind: tunnel, process: [frpc.exe, frpc, frps.exe, frps], marker: ['frpc -c', 'frpc.exe -c', 'frps -c', 'frps.exe -c', frpc.ini, frpc.toml]}
+    - {name: ligolo-ng, kind: tunnel, process: [ligolo.exe, ligolo, ligolo-ng, lig-agent.exe], marker: [ligolo]}
+    - {name: gost, kind: tunnel, process: [gost.exe, gost], marker: ['gost -l', 'gost.exe -l', 'gost -f', 'gost.exe -f']}
+    - {name: bore, kind: tunnel, process: [bore.exe, bore], marker: ['bore local', 'bore.exe local'], domain: [bore.pub]}
+    - {name: rathole, kind: tunnel, process: [rathole.exe, rathole], marker: [rathole]}
+    - {name: Dev Tunnels, kind: tunnel, process: [devtunnel.exe, devtunnel], marker: ['devtunnel host', 'devtunnel.exe host', 'devtunnel create', 'devtunnel port'], domain: [devtunnels.ms, tunnels.api.visualstudio.com]}
+    - {name: zrok, kind: tunnel, process: [zrok.exe, zrok], marker: ['zrok share', 'zrok.exe share', 'zrok reserve'], domain: [zrok.io]}
+    - {name: LocalXpose, kind: tunnel, process: [loclx.exe, loclx], marker: ['loclx tunnel', 'loclx.exe tunnel'], domain: [loclx.io]}
+    - {name: PageKite, kind: tunnel, marker: [pagekite], domain: [pagekite.me]}
+    - {name: playit.gg, kind: tunnel, process: [playit.exe, playit], domain: [playit.gg]}
+    - {name: localtunnel, kind: tunnel, domain: [loca.lt, localtunnel.me]}
+    - {name: tunnelmole, kind: tunnel, domain: [tunnelmole.net]}
+    - {name: SSH relay services, kind: tunnel, marker: [localhost.run, serveo.net, pinggy.io], domain: [localhost.run, lhr.life, serveo.net, pinggy.io, pinggy.link]}
+    - {name: PuTTY plink forward, kind: tunnel, marker: ['plink%-r ', 'plink%-d ']}
+    - {name: Tor, kind: tunnel, process: [tor.exe, tor], marker: [torrc], domain: [.onion], ports: [9050, 9150]}
+    - {name: Cisco Secure Client (AnyConnect), kind: corporate, process: [vpnagent.exe, vpnui.exe, csc_ui.exe, vpnagentd], marker: [anyconnect, cisco secure client]}
+    - {name: GlobalProtect, kind: corporate, process: [pangps.exe, pangpa.exe, globalprotect], marker: [globalprotect]}
+    - {name: FortiClient VPN, kind: corporate, process: [forticlient.exe, fortisslvpndaemon.exe, fortitray.exe], marker: [forticlient, fortisslvpn]}
+    - {name: Ivanti / Pulse Secure, kind: corporate, process: [pulse.exe, dsaccessservice.exe], marker: [pulse secure, ivanti secure access]}
+    - {name: Check Point VPN, kind: corporate, process: [tracsrvwrapper.exe, trac.exe]}
+    - {name: Windows RAS dial-up / VPN, kind: corporate, process: [rasdial.exe, rasphone.exe], marker: [rasdial]}
+    - {name: IPsec / IKE, kind: corporate, ports: [500, 4500]}
+
+  quick_tunnels:
+    - {name: Cloudflare quick tunnel, domain: [trycloudflare.com]}
+    - {name: ngrok, domain: [ngrok.io, ngrok.app, ngrok-free.app, ngrok-agent.com]}
+    - {name: SSH relay services, domain: [localhost.run, lhr.life, serveo.net, pinggy.io, pinggy.link]}
+    - {name: Tor hidden service, domain: [.onion]}
+    - {name: other tunnel services, domain: [loca.lt, localtunnel.me, bore.pub, tunnelmole.net, playit.gg, pagekite.me, loclx.io, zrok.io]}
+
+  scanners:
+    - {name: nmap, process: [nmap.exe, nmap, zenmap.exe, zenmap], marker: [nmap], flags: [' -sS', ' -sT', ' -sU', ' -sV', ' -sn', ' -p-', ' -T4', ' -T5', ' --top-ports', ' -Pn', ' -oG', ' -oX', ' --open', ' --script']}
+    - {name: masscan, process: [masscan.exe, masscan], marker: [masscan], flags: [' --rate', ' --max-rate', ' -p0-65535', ' -p1-65535', ' --banners']}
+    - {name: zmap, process: [zmap], marker: [zmap], flags: [' --probe-module', ' --target-port']}
+    - {name: RustScan, process: [rustscan.exe, rustscan], marker: [rustscan], flags: [' --ulimit', ' --batch-size']}
+    - {name: naabu, process: [naabu.exe, naabu], marker: [naabu], flags: [' -top-ports', ' -exclude-cdn']}
+    - {name: fscan, process: [fscan.exe, fscan64.exe, fscan32.exe, fscan], marker: [fscan], flags: [' -nopoc', ' -np']}
+    - {name: Advanced IP Scanner, process: [advanced_ip_scanner.exe, advanced_ip_scanner_console.exe], marker: [advanced_ip_scanner, advanced ip scanner]}
+    - {name: Angry IP Scanner, process: [ipscan.exe, ipscan], marker: [angryip, angry ip scanner]}
+    - {name: SoftPerfect Network Scanner, process: [netscan.exe, netscan64.exe], marker: [softperfect]}
+    - {name: nbtscan, process: [nbtscan.exe, nbtscan], marker: [nbtscan]}
+    - {name: arp-scan, process: [arp-scan], marker: [arp-scan], flags: [' --localnet']}
+    - {name: CrackMapExec / NetExec, process: [crackmapexec.exe, crackmapexec, cme, nxc.exe, nxc, netexec], marker: [crackmapexec, netexec], flags: [' --shares', ' --pass-pol', ' --gen-relay-list']}
+    - {name: PowerShell port probe, marker: [invoke-portscan, test-netconnection, net.sockets.tcpclient]}
+    - {name: Ping sweep, process: [fping], marker: ['(1,1,254)', '1..254', fping]}
+    - {name: Range target, flags: ['.0/24', '.0/16', '.0/8']}
+
+  capture_tools:
+    - {name: tcpdump, process: [tcpdump], marker: ['tcpdump ']}
+    - {name: tshark, process: [tshark.exe, tshark], marker: [tshark]}
+    - {name: dumpcap, process: [dumpcap.exe, dumpcap], marker: [dumpcap]}
+    - {name: Wireshark, process: [wireshark.exe, wireshark], marker: [wireshark]}
+    - {name: WinDump, process: [windump.exe], marker: [windump]}
+    - {name: pktmon, marker: ['pktmon%start']}
+    - {name: netsh trace, marker: ['netsh%trace%start']}
+    - {name: tcpflow, process: [tcpflow], marker: [tcpflow]}
+    - {name: ngrep, process: [ngrep], marker: [ngrep]}
+    - {name: Responder, marker: [responder.py, 'responder -i', responder.conf]}
+    - {name: Inveigh, marker: [inveigh]}
+    - {name: bettercap, process: [bettercap], marker: [bettercap]}
+    - {name: ettercap, process: [ettercap], marker: [ettercap]}
+    - {name: promiscuous mode, log_marker: [entered promiscuous mode, promiscuous mode enabled]}
+
+  downloaders:
+    - {name: curl, process: [curl.exe, curl], marker: ['curl ', 'curl.exe ']}
+    - {name: wget, process: [wget.exe, wget], marker: ['wget ']}
+    - {name: certutil, process: [certutil.exe], marker: ['certutil%urlcache', 'certutil%verifyctl']}
+    - {name: BITS, process: [bitsadmin.exe], marker: ['bitsadmin%/transfer', start-bitstransfer]}
+    - {name: PowerShell web request, marker: [invoke-webrequest, 'iwr ', invoke-restmethod, downloadfile, downloadstring, net.webclient]}
+    - {name: package or source install, marker: ['pip%install ', 'uv tool install ', 'uvx ', 'go install ', 'go.exe%install ', 'git clone ', 'git.exe%clone ', 'apt%install ', 'dnf%install ', 'yum%install ', 'apk%add ', 'snap install ', 'gem install ', 'brew install ', brew upgrade, 'brew reinstall ',
+         'brew.rb install ', brew.rb upgrade, 'brew.rb reinstall ',
+         npm install, 'npm i ', npm ci, 'npm add ', npm-cli.js install, npm-cli.js ci, 'npm-cli.js" install', 'npm-cli.js" ci',
+         'yarn add ', yarn install, 'yarn.js add ', yarn.js install, 'npx create-', /_npx/,
+         'docker%pull ', 'docker%run ', 'podman%pull ', 'podman%run ']}
+    - {name: browser, process: [chrome.exe, msedge.exe, firefox.exe, iexplore.exe, brave.exe, opera.exe]}
+
+  remote_exec:
+    - {name: PsExec and clones, process: [psexesvc.exe, paexec.exe, remcomsvc.exe, csexecsvc.exe], service_marker: [psexesvc, paexec, remcom, csexec]}
+    - {name: Impacket smbexec / atexec / wmiexec, service_marker: ['%comspec%', 'cmd.exe /q /c'], task_marker: ['cmd.exe /c', 'cmd /c']}
+    - {name: WMI, parent: [wmiprvse.exe]}
+    - {name: WinRM / PowerShell remoting, parent: [wsmprovhost.exe]}
+    - {name: winrs, parent: [winrshost.exe]}
+
+  services:
+    - {name: FTP, ports: [20, 21]}
+    - {name: SSH, ports: [22]}
+    - {name: Telnet, ports: [23]}
+    - {name: SMTP, ports: [25, 465, 587]}
+    - {name: DNS, ports: [53]}
+    - {name: DHCP, ports: [67, 68]}
+    - {name: TFTP, ports: [69]}
+    - {name: HTTP, ports: [80, 8000, 8080]}
+    - {name: Kerberos, ports: [88, 464], crown: domain_controller}
+    - {name: POP3, ports: [110, 995]}
+    - {name: RPC portmapper, ports: [111]}
+    - {name: NTP, ports: [123]}
+    - {name: MS-RPC endpoint mapper, ports: [135]}
+    - {name: NetBIOS, ports: [137, 138, 139]}
+    - {name: IMAP, ports: [143, 993]}
+    - {name: SNMP, ports: [161, 162]}
+    - {name: LDAP, ports: [389, 636], crown: domain_controller}
+    - {name: HTTPS, ports: [443, 8443]}
+    - {name: SMB, ports: [445]}
+    - {name: IKE / IPsec, ports: [500, 4500]}
+    - {name: Syslog, ports: [514]}
+    - {name: 'Printing (LPD, IPP, JetDirect)', ports: [515, 631, 9100]}
+    - {name: RPC over HTTP, ports: [593]}
+    - {name: rsync, ports: [873]}
+    - {name: VMware ESXi / vCenter, ports: [902, 5480], crown: hypervisor}
+    - {name: SOCKS proxy, ports: [1080]}
+    - {name: OpenVPN, ports: [1194]}
+    - {name: Microsoft SQL Server, ports: [1433, 1434], crown: database}
+    - {name: Oracle, ports: [1521], crown: database}
+    - {name: PPTP, ports: [1723]}
+    - {name: NFS, ports: [2049]}
+    - {name: Docker API, ports: [2375, 2376]}
+    - {name: Global Catalog, ports: [3268, 3269], crown: domain_controller}
+    - {name: MySQL, ports: [3306], crown: database}
+    - {name: RDP, ports: [3389]}
+    - {name: PostgreSQL, ports: [5432], crown: database}
+    - {name: SIP, ports: [5060]}
+    - {name: VNC, ports: [5900]}
+    - {name: WinRM, ports: [5985, 5986]}
+    - {name: Veeam Backup, ports: [6160, 6162, 9392, 9401], crown: backup}
+    - {name: Redis, ports: [6379], crown: database}
+    - {name: Kubernetes API, ports: [6443]}
+    - {name: Proxmox VE, ports: [8006], crown: hypervisor}
+    - {name: Bacula, ports: [9101, 9102, 9103], crown: backup}
+    - {name: Elasticsearch / OpenSearch, ports: [9200, 9300], crown: database}
+    - {name: AD Web Services, ports: [9389], crown: domain_controller}
+    - {name: NDMP, ports: [10000], crown: backup}
+    - {name: kubelet, ports: [10250]}
+    - {name: memcached, ports: [11211]}
+    - {name: MongoDB, ports: [27017], crown: database}
+
+  web_services:
+    - {name: HTTP, ports: [80, 8080]}
+    - {name: HTTPS, ports: [443, 8443]}
+
+  web_workers:
+    - {name: IIS, process: [w3wp.exe]}
+    - {name: Apache httpd, process: [httpd, httpd.exe, apache2]}
+    - {name: nginx, process: [nginx, nginx.exe]}
+    - {name: Tomcat / Java application server, process: [tomcat.exe, tomcat8.exe, tomcat9.exe, tomcat10.exe, tomcat11.exe, java, java.exe]}
+    - {name: PHP, process: [php-fpm, php-fpm7.0, php-fpm7.1, php-fpm7.2, php-fpm7.3, php-fpm7.4, php-fpm8.0, php-fpm8.1, php-fpm8.2, php-fpm8.3, php-fpm8.4, php-fpm8.5, php-fpm7, php-fpm80, php-fpm81, php-fpm82, php-fpm83, php-fpm84, php-fpm85, php-cgi, php-cgi.exe, php-cgi7.0, php-cgi7.1, php-cgi7.2, php-cgi7.3, php-cgi7.4, php-cgi8.0, php-cgi8.1, php-cgi8.2, php-cgi8.3, php-cgi8.4, php-cgi8.5, php.exe]}
+    - {name: Node.js, process: [node, node.exe]}
+    - {name: Python application server, process: [gunicorn, uwsgi]}
+  db_workers:
+    - {name: Microsoft SQL Server, process: [sqlservr.exe, sqlservr], marker: [xp_cmdshell, sp_configure, sp_oacreate, sp_addextendedproc, ole automation procedures, clr enabled], helpers: [sqlservr, conhost.exe, sqldumper.exe, sqlceip.exe, fdlauncher.exe, xpadsi.exe]}
+    - {name: PostgreSQL, process: [postgres, postgres.exe, postmaster], marker: ['copy%from program', lo_export, pg_read_server_files], helpers: [postgres, postgres.exe, postmaster, pg_ctl.exe]}
+    - {name: MySQL / MariaDB, process: [mysqld, mysqld.exe, mariadbd, mariadbd.exe], marker: [sys_exec, sys_eval, into outfile, into dumpfile, lib_mysqludf]}
+    - {name: Oracle, process: [oracle, oracle.exe, tnslsnr, extproc, extproc.exe], marker: [dbms_scheduler, dbms_java], helpers: [oracle, oracle.exe, extproc, extproc.exe]}
+    - {name: MongoDB, process: [mongod, mongod.exe]}
+    - {name: Redis, process: [redis-server, redis-server.exe], helpers: [redis-server, redis-server.exe]}
+
+  web_paths:
+    - {name: IIS web root, marker: ['inetpub%wwwroot']}
+    - {name: SharePoint, marker: ['web server extensions%template%layouts', 'web server extensions%isapi']}
+    - {name: Exchange, marker: ['frontend%httpproxy%owa', 'clientaccess%ecp', 'clientaccess%owa']}
+    - {name: Tomcat, marker: ['tomcat%webapps', 'tomcat%work%catalina']}
+    - {name: Apache / nginx document root, marker: [/var/www/, /usr/share/nginx/html, /srv/www/, htdocs]}
+    - {name: Jenkins, marker: ['jenkins%plugins']}
+  web_scripts:
+    - {name: ASP.NET, marker: [.aspx, .asmx, .ashx, .asp]}
+    - {name: Java, marker: [.jsp, .jspx, .war]}
+    - {name: PHP, marker: [.php, .phtml, .phar]}
+    - {name: ColdFusion, marker: [.cfm]}
+  server_modules:
+    - {name: IIS module install, marker: ['appcmd%install%module', 'appcmd%add%module', new-webglobalmodule, new-webmanagedmodule]}
+    - {name: GAC install, marker: ['gacutil%/i', 'system.enterpriseservices.internal.publish']}
+    - {name: Tomcat valve or filter, marker: ['server.xml', 'catalina%valve']}
+
+  web_injection:
+    - {name: SQL injection, marker: ['union%select', 'or%1=1', 'sleep(', 'benchmark(', 'waitfor%delay', information_schema, xp_cmdshell]}
+    - {name: path traversal and file read, marker: ['../', '..\%2f', '..\%252f', '\%2e\%2e', '.\%2e/', '\%2e./', '\%252e', /etc/passwd, win.ini, /proc/self/environ]}
+    - {name: cross-site scripting, marker: ['<script', '\%3cscript', 'onerror=', 'javascript:']}
+    - {name: command injection, marker: [';wget ', ';curl ', '|wget', /bin/sh, /bin/bash, cmd.exe, powershell, '$(']}
+    - {name: expression and template injection, marker: ['${jndi:', '\%24\%7bjndi', 'class.module.classloader']}
+    - {name: deserialisation and known exploit paths, marker: [__viewstate, toolpane.aspx, ysoserial, /autodiscover/autodiscover.json, '/ecp/%.js', /owa/auth/x.js, /actuator/, /cgi-bin/, /.git/, /.env]}
+  web_scanners:
+    - {name: sqlmap, marker: [sqlmap]}
+    - {name: Nikto, marker: [nikto]}
+    - {name: Nuclei, marker: [nuclei]}
+    - {name: Acunetix, marker: [acunetix]}
+    - {name: Burp / OWASP ZAP, marker: [burp, zaproxy]}
+    - {name: content discovery, marker: [gobuster, dirbuster, feroxbuster, ffuf, wfuzz]}
+    - {name: WPScan, marker: [wpscan]}
+    - {name: zgrab / masscan, marker: [zgrab, masscan]}
+    - {name: scripted client, marker: [python-requests, go-http-client, libwww-perl, python-urllib]}
+
+  app_secrets:
+    - {name: ASP.NET / IIS configuration, marker: [web.config, applicationhost.config, machinekey, 'aspnet_regiis%-p']}
+    - {name: application settings, marker: [appsettings.json, wp-config.php, connectionstrings, application.properties, database.yml, '.env ']}
+  credential_stores:
+    - {name: browser password and cookie stores, marker: ['login data', 'cookies.sqlite', logins.json, key4.db, 'local state']}
+    - {name: password managers, marker: [.kdbx, keepass]}
+    - {name: Windows Credential Manager and DPAPI, marker: ['vaultcmd', 'cmdkey /list', 'dpapi::', 'microsoft_protect', 'microsoft__protect', 'microsoft_credentials', 'microsoft__credentials']}
+    - {name: macOS keychain, marker: [dump-keychain, find-generic-password, find-internet-password]}
+    - {name: certificates and keys, marker: [.pfx, '.p12', 'certutil%-exportpfx', 'export-pfxcertificate']}
+    - {name: cloud and cluster credentials, marker: ['.aws%credentials', '.kube%config', '.azure%accesstokens', 'gcloud%credentials']}
+  cloud_metadata:
+    - {name: AWS instance metadata, marker: [/latest/meta-data, /latest/api/token, instance-data.ec2.internal]}
+    - {name: GCP metadata server, marker: [metadata.google.internal, /computemetadata/]}
+    - {name: Azure instance metadata, marker: [/metadata/instance, /metadata/identity/oauth2]}
+    - {name: OCI instance metadata, marker: [/opc/v1/instance, /opc/v2/instance]}
+  service_accounts:
+    - {name: IIS application pool, marker: [iis apppool]}
+    - {name: Windows service identities, marker: [nt service, network service, local service]}
+    - {name: Linux web and database users, marker: [www-data, apache, nginx, tomcat, mssql, postgres, mysql]}
+  privesc_tools:
+    - {name: Potato family, marker: [juicypotato, roguepotato, godpotato, sweetpotato, printspoofer, efspotato, badpotato], flags: ['-cmd %cmd', '-cmd %powershell', ' -i -c cmd', ' -i -c powershell']}
+    - {name: token tooling, marker: [invoke-tokenmanipulation, incognito, tokenvator, getsystem]}
+    - {name: Windows escalation survey, marker: [winpeas, powerup, sharpup, seatbelt, 'whoami%/priv']}
+    - {name: Linux escalation, marker: [linpeas, 'chmod u+s', 'chmod 4755', 'find / -perm', 'sudo -l', pkexec, 'nsenter ']}
+  staging_tools:
+    - {name: archivers, process: [7z.exe, 7za.exe, 7zr.exe, rar.exe, winrar.exe, makecab.exe], marker: [compress-archive, '7z a ', '7za a ', 'rar a ', 'tar -c', 'tar c', 'zip -r']}
+    - {name: database export, process: [bcp.exe, mysqldump, pg_dump, pg_dumpall, mongodump], marker: [backup database, into outfile, mysqldump, pg_dump, mongodump, expdp]}
+    - {name: bulk copy and sync, process: [rclone.exe, rclone, megacmd.exe], marker: [rclone, mega-put, 'robocopy%users%public%/mir']}
+
+  privileged_groups:
+    - {name: Active Directory, marker: [domain admins, enterprise admins, schema admins, administrators, account operators, backup operators, server operators, dnsadmins, group policy creator owners, ban giám đốc, it admins, quản trị hệ thống]}
+    - {name: Entra ID / Microsoft 365, marker: [global administrator, company administrator, privileged role administrator, exchange administrator, security administrator, application administrator]}
+    - {name: Okta, marker: [super_admin, org_admin, app_admin, super administrator]}
+    - {name: Google Workspace, marker: [_seed_admin_role, super admin]}
+    - {name: Linux, marker: [sudo, wheel]}
+
+  oauth_scopes:
+    - {name: Microsoft Graph and Exchange, marker: [mail.read, mail.readwrite, mail.send, ews.accessasuser, full_access_as_app, files.read.all, files.readwrite.all, sites.read.all, directory.read.all, directory.readwrite.all, user.readwrite.all, application.readwrite.all, approleassignment.readwrite]}
+    - {name: Google Workspace, marker: [mail.google.com, gmail.readonly, gmail.modify, drive.readonly, admin.directory]}
+    - {name: offline access, marker: [offline_access]}
+
+  mail_clients:
+    - {name: Outlook, process: [outlook.exe, olk.exe], marker: ['content.outlook', 'olk%attachments']}
+    - {name: Thunderbird, process: [thunderbird.exe, thunderbird]}
+    - {name: Windows Mail, process: [hxoutlook.exe, hxtsr.exe]}
+
+  machine_sessions:
+    - {name: SYSTEM, session: ['0x3e7']}
+    - {name: NETWORK SERVICE, session: ['0x3e4']}
+    - {name: LOCAL SERVICE, session: ['0x3e5']}
+    - {name: no subject, session: ['0x0']}
+    - {name: auditd unset session, session: ['4294967295']}
+
+  common_destinations:
+    - {name: Microsoft, domain: [microsoft.com, windows.com, windowsupdate.com, office.com, office365.com, microsoftonline.com, live.com, msftncsi.com, msftconnecttest.com, azureedge.net]}
+    - {name: Google, domain: [google.com, googleapis.com, gstatic.com]}
+    - {name: Apple, domain: [apple.com, icloud.com]}
+    - {name: CDNs and certificate authorities, domain: [akamaiedge.net, akamai.net, cloudfront.net, cloudflare.com, digicert.com, letsencrypt.org]}
+
+  paths:
+    - {name: temp, marker: [/temp/, /tmp/, /var/tmp/, /dev/shm/]}
+    - {name: user-writable, marker: [/users/, /home/, /downloads/, /desktop/, /appdata/, /programdata/]}
+    - {name: system, marker: [/windows/system32/, /windows/syswow64/, /usr/bin/, /usr/sbin/, /bin/, /sbin/, /usr/lib/]}
+    - {name: installed program, marker: [/program files, /opt/, /usr/local/]}
+
+  cicd_runners:
+    - {name: GitLab Runner, process: [gitlab-runner, gitlab-runner.exe], marker: [gitlab-runner], service_marker: [gitlab-runner]}
+    - {name: GitHub Actions Runner, process: [runner.listener, runner.listener.exe, runner.worker, runner.worker.exe], marker: [actions-runner, runner.listener, runner.worker], service_marker: [actions.runner]}
+    - {name: Jenkins Agent, process: [jenkins, jenkins.exe], marker: [jenkins-agent, remoting.jar, agent.jar], service_marker: [jenkins]}
+    - {name: Buildkite Agent, process: [buildkite-agent, buildkite-agent.exe], marker: [buildkite-agent], service_marker: [buildkite-agent]}
+    - {name: Argo and Tekton Runner, process: [argoexec, tekton-controller], marker: [argoexec, tekton-pipelines]}

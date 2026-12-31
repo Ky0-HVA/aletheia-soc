@@ -1,0 +1,63 @@
+title: Shadow Copies, Backups or Boot Recovery Destroyed
+id: 1a3bd4d7-394f-4356-be7d-ae44780b41a0
+status: test
+description: |
+  Volume shadow copies deleted or shrunk, the backup catalog deleted, or boot recovery disabled —
+  the step ransomware runs in the seconds before it encrypts, so the victim cannot roll back. These
+  commands are almost never legitimate on a production host. The realtime counterpart of the
+  `ransomware_anti_recovery` hunt.
+author: Aletheia SOC
+date: 2026-10-04
+tags:
+  - attack.impact
+  - attack.t1490
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_vss_delete:
+    CommandLine|contains|all:
+      - 'vssadmin'
+      - 'delete'
+      - 'shadows'
+  selection_vss_renamed:
+    OriginalFileName: 'vssadmin.exe'
+    CommandLine|contains|all:
+      - 'delete'
+      - 'shadows'
+  selection_vss_object:
+    CommandLine|contains: 'win32_shadowcopy'
+    CommandLine|re|i:
+      - '\b(remove-(cim|wmi)(instance|object)|rcim|rwmi)\b|\binvoke-(cim|wmi)method\b.*\bdelete\b'
+      - '(win32_shadowcopy[^;|]*|\$\w+(\.psbase|\[\d+\])?)\.delete(instance)?\(|(%|\bforeach(-object)?)\s+(-membername\s+)?["'']?delete\b'
+  selection_vss_resize:
+    CommandLine|contains|all:
+      - 'vssadmin'
+      - 'resize'
+      - 'shadowstorage'
+  selection_wmic:
+    CommandLine|contains|all:
+      - 'wmic'
+      - 'shadowcopy'
+      - 'delete'
+  selection_bcdedit_recovery:
+    CommandLine|contains: 'bcdedit'
+    CommandLine|re|i: 'recoveryenabled.{0,5}no'
+  selection_bcdedit_failures:
+    CommandLine|contains|all:
+      - 'bcdedit'
+      - 'bootstatuspolicy'
+      - 'ignoreallfailures'
+  wbadmin_delete:
+    CommandLine|contains|all:
+      - 'wbadmin'
+      - 'delete'
+  wbadmin_target:
+    CommandLine|contains:
+      - 'catalog'
+      - 'backup'
+      - 'systemstatebackup'
+  condition: 1 of selection_* or (wbadmin_delete and wbadmin_target)
+falsepositives:
+  - Backup software rotating its own shadow storage (rare; confirm with the backup owner)
+level: critical

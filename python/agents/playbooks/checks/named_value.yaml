@@ -1,0 +1,44 @@
+domain: named_value
+backward: true
+lookback_days: 14
+rare_hosts: 3
+
+checks:
+  - id: named_value.other_lines
+    question: Which lines of the tenant's other machines carry a value this alert names, inside the case's window?
+    applies_to: [value]
+    role: any
+    needs: []
+    sql: |
+      SELECT arrayJoin(arrayIntersect(extractAll(lower(ifNull(raw, '')), '[0-9a-z_-]+'), splitByChar(',', {named}))) AS value,
+             time, event_id, class_uid, rule_id, rule_description, hostname, user_name, user_key, src_ip, dst_ip,
+             device_vendor, device_product, device_name, raw
+      FROM {events}
+      WHERE {value}
+        AND {span}
+      LIMIT {each} BY value
+    reads:
+      - {fact: lines, take: rows}
+    supports: "Another system's record of the same transaction, change, token or file: who asked for it, from where, on whose approval."
+    refutes: "No other machine's line carries the value. A system that is not collected, or that writes the value in another form, cannot show it."
+    scope_exempt: true
+
+  - id: named_value.earlier_lines
+    question: Did any line carry these values before the case's window?
+    applies_to: [value]
+    role: any
+    needs: []
+    sql: |
+      SELECT arrayJoin(arrayIntersect(extractAll(lower(ifNull(raw, '')), '[0-9a-z_-]+'), splitByChar(',', {named}))) AS value,
+             time, event_id, class_uid, rule_id, hostname, user_name, user_key, src_ip, device_vendor, device_product,
+             device_name, raw
+      FROM {events}
+      WHERE {value}
+        AND {span}
+      ORDER BY time DESC
+      LIMIT 1 BY value
+    reads:
+      - {fact: lines, take: rows}
+    supports: "The value was there before the case: a standing name, a shared key or an old ticket, not this event's own."
+    refutes: "No line in those days carries it: the value is as new as the case."
+    scope_exempt: true

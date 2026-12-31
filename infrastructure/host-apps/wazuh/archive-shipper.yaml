@@ -1,0 +1,78 @@
+# Ships what a Wazuh manager writes to the Aletheia intake. Runs on the manager's host, with Vector 0.58.0 at
+# /usr/bin/vector, as aletheia-wazuh-archive-shipper.service. Lines go out as Wazuh wrote them; the platform parses them.
+#
+# /etc/aletheia/wazuh-shipper.env (root, mode 0600) holds the three values this file reads:
+#   ALETHEIA_INTAKE_URL=https://<a name in INTAKE_TLS_NAMES>:30443/ingest
+#   ALETHEIA_WAZUH_TOKEN=<the token make tenant-credential-issue printed; it decides the tenant>
+#   WAZUH_JSON=<one file>
+#     /var/ossec/logs/archives/archives.json   every event the agents collect, which the platform's detections need;
+#                                              set <logall_json>yes</logall_json> under <global> in ossec.conf
+#     /var/ossec/logs/alerts/alerts.json       only what Wazuh's own rules raised: Wazuh as the EDR, less volume, and
+#                                              hunts and Sigma rules see nothing Wazuh did not alert on
+#
+# Install, from this directory:
+#   sudo install -D -m 0644 archive-shipper.yaml /etc/aletheia/wazuh/archive-shipper.yaml
+#   sudo install -m 0644 aletheia-wazuh-archive-shipper.service /etc/systemd/system/
+#   sudo install -m 0644 ca.crt /etc/aletheia/ca.crt        # on the platform's host: make -s intake-ca-cert > ca.crt
+#   sudo systemctl daemon-reload && sudo systemctl enable --now aletheia-wazuh-archive-shipper
+data_dir: /var/lib/aletheia-wazuh-shipper
+
+sources:
+  wazuh:
+    type: file
+    include: ["${WAZUH_JSON}"]
+    # The first start reads the file from its beginning; later starts continue at the checkpoint in data_dir.
+    read_from: beginning
+    fingerprint:
+      strategy: device_and_inode
+    max_line_bytes: 1048576
+
+transforms:
+  # One line the intake cannot take has it refuse the whole batch, each time it is sent: one that is not JSON goes as text
+  # inside JSON, and what lies under 24 levels (its link carries some 30) as the text it is.
+  json_lines:
+    type: remap
+    inputs: [wazuh]
+    source: |-
+      line = string(.message) ?? ""
+      whole, err = parse_json(line)
+      flat, err_flat = parse_json(line, max_depth: 24)
+      if err != null || err_flat != null {
+        .message = encode_json({"raw_line": line})
+      } else if flat != whole {
+        .message = encode_json(flat)
+      }
+
+sinks:
+  aletheia:
+    type: http
+    inputs: [json_lines]
+    uri: "${ALETHEIA_INTAKE_URL}"
+    method: post
+    encoding:
+      codec: text
+    framing:
+      method: newline_delimited
+    auth:
+      strategy: bearer
+      token: "${ALETHEIA_WAZUH_TOKEN}"
+    tls:
+      ca_file: /etc/aletheia/ca.crt
+      verify_certificate: true
+      verify_hostname: true
+    request:
+      timeout_secs: 180
+      headers:
+        X-Aletheia-Vendor: wazuh
+    # The intake answers 400 when the platform did not take the batch in time; Vector drops a 400 unless told to retry.
+    retry_strategy:
+      type: all
+    batch:
+      max_events: 500
+      timeout_secs: 5
+    # The intake unreachable: up to 384 MB waits on disk (Vector keeps 128 of max_size free), then reading pauses.
+    # Nothing is dropped here.
+    buffer:
+      type: disk
+      max_size: 536870912
+      when_full: block

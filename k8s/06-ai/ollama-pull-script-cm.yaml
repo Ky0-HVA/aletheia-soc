@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: ollama-pull-script, namespace: aletheia }
+data:
+  pull-model.sh: |
+    set -e
+    /bin/ollama serve &
+    PID=$!
+    ready=""
+    for i in $(seq 1 60); do
+      if ollama list >/dev/null 2>&1; then ready=1; break; fi
+      sleep 2
+    done
+    if [ -z "$ready" ]; then
+      echo "[ERR] ollama did not answer on :11434 within 120s — cannot check the store against a dead server"
+      kill $PID 2>/dev/null || true
+      exit 1
+    fi
+    echo "[pull-model] server ready after $((i * 2))s"
+    missing=""
+    for m in "${OLLAMA_MODEL:-}" "${EMBED_MODEL:-}" "${TRIAGE_MODEL:-}"; do
+      [ -n "$m" ] || continue
+      if ollama list 2>/dev/null | grep -q "$m"; then
+        echo "[pull-model] $m present in the store"
+      else
+        missing="$missing $m"
+      fi
+    done
+    if [ -n "$missing" ]; then
+      echo "[ERR] model(s) NOT in the store:$missing"
+      echo "      This pod has no download path. The store is a hostPath every lane shares: $OLLAMA_MODELS"
+      echo "      Fill it on the host, then restart the lane:  make ollama-pull"
+      kill $PID 2>/dev/null || true
+      exit 1
+    fi
+    kill $PID 2>/dev/null || true
+    wait $PID 2>/dev/null || true

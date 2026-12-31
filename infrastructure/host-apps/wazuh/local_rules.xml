@@ -1,0 +1,23 @@
+
+<group name="falco,">
+
+  <rule id="100300" level="0">
+    <decoded_as>json</decoded_as>
+    <field name="output" type="pcre2">.+</field>
+    <field name="priority" type="pcre2">.+</field>
+    <description>Falco event (base, not alerted)</description>
+  </rule>
+
+  <rule id="100301" level="7">
+    <if_sid>100300</if_sid>
+    <field name="priority" type="pcre2">^(Emergency|Alert|Critical|Error)$</field>
+    <description>Falco: $(rule)</description>
+  </rule>
+
+  <rule id="100302" level="4">
+    <if_sid>100300</if_sid>
+    <field name="priority" type="pcre2">^(Warning|Notice)$</field>
+    <description>Falco: $(rule)</description>
+  </rule>
+
+</group>

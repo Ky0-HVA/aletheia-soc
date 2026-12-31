@@ -1,0 +1,137 @@
+apiVersion: v1
+kind: Service
+metadata: { name: knowledge-postgres, namespace: aletheia }
+spec:
+  selector: { app: knowledge-postgres }
+  ports: [ { name: pg, port: 5432, targetPort: 5432 } ]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: knowledge-postgres
+  namespace: aletheia
+  labels: { app: knowledge-postgres }
+spec:
+  serviceName: knowledge-postgres
+  replicas: 1
+  selector: { matchLabels: { app: knowledge-postgres } }
+  template:
+    metadata:
+      labels: { app: knowledge-postgres }
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:17.12-alpine
+        env:
+        - { name: POSTGRES_USER,     valueFrom: { secretKeyRef: { name: knowledge-pg-credentials, key: username } } }
+        - { name: PGUSER,            valueFrom: { secretKeyRef: { name: knowledge-pg-credentials, key: username } } }
+        - { name: POSTGRES_PASSWORD, valueFrom: { secretKeyRef: { name: knowledge-pg-credentials, key: password } } }
+        - { name: POSTGRES_DB,       value: knowledge }
+        - { name: PGDATA,            value: /var/lib/postgresql/data/pgdata }
+        ports: [ { containerPort: 5432, name: pg } ]
+        volumeMounts:
+        - { name: pgdata, mountPath: /var/lib/postgresql/data }
+        readinessProbe:
+          exec: { command: ["pg_isready","-q","-d","knowledge"] }
+          initialDelaySeconds: 10
+        resources:
+          requests: { memory: 128Mi, cpu: 100m }
+          limits:   { memory: 512Mi, cpu: 500m }
+  volumeClaimTemplates:
+  - metadata: { name: pgdata }
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: local-path
+      resources: { requests: { storage: 5Gi } }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: knowledge-migrate
+  namespace: aletheia
+  labels: { app: knowledge-migrate }
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: { app: knowledge-migrate }
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser:    1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+      - name: migrate
+        image: aletheia-soc/python-tools:v0.1.0
+        imagePullPolicy: IfNotPresent
+        command:
+        - sh
+        - -c
+        - >-
+          python -c 'import importlib.util as u, os, sys; m = [n for n in ("tenant_registry",) if u.find_spec(n) is None];
+          b = open("/app/CODE_SHA").read().strip() if os.path.isfile("/app/CODE_SHA") else "unstamped";
+          m and sys.exit("✗ image aletheia-soc/python-tools:v0.1.0 (build " + b + ") has no " + " and no ".join(m) + ": it is older than this build, and no migration ran. Run: make build-agents load-images, then make kb-migrate")'
+          && python -m _common.knowledge migrate && python -m tenant_registry.store migrate
+        env:
+        - { name: KNOWLEDGE_PG_ADMIN_USER,     valueFrom: { secretKeyRef: { name: knowledge-pg-credentials, key: username } } }
+        - { name: KNOWLEDGE_PG_ADMIN_PASSWORD, valueFrom: { secretKeyRef: { name: knowledge-pg-credentials, key: password } } }
+        - { name: KNOWLEDGE_PG_PASSWORD,       valueFrom: { secretKeyRef: { name: knowledge-pg-credentials, key: app-password } } }
+        - { name: TENANT_REGISTRY_PG_PASSWORD, valueFrom: { secretKeyRef: { name: tenant-registry-credentials, key: pg-password } } }
+        resources:
+          requests: { memory: 64Mi, cpu: 50m }
+          limits:   { memory: 256Mi, cpu: 200m }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: knowledge-postgres-allowlist
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: knowledge-postgres } }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector: { matchLabels: { app: feedback-collector } }
+    - podSelector: { matchLabels: { app: knowledge-migrate } }
+    - podSelector: { matchLabels: { app: backup, component: postgres-knowledge } }
+    - podSelector: { matchLabels: { app: tenant-registry-publisher } }
+    ports: [{ protocol: TCP, port: 5432 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: feedback-collector-knowledge-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: feedback-collector } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: knowledge-postgres } } }]
+    ports: [{ protocol: TCP, port: 5432 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: knowledge-migrate-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: knowledge-migrate } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: knowledge-postgres } } }]
+    ports: [{ protocol: TCP, port: 5432 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backup-knowledge-pg-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: backup, component: postgres-knowledge } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: knowledge-postgres } } }]
+    ports: [{ protocol: TCP, port: 5432 }]

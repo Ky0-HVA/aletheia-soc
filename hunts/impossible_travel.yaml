@@ -1,0 +1,71 @@
+name: impossible_travel
+title: "Impossible travel — one person signed in from two countries within four hours"
+hypothesis: |
+  One person signs in successfully from one country, and within four hours from another. Countries are compared, not
+  addresses or networks: a person who leaves the office network for a phone's, or whose provider hands out another
+  address, stays in one country and is silent.
+
+  The country is the one the event carries (`geo.country`), as the gateway wrote it. Today the VPN parser alone fills
+  it, from the concentrator's own log. Every other source of sign-ins (SSH, Windows, Okta, Entra, Google, AWS) leaves it
+  empty: those sign-ins are BLIND here, not clean. So is a sign-in whose concentrator does not write a country, and a person who
+  used the VPN once and another service once. Two spellings of one country (`SG`, `Singapore`) read as two.
+
+  Severity 4 when less than an hour lies between the two, as no flight fits in that; 3 up to four hours. Who does this by
+  right: a person on a commercial VPN or a roaming SIM card, which leave the network in another country, a commuter across a
+  land border, and an account shared by a team.
+mitre_tactics:    ["TA0001"]
+mitre_techniques: ["T1078"]
+playbook:         identity
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    argMax(user_name, time)                    AS actor,
+    user_key,
+    min(user_key_basis)                        AS user_key_basis,
+    -- The latest change of country: where the person came from, and where they arrived.
+    argMaxIf(ip_before, time, arrived)         AS ip_a,
+    argMaxIf(src_ip, time, arrived)            AS ip_b,
+    ip_b                                       AS client_ip,
+    argMaxIf(country_before, time, arrived)    AS country_a,
+    argMaxIf(country, time, arrived)           AS country_b,
+    minIf(dateDiff('minute', time_before, time), arrived) AS minutes_between,
+    groupUniqArray(country)                    AS countries,
+    uniqExact(country)                         AS distinct_countries,
+    {{ provenance }},
+    min(time)                                  AS first_seen,
+    max(time)                                  AS last_seen
+  FROM (
+    SELECT
+      *,
+      country_before != country AND time <= time_before + INTERVAL 4 HOUR AS arrived,
+      country_after != country AND time_after <= time + INTERVAL 4 HOUR   AS left_soon
+    FROM (
+      SELECT
+        user_name, user_key, user_key_basis, ifNull(user_key, user_name) AS person, src_ip, time, raw, event_id,
+        JSONExtractString(raw, 'geo', 'country') AS country,
+        -- The person's sign-in before and after this one; at either end of the window, itself.
+        lagInFrame(country, 1, country) OVER signins  AS country_before,
+        lagInFrame(src_ip, 1, src_ip) OVER signins    AS ip_before,
+        lagInFrame(time, 1, time) OVER signins        AS time_before,
+        leadInFrame(country, 1, country) OVER signins AS country_after,
+        leadInFrame(time, 1, time) OVER signins       AS time_after
+      FROM soc.events_all
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND {{ window }}
+        -- a successful sign-in from ANY source: the gateway names every one auth-success-<src>
+        AND rule_id LIKE 'auth-success%'
+        AND coalesce(user_name, '') != ''
+        AND coalesce(src_ip, '') != ''
+        AND country != ''
+      WINDOW signins AS (PARTITION BY person ORDER BY time, event_id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+    )
+  )
+  WHERE arrived OR left_soon
+  GROUP BY user_key, person
+  HAVING distinct_countries >= 2
+severity_expr: "4 if minutes_between < 60 else 3"
+iris:
+  case_title: "Impossible travel — {{ actor }}, {{ country_a }} then {{ country_b }} ({{ ip_a }} / {{ ip_b }}, {{ tenant_id }})"
+  classification: "Initial access"

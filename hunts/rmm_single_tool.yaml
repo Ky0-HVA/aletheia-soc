@@ -1,0 +1,111 @@
+name: rmm_single_tool
+title: "A remote-management tool ran on this host for the first time"
+hypothesis: |
+  A remote monitoring & management tool (AnyDesk, TeamViewer, ScreenConnect, RustDesk…) was
+  launched on a host that has a history here and has never launched that tool in it. One such tool
+  is legitimate software, which is why `rmm_multiple_tools` waits for a second; an intruder who
+  brings exactly one (the help-desk call that ends in "install this so I can fix it", T1219) stays
+  under it. What that hunt cannot see is that the tool is NEW on this machine, and the host's own
+  past says so without a per-tenant allow-list.
+
+  First-seen against the HOST's own history: 90 days before the hunt's window, one pass over the
+  process launches. The host must have launches in that history, so a machine in its first days of
+  reporting (whose whole inventory is new) raises nothing. The tool is named from the PE's
+  OriginalFileName before the image name, so a renamed binary still counts as the tool it is.
+
+  Severity 4 when the image ran from outside where it is installed (a vendor directory under
+  Program Files, or directly in Windows\System32, where Quick Assist ships), or when no host of the
+  tenant launched this tool in the 90 days (it is not the tenant's own tool); 3 when the tenant's
+  standing tool reaches a host that never ran it. Both findings can stand beside
+  `rmm_multiple_tools` on a host that got two tools at once.
+
+  Live only: a retro (backfill) sweep finds nothing. Its window is read by ingest time while the
+  90-day history is read by event time back from now(), so a backfilled launch sits in both and its
+  own history hides it, the blind spot `anomalous_parent_child` has too.
+
+  Process creation: Sysmon Event ID 1, "extended information about a newly created process" with
+  the full command line (learn.microsoft.com/sysinternals/downloads/sysmon), or the EDR's launch
+  record; read from the gateway's columns (`process_name`, `process_path`, `original_file_name`).
+  Not read: the vendor relay names a tool resolves, and TeamViewer's own connection log.
+
+  The tool list is the one `rmm_multiple_tools` matches, kept the same alternation: a tool added to
+  either hunt is added to both, and to `remote_tools` in the playbook lists
+  (python/agents/playbooks/checks/lists.yaml), which the endpoint checks read. It carries the tools
+  of the help-desk call: Quick Assist (quickassist.exe, part of Windows, so its first launch on a
+  host is the finding), NetSupport (client32.exe), SimpleHelp ("Remote Access.exe"), BeyondTrust
+  Remote Support (bomgar-*.exe) and Chrome Remote Desktop (remoting_host.exe).
+
+  A tenant that rolls a NEW remote-management tool out to its estate gets a severity-4 finding on
+  every host until the tool is declared in its known environment: no host has run it before, so it
+  is nobody's standing tool for 90 days.
+mitre_tactics:    ["TA0011"]
+mitre_techniques: ["T1219"]
+playbook:         endpoint
+schedule:         "20 */2 * * *"
+lookback_days:    2
+tenants:          ["all"]
+sql: |
+  -- ONE PASS, as `anomalous_parent_child` reads its baseline: history and live window are two
+  -- conditions on the same scan of the launches.
+  SELECT hostname, tool, actor, user_key, user_key_basis, images, outside_install_dirs,
+         tenant_base_launches, launches, sim_run_id, sim_scenario, event_ids, first_seen, last_seen
+  FROM (
+    SELECT
+      hostname,
+      tool,
+      -- The account of the newest row that names a person, and that person: one row's three values.
+      argMax(user_name, (keyed, time))                           AS actor,
+      argMax(user_key, (keyed, time))                            AS user_key,
+      argMax(user_key_basis, (keyed, time))                      AS user_key_basis,
+      groupUniqArrayIf(image, in_win)                            AS images,
+      maxIf(off_path, in_win)                                    AS outside_install_dirs,
+      countIf(in_win)                                            AS launches,
+      -- Over the group's rows: a group that passes the filter below has none in the history.
+      {{ provenance }},
+      minIf(time, in_win)                                        AS first_seen,
+      maxIf(time, in_win)                                        AS last_seen,
+      countIf(in_base)                                           AS base_n,
+      -- The host's history across everything it launched (the group of no tool included): what
+      -- makes it a host with a past. The tool's history across the tenant's hosts: whose tool it is.
+      sum(countIf(in_base)) OVER (PARTITION BY hostname)         AS host_base_n,
+      sum(countIf(in_base)) OVER (PARTITION BY tool)             AS tenant_base_launches
+    FROM (
+      SELECT
+        hostname,
+        user_name,
+        user_key,
+        user_key_basis,
+        user_key IS NOT NULL AS keyed,
+        time,
+        raw,
+        event_id,
+        coalesce(nullIf(process_path, ''), process_name, '') AS image,
+        extract(lowerUTF8(concat(coalesce(original_file_name, ''), ' ', coalesce(process_name, ''))), '(anydesk|teamviewer|tvnserver|screenconnect|connectwise|atera|syncro|splashtop|sragent|rustdesk|ninjarmm|kaseya|agentmon|logmein|lmiignition|gotoassist|supremo|ultraviewer|aa_v3|remoteutilities|rutserv|pcvisit|zoho|zaservice|meshagent|action1|level\.exe|pulseway|tacticalrmm|dwagent|dwagsvc|aweray|radmin|quickassist|client32|simplehelp|remote access\.exe|bomgar|remoting_host)') AS tool,
+        -- A Windows image (drive letter, or the device path Falcon writes) neither under Program
+        -- Files nor a file directly in Windows System32.
+        ( match(lower(coalesce(process_path, '')), '^"?([a-z]:|\\\\device\\\\harddiskvolume[0-9]+)\\\\')
+          AND NOT match(lower(coalesce(process_path, '')), '^"?([a-z]:|\\\\device\\\\harddiskvolume[0-9]+)\\\\(program files( \\(x86\\))?\\\\|windows\\\\system32\\\\[^\\\\]+$)')
+        ) AS off_path,
+        ({{ window }}) AS in_win,
+        (time >= now() - INTERVAL 90 DAY
+         AND time <  now() - INTERVAL {{ lookback_days }} DAY) AS in_base
+      FROM soc.events_all
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND class_uid = 1007
+        -- Both sides in one scan. The tool filter is NOT here: a host has a past by anything it
+        -- launched, so narrowing the scan to the tools would erase what makes it established.
+        AND ((time >= now() - INTERVAL 90 DAY
+              AND time <  now() - INTERVAL {{ lookback_days }} DAY)
+             OR ({{ window }}))
+    )
+    WHERE hostname != ''
+    GROUP BY hostname, tool
+  )
+  WHERE tool != ''        -- a remote-management tool
+    AND launches > 0      -- launched inside the live window
+    AND base_n = 0        -- never launched on this host before
+    AND host_base_n > 0   -- by a host that has a history
+severity_expr: "4 if outside_install_dirs or tenant_base_launches == 0 else 3"
+iris:
+  case_title: "New remote-management tool — {{ tool }} on {{ hostname }} ({{ tenant_id }})"
+  classification: "Command & control — remote-access tooling"

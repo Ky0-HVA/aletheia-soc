@@ -1,0 +1,23 @@
+title: Service Installed (System 7045)
+id: 0a5e2e07-e40c-4a8f-936e-f3ec3dcc5ea8
+status: test
+description: |
+  The Service Control Manager recorded a new service. On its own this is routine software
+  installation, so it is priced low; next to other evidence on the same host it is the foothold
+  being made to survive a reboot. The event-log half of the `new_service_persistence` hunt.
+author: Aletheia SOC
+date: 2026-10-04
+tags:
+  - attack.persistence
+  - attack.privilege-escalation
+  - attack.t1543.003
+logsource:
+  product: windows
+  service: system
+detection:
+  selection:
+    EventID: 7045
+  condition: selection
+falsepositives:
+  - Every software installation that ships a service
+level: low

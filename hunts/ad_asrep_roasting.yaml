@@ -1,0 +1,95 @@
+name: ad_asrep_roasting
+title: "AS-REP Roasting — Kerberos TGT issued without pre-authentication using RC4"
+hypothesis: |
+  A domain user account configured with `DoesNotRequirePreAuth` requested a
+  Kerberos TGT (Security Event ID 4768) with `PreAuthType = 0` and weak RC4
+  encryption (`0x17`/`0x18`/`23`/`24`). Any network peer knowing the username
+  can capture the encrypted AS-REP blob and crack the account password offline
+  (`T1558.004`). Detected from `win_eid_4768` across both direct Windows
+  Security forwarding and Wazuh `eventchannel` nested fields.
+mitre_tactics:    ["TA0006"]
+mitre_techniques: ["T1558.004"]
+playbook:         identity
+schedule:         "*/20 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time)                          AS actor,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    argMax(src_ip, time)                             AS src_ip,
+    coalesce(nullIf(JSONExtractString(raw, 'PreAuthType'), ''),
+             JSONExtractString(raw, 'data', 'win', 'eventdata', 'preAuthType')) AS preauth_type,
+    coalesce(nullIf(JSONExtractString(raw, 'TicketEncryptionType'), ''),
+             JSONExtractString(raw, 'data', 'win', 'eventdata', 'ticketEncryptionType')) AS enc_type,
+    count()                                          AS tgt_requests,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id = 'win_eid_4768'
+    AND lower(coalesce(nullIf(JSONExtractString(raw, 'PreAuthType'), ''),
+                       JSONExtractString(raw, 'data', 'win', 'eventdata', 'preAuthType'))) IN
+          ('0', '0x0')
+    AND lower(coalesce(nullIf(JSONExtractString(raw, 'TicketEncryptionType'), ''),
+                       JSONExtractString(raw, 'data', 'win', 'eventdata', 'ticketEncryptionType'))) IN
+          ('0x17', '0x18', '23', '24')
+    AND lower(coalesce(nullIf(outcome, ''),
+                       nullIf(JSONExtractString(raw, 'Status'), ''),
+                       JSONExtractString(raw, 'data', 'win', 'eventdata', 'status'))) IN
+          ('success', '0x0', '0')
+    AND user_name NOT LIKE '%$'
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), preauth_type, enc_type
+  HAVING tgt_requests >= 1
+severity_expr: "4"
+iris:
+  case_title: "AS-REP Roasting TGT — {{ actor }} on {{ hostname }} ({{ tenant_id }})"
+  classification: "Credential access"
+fixtures:
+  positive:
+    why: "user with Kerberos pre-authentication disabled receives an RC4-encrypted TGT"
+    event:
+      rule_id: win_eid_4768
+      user_name: jdoe
+      hostname: win-dc01
+      src_ip: "192.0.2.10"
+      outcome: success
+      raw:
+        PreAuthType: "0"
+        TicketEncryptionType: "0x17"
+        Status: "0x0"
+  negative:
+    - why: "standard Kerberos TGT request with pre-authentication enabled (PreAuthType 2)"
+      event:
+        rule_id: win_eid_4768
+        user_name: jdoe
+        hostname: win-dc01
+        outcome: success
+        raw:
+          PreAuthType: "2"
+          TicketEncryptionType: "0x17"
+          Status: "0x0"
+    - why: "AES-256 encrypted TGT is not RC4 AS-REP Roasting material"
+      event:
+        rule_id: win_eid_4768
+        user_name: jdoe
+        hostname: win-dc01
+        outcome: success
+        raw:
+          PreAuthType: "0"
+          TicketEncryptionType: "0x12"
+          Status: "0x0"
+    - why: "failed TGT request (Status 0x6 / failure outcome) issued no AS-REP material"
+      event:
+        rule_id: win_eid_4768
+        user_name: jdoe
+        hostname: win-dc01
+        outcome: failure
+        raw:
+          PreAuthType: "0"
+          TicketEncryptionType: "0x17"
+          Status: "0x6"

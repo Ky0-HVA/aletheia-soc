@@ -1,0 +1,82 @@
+name: webshell_or_startup_file_write
+title: "Script written into a web root or the Startup folder"
+hypothesis: |
+  Two file-drop persistence shapes that share one signal. A script appearing
+  under a web root IS the webshell — the artefact the SERVICE_SPAWNS_SHELL
+  rule only sees once it executes. A file appearing in the Startup folder runs
+  at the next logon.
+
+  Catching the WRITE matters separately from catching the execution: a webshell
+  planted and not yet used produces no process event at all, so the only
+  evidence that the endpoint was compromised is the file appearing.
+mitre_tactics:    ["TA0003"]
+mitre_techniques: ["T1505.003", "T1547.001"]
+playbook:         public_service
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    3
+sql: |
+  SELECT
+    hostname,
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    file_path,
+    any(process_name) AS written_by,
+    count()   AS hits,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND file_path != ''
+    -- Written in CNF — (web-root AND script-ext) OR startup, distributed to
+    -- (web-root OR startup) AND (script-ext OR startup). Identical in ClickHouse, and the only
+    -- form the shared predicate model reads correctly: it splits on top-level AND and treats a
+    -- parenthesised group as OR, so the nested form let a .png in the web root and a .php in
+    -- Downloads both match.
+    AND ( positionCaseInsensitive(file_path, 'inetpub\\wwwroot') > 0
+       OR positionCaseInsensitive(file_path, 'web\\config\\template\\layouts') > 0
+       OR positionCaseInsensitive(file_path, 'microsoft shared\\web server extensions') > 0
+       OR positionCaseInsensitive(file_path, 'tomcat\\webapps') > 0
+       OR positionCaseInsensitive(file_path, '/var/www') > 0
+       OR positionCaseInsensitive(file_path, 'start menu\\programs\\startup') > 0 )
+    AND ( positionCaseInsensitive(file_path, '.aspx') > 0
+       OR positionCaseInsensitive(file_path, '.asmx') > 0
+       OR positionCaseInsensitive(file_path, '.ashx') > 0
+       OR positionCaseInsensitive(file_path, '.jsp') > 0
+       OR positionCaseInsensitive(file_path, '.php') > 0
+       OR positionCaseInsensitive(file_path, 'start menu\\programs\\startup') > 0 )
+  GROUP BY hostname, user_key, ifNull(user_key, user_name), file_path
+  HAVING hits >= 1
+severity_expr: "5"
+iris:
+  case_title: "Webshell/startup file write — {{ hostname }} ({{ tenant_id }})"
+  classification: "Persistence"
+fixtures:
+  positive:
+    why: "an .aspx dropped into the SharePoint layouts directory — the ToolShell artefact"
+    event:
+      rule_id: win_eid_11
+      file_path: 'C:\Program Files\Common Files\Microsoft Shared\Web Server Extensions\16\TEMPLATE\LAYOUTS\spinstall0.aspx'
+      process_name: w3wp.exe
+      hostname: web01
+  negative:
+    - why: "an ordinary content file in the web root — not a script"
+      event:
+        rule_id: win_eid_11
+        file_path: 'C:\inetpub\wwwroot\images\logo.png'
+        process_name: w3wp.exe
+        hostname: web01
+    - why: "a script, but nowhere a web server or the shell will run it"
+      event:
+        rule_id: win_eid_11
+        file_path: 'C:\Users\jane\Downloads\report.php'
+        process_name: chrome.exe
+        hostname: wks01
+    - why: "a process event with no file path"
+      event:
+        rule_id: win_eid_1
+        process_name: cmd.exe
+        hostname: web01

@@ -1,0 +1,108 @@
+clusterDomain: cluster.local
+
+image:
+  repository: docker.redpanda.com/redpandadata/redpanda
+  tag: v26.2.7
+
+external:
+  enabled: false
+
+statefulset:
+  replicas: 1
+  additionalRedpandaCmdFlags:
+    - --linux-aio-nowait=false
+  initContainers:
+    setDataDirOwnership:
+      enabled: true
+
+resources:
+  cpu:
+    cores: 1
+    overprovisioned: true
+  memory:
+    container:
+      max: 4Gi
+    redpanda:
+      memory: 3Gi
+      reserveMemory: 512Mi
+
+storage:
+  persistentVolume:
+    enabled: true
+    size: 50Gi
+    storageClass: local-path
+
+tls:
+  enabled: true
+  certs:
+    default:
+      secretRef:
+        name: aletheia-internal-tls
+      caEnabled: true
+    external:
+      secretRef:
+        name: aletheia-internal-tls
+      caEnabled: true
+    aletheia-internal:
+      secretRef:
+        name: aletheia-internal-tls
+      caEnabled: true
+
+listeners:
+  kafka:
+    port: 9092
+    tls:
+      enabled: true
+      cert: aletheia-internal
+      requireClientAuth: false
+  admin:
+    port: 9644
+    tls:
+      enabled: true
+      cert: aletheia-internal
+      requireClientAuth: false
+  http:
+    enabled: true
+    port: 8082
+    tls:
+      enabled: true
+      cert: aletheia-internal
+      requireClientAuth: false
+  schemaRegistry:
+    enabled: true
+    port: 8081
+    tls:
+      enabled: true
+      cert: aletheia-internal
+      requireClientAuth: false
+  rpc:
+    port: 33145
+    tls:
+      enabled: true
+      cert: aletheia-internal
+      requireClientAuth: false
+
+auth:
+  sasl:
+    enabled: true
+    mechanism: SCRAM-SHA-256
+    secretRef: redpanda-users
+    users: null
+    bootstrapUser:
+      name: kubernetes-controller
+      mechanism: SCRAM-SHA-256
+      secretKeyRef:
+        name: redpanda-bootstrap-user
+        key: password
+
+config:
+  cluster:
+    admin_api_require_auth: true
+    kafka_throughput_limit_node_in_bps:  524288000
+    kafka_throughput_limit_node_out_bps: 524288000
+    kafka_batch_max_bytes: 10485760
+    storage_min_free_bytes: 107374182400
+    storage_space_alert_free_threshold_bytes: 128849018880
+
+console:
+  enabled: false

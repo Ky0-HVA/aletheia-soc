@@ -1,0 +1,87 @@
+Aletheia SOC v0.1
+Copyright (c) 2026 Secuwall. Licensed under the Business Source License 1.1 (see LICENSE).
+
+The files and components below are NOT covered by the Business Source License. Each keeps the
+license of its authors.
+
+-----------------------------------------------------------------------------
+Data included in this repository
+-----------------------------------------------------------------------------
+
+mthcht/awesome-lists (https://github.com/mthcht/awesome-lists) — MIT License
+  k8s/00-base/threat-lists-cm.yaml
+  python/tora_enricher/data/lists/sinkholed_domains.txt.gz
+  python/tora_enricher/data/threat_lists.manifest.json
+
+  Copyright (c) mthcht
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+  and associated documentation files (the "Software"), to deal in the Software without
+  restriction, including without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+  Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+  BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+SigmaHQ rule library (https://github.com/SigmaHQ/sigma, release r2026-07-01) — Detection Rule License (DRL) 1.1
+  sigma/community/ (89 rule files unchanged, listed with their SHA-256 digests in sigma/community/manifest.yaml)
+  License URI: https://github.com/SigmaHQ/Detection-Rule-License
+
+  Detection Rule License (DRL) 1.1
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this rule set
+  and associated documentation files (the "Rules"), to deal in the Rules without restriction,
+  including without limitation the rights to use, copy, modify, merge, publish, distribute,
+  sublicense, and/or sell copies of the Rules, and to permit persons to whom the Rules are
+  furnished to do so, subject to the following conditions:
+
+  If you share the Rules (including in modified form), you must retain the following if it is
+  supplied within the Rules:
+  1. identification of the authors(s) ("author" field) of the Rule and any others designated to
+     receive attribution, in any reasonable manner requested by the Rule author (including by
+     pseudonym if designated).
+  2. a URI or hyperlink to the Rule set or explicit Rule to the extent reasonably practicable;
+  3. indicate the Rules are licensed under this Detection Rule License, and include the text of,
+     or the URI or hyperlink to, this Detection Rule License to the extent reasonably practicable.
+
+  If you use the Rules (including in modified form) on data, messages based on matches with the
+  Rules must retain the following if it is supplied within the Rules:
+  1. identification of the authors(s) ("author" field) of the Rule and any others designated to
+     receive attribution, in any reasonable manner requested by the Rule author (including by
+     pseudonym if designated).
+
+  THE RULES ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+  BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE RULES OR THE USE OR OTHER DEALINGS IN THE RULES.
+
+MITRE ATT&CK(R) — technique and tactic identifiers and names used in detections, hunts and reports.
+  (c) The MITRE Corporation. This work is reproduced and distributed with the permission of
+  The MITRE Corporation.
+
+Falco default rules (https://github.com/falcosecurity/rules) — Apache License 2.0
+  The spawned_process, open_read and open_write macros in k8s/00-base/falco-daemonset.yaml.
+
+-----------------------------------------------------------------------------
+Software built or patched by this repository
+-----------------------------------------------------------------------------
+
+DFIR-IRIS (https://github.com/dfir-iris/iris-web) — GNU LGPL 3.0
+  docker/dfir-iris patches the upstream image at build time; the resulting image is a derivative
+  of DFIR-IRIS and is distributed under the LGPL 3.0.
+
+-----------------------------------------------------------------------------
+Software and models pulled at deploy time (not included here)
+-----------------------------------------------------------------------------
+
+Each is downloaded from its publisher when you deploy and is used under its own license, including:
+k3s, Redpanda, Apache Flink, Apache Iceberg, ClickHouse, Ceph and Rook, Vector, Wazuh, Falco,
+PostgreSQL, Redis, Qdrant, Ollama, and the models qwen3:14b, qwen2.5:7b-instruct and bge-m3.

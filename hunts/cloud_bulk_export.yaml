@@ -1,0 +1,49 @@
+name: cloud_bulk_export
+title: "Bulk data export by a valid cloud credential (warehouse / object-store exfiltration)"
+hypothesis: |
+  One principal retrieved or exported an anomalously large number of objects from cloud
+  storage or a data warehouse in a short window — the Snowflake 2024 (UNC5537) shape: valid
+  credentials harvested by infostealers, no MFA, then a mass export from the data store
+  (Ticketmaster, AT&T and others). Also matches the LastPass cloud-storage theft and the
+  generic S3 mass-GetObject exfil. A human reads objects interactively; a scripted pull of
+  hundreds of objects by one identity is exfiltration, not analytics. The objects are counted for the
+  identity wherever it read from: a pull spread over many addresses is one pull, and the row lists them.
+  Reads the CloudTrail eventName the gateway maps to `rule_id`; `user_name` is the principal.
+mitre_tactics:    ["TA0009", "TA0010"]
+mitre_techniques: ["T1530", "T1567", "T1119"]
+playbook:         cloud
+schedule:         "*/30 * * * *"
+lookback_days:    7
+tenants:          ["all"]
+sql: |
+  SELECT
+    argMin(user_name, time)                          AS principal,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    -- The first address it called from: a row that grows between two runs keeps it, and with it its case. `addresses` lists them all.
+    argMin(src_ip, time)                             AS client_ip,
+    uniqExact(src_ip)                                AS distinct_addresses,
+    groupUniqArray(20)(src_ip)                       AS addresses,
+    count()                                          AS read_ops,
+    uniqExact(rule_id)                               AS distinct_apis,
+    groupUniqArray(20)(rule_id)                      AS apis,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 6003
+    AND ( rule_id IN ('GetObject', 'SelectObjectContent', 'GetObjectTorrent',
+                      'BatchGetItem', 'Scan', 'DownloadDBLogFilePortion')
+       OR positionCaseInsensitive(rule_id, 'export') > 0
+       OR positionCaseInsensitive(rule_id, 'download') > 0 )
+    AND user_name IS NOT NULL
+    -- `src_ip` is empty when an AWS service read for the principal (Athena): those reads count too. What a
+    -- service reads for itself has no `user_name`.
+  GROUP BY user_key, ifNull(user_key, user_name)
+  HAVING read_ops >= 100
+severity_expr: "5 if read_ops >= 500 else 4"
+iris:
+  case_title: "Bulk cloud data export — {{ principal }} pulled {{ read_ops }} objects ({{ tenant_id }})"
+  classification: "Collection / exfiltration — cloud data store"

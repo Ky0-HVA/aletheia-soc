@@ -1,0 +1,868 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-iris-pg
+  namespace: aletheia
+  labels: { app: backup, component: postgres-iris }
+spec:
+  schedule: "30 20 * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1200
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata: { labels: { app: backup, component: postgres-iris } }
+        spec:
+          restartPolicy: Never
+          initContainers:
+          - name: pgdump
+            image: postgres:17.12-alpine
+            env:
+            - { name: PGHOST,     value: iris-postgres }
+            - { name: PGUSER,     valueFrom: { secretKeyRef: { name: iris-pg-credentials, key: username } } }
+            - { name: PGPASSWORD, valueFrom: { secretKeyRef: { name: iris-pg-credentials, key: password } } }
+            - { name: PGDATABASE, value: iris_db }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              # WAIT FOR THE TARGET BEFORE THE ONE-SHOT. This job connects within milliseconds of the
+              # pod starting and used to try exactly once. Its first connection to a Running target
+              # was refused on every attempt of a live run — `restartPolicy: Never` (kept so a failure
+              # leaves its log) makes each retry a FRESH pod meeting the same start-up condition, so all
+              # three attempts failed identically. `soc-backups-init`, same label, same policy, same
+              # `Never`, has a wait loop and completed in the same window; the janitor, on OnFailure,
+              # recovered on its in-pod restart. The count below is printed either way, so the next run
+              # says how many refusals preceded the connection instead of leaving it to inference.
+              i=0
+              until pg_isready -q -t 2; do
+                i=$((i+1))
+                if [ "$i" -ge 30 ]; then
+                  echo "[ERR] $PGHOST:5432 refused every attempt for ~60s ($i tries) — pg_dump was NEVER run:"
+                  pg_isready -t 2 || true
+                  exit 1
+                fi
+                sleep 2
+              done
+              echo "[backup] $PGHOST accepting connections after $i refused attempt(s)"
+              # NO pipe: `pg_dump | gzip` hides a pg_dump failure (the pipeline's status is
+              # gzip's 0), so `set -e` would upload an EMPTY dump as a valid backup. Unpiped,
+              # pg_dump's own exit status is the verdict: it exits non-zero on a lost connection
+              # and on a failed write or close of the dump.
+              pg_dump --no-owner --no-privileges --format=plain > /work/dump.sql
+              # COMPLETENESS, not SIZE. `pg_dump` writes this footer only after the last
+              # object is dumped, so its presence is the property the guard wants; a byte
+              # count is a guess at it. The old floor was 1000 bytes of GZIP, and the
+              # iceberg catalog is metadata only — a valid dump of it compresses below
+              # that, so the check that exists to refuse an EMPTY backup was refusing a
+              # correct one, nightly, and the reason died with the pod.
+              # The last 20 lines, not 5: from 17.6 an `\unrestrict <key>` line and a blank one
+              # follow the footer, which left it exactly 5th from the end. A dump cut short before
+              # the footer has none to find, however wide the window. No pipefail: `grep -q` stops
+              # reading at the match, and pipefail would report the SIGPIPE that can then end
+              # `tail` as a missing footer.
+              tail -20 /work/dump.sql | grep -q "PostgreSQL database dump complete" || {
+                echo "[ERR] iris dump has no completion footer although pg_dump exited 0;"
+                echo "      last 20 lines were:"; tail -20 /work/dump.sql | sed 's/^/        /'
+                echo "      size: $(wc -c </work/dump.sql) bytes"; exit 1; }
+              gzip -9 /work/dump.sql
+              SZ=$(wc -c </work/dump.sql.gz)
+              [ "$SZ" -gt 200 ] || { echo "[ERR] iris dump gzipped to $SZ bytes — that is not a dump"; exit 1; }
+              echo "[backup] iris pg_dump size=$SZ bytes"
+            volumeMounts: [{ name: work, mountPath: /work }]
+          containers:
+          - name: upload
+            image: amazon/aws-cli:2.41.1
+            env:
+            - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: access-key } } }
+            - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: secret-key } } }
+            - { name: AWS_DEFAULT_REGION, value: us-east-1 }
+            - { name: S3_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              D=$(date -u +%Y-%m-%d)
+              aws --endpoint-url "$S3_ENDPOINT" s3 cp /work/dump.sql.gz \
+                  "s3://soc-backups/postgres/iris/iris_db_$D.sql.gz"
+              echo "[backup] OK → s3://soc-backups/postgres/iris/iris_db_$D.sql.gz"
+            volumeMounts: [{ name: work, mountPath: /work }]
+            resources:
+              requests: { memory: 128Mi, cpu: 100m }
+              limits:   { memory: 512Mi, cpu: 500m }
+          volumes:
+          - { name: work, emptyDir: {} }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-iris-files
+  namespace: aletheia
+  labels: { app: backup, component: iris-files }
+spec:
+  schedule: "35 20 * * 6"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata: { labels: { app: backup, component: iris-files } }
+        spec:
+          restartPolicy: Never
+          initContainers:
+          - name: archive
+            image: curlimages/curl:8.23.0
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              FILES=$(find /data -type f | wc -l)
+              KIB=$(du -sk /data | cut -f1)
+              tar -C /data -czf /work/iris_files.tar.gz .
+              printf 'files\t%s\nkib\t%s\ntaken\t%s\n' "$FILES" "$KIB" "$(date -u +%FT%TZ)" > /work/manifest.tsv
+              echo "[backup] iris server_data: $FILES file(s), $KIB KiB → $(du -k /work/iris_files.tar.gz | cut -f1) KiB compressed"
+            volumeMounts:
+            - { name: iris-server-data, mountPath: /data, readOnly: true }
+            - { name: work, mountPath: /work }
+            resources:
+              requests: { memory: 64Mi, cpu: 100m }
+              limits:   { memory: 256Mi, cpu: "1" }
+          containers:
+          - name: upload
+            image: amazon/aws-cli:2.41.1
+            env:
+            - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: access-key } } }
+            - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: secret-key } } }
+            - { name: AWS_DEFAULT_REGION, value: us-east-1 }
+            - { name: S3_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              KEY="iris-files/iris_files_$(date -u +%Y-%m-%d)"
+              aws --endpoint-url "$S3_ENDPOINT" s3 cp /work/iris_files.tar.gz "s3://soc-backups/$KEY.tar.gz"
+              aws --endpoint-url "$S3_ENDPOINT" s3 cp /work/manifest.tsv "s3://soc-backups/$KEY.manifest.tsv"
+              echo "[backup] OK → s3://soc-backups/$KEY.tar.gz"
+            volumeMounts: [{ name: work, mountPath: /work }]
+            resources:
+              requests: { memory: 128Mi, cpu: 100m }
+              limits:   { memory: 512Mi, cpu: 500m }
+          volumes:
+          - { name: iris-server-data, persistentVolumeClaim: { claimName: iris-server-data, readOnly: true } }
+          - { name: work, emptyDir: {} }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-iceberg-pg
+  namespace: aletheia
+  labels: { app: backup, component: postgres-iceberg }
+spec:
+  schedule: "20 20 * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1200
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata: { labels: { app: backup, component: postgres-iceberg } }
+        spec:
+          restartPolicy: Never
+          initContainers:
+          - name: pgdump
+            image: postgres:17.12-alpine
+            env:
+            - { name: PGHOST,     value: iceberg-pg }
+            - { name: PGUSER,     valueFrom: { secretKeyRef: { name: iceberg-pg-credentials, key: username } } }
+            - { name: PGPASSWORD, valueFrom: { secretKeyRef: { name: iceberg-pg-credentials, key: password } } }
+            - { name: PGDATABASE, value: iceberg }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              # WAIT FOR THE TARGET BEFORE THE ONE-SHOT. This job connects within milliseconds of the
+              # pod starting and used to try exactly once. Its first connection to a Running target
+              # was refused on every attempt of a live run — `restartPolicy: Never` (kept so a failure
+              # leaves its log) makes each retry a FRESH pod meeting the same start-up condition, so all
+              # three attempts failed identically. `soc-backups-init`, same label, same policy, same
+              # `Never`, has a wait loop and completed in the same window; the janitor, on OnFailure,
+              # recovered on its in-pod restart. The count below is printed either way, so the next run
+              # says how many refusals preceded the connection instead of leaving it to inference.
+              i=0
+              until pg_isready -q -t 2; do
+                i=$((i+1))
+                if [ "$i" -ge 30 ]; then
+                  echo "[ERR] $PGHOST:5432 refused every attempt for ~60s ($i tries) — pg_dump was NEVER run:"
+                  pg_isready -t 2 || true
+                  exit 1
+                fi
+                sleep 2
+              done
+              echo "[backup] $PGHOST accepting connections after $i refused attempt(s)"
+              # NO pipe — see the iris job: a piped pg_dump failure would ship an empty backup.
+              pg_dump --no-owner --no-privileges --format=plain > /work/dump.sql
+              # COMPLETENESS, not SIZE. `pg_dump` writes this footer only after the last
+              # object is dumped, so its presence is the property the guard wants; a byte
+              # count is a guess at it. The old floor was 1000 bytes of GZIP, and the
+              # iceberg catalog is metadata only — a valid dump of it compresses below
+              # that, so the check that exists to refuse an EMPTY backup was refusing a
+              # correct one, nightly, and the reason died with the pod.
+              # The last 20 lines, and no pipefail — see the iris job.
+              tail -20 /work/dump.sql | grep -q "PostgreSQL database dump complete" || {
+                echo "[ERR] iceberg dump has no completion footer although pg_dump exited 0;"
+                echo "      last 20 lines were:"; tail -20 /work/dump.sql | sed 's/^/        /'
+                echo "      size: $(wc -c </work/dump.sql) bytes"; exit 1; }
+              gzip -9 /work/dump.sql
+              SZ=$(wc -c </work/dump.sql.gz)
+              [ "$SZ" -gt 200 ] || { echo "[ERR] iceberg dump gzipped to $SZ bytes — that is not a dump"; exit 1; }
+              echo "[backup] iceberg pg_dump size=$SZ bytes"
+            volumeMounts: [{ name: work, mountPath: /work }]
+          containers:
+          - name: upload
+            image: amazon/aws-cli:2.41.1
+            env:
+            - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: access-key } } }
+            - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: secret-key } } }
+            - { name: AWS_DEFAULT_REGION, value: us-east-1 }
+            - { name: S3_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              D=$(date -u +%Y-%m-%d)
+              aws --endpoint-url "$S3_ENDPOINT" s3 cp /work/dump.sql.gz \
+                  "s3://soc-backups/postgres/iceberg/iceberg_$D.sql.gz"
+              echo "[backup] iceberg-pg → s3://soc-backups/postgres/iceberg/iceberg_$D.sql.gz"
+            volumeMounts: [{ name: work, mountPath: /work }]
+            resources:
+              requests: { memory: 128Mi, cpu: 100m }
+              limits:   { memory: 512Mi, cpu: 500m }
+          volumes:
+          - { name: work, emptyDir: {} }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-knowledge-pg
+  namespace: aletheia
+  labels: { app: backup, component: postgres-knowledge }
+spec:
+  schedule: "25 20 * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1200
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata: { labels: { app: backup, component: postgres-knowledge } }
+        spec:
+          restartPolicy: Never
+          initContainers:
+          - name: pgdump
+            image: postgres:17.12-alpine
+            env:
+            - { name: PGHOST,     value: knowledge-postgres }
+            - { name: PGUSER,     valueFrom: { secretKeyRef: { name: knowledge-pg-credentials, key: username } } }
+            - { name: PGPASSWORD, valueFrom: { secretKeyRef: { name: knowledge-pg-credentials, key: password } } }
+            - { name: PGDATABASE, value: knowledge }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              # WAIT FOR THE TARGET BEFORE THE ONE-SHOT. This job connects within milliseconds of the
+              # pod starting and used to try exactly once. Its first connection to a Running target
+              # was refused on every attempt of a live run — `restartPolicy: Never` (kept so a failure
+              # leaves its log) makes each retry a FRESH pod meeting the same start-up condition, so all
+              # three attempts failed identically. `soc-backups-init`, same label, same policy, same
+              # `Never`, has a wait loop and completed in the same window; the janitor, on OnFailure,
+              # recovered on its in-pod restart. The count below is printed either way, so the next run
+              # says how many refusals preceded the connection instead of leaving it to inference.
+              i=0
+              until pg_isready -q -t 2; do
+                i=$((i+1))
+                if [ "$i" -ge 30 ]; then
+                  echo "[ERR] $PGHOST:5432 refused every attempt for ~60s ($i tries) — pg_dump was NEVER run:"
+                  pg_isready -t 2 || true
+                  exit 1
+                fi
+                sleep 2
+              done
+              echo "[backup] $PGHOST accepting connections after $i refused attempt(s)"
+              # NO pipe — see the iris job: a piped pg_dump failure would ship an empty backup.
+              pg_dump --no-owner --no-privileges --format=plain > /work/dump.sql
+              # COMPLETENESS, not SIZE. `pg_dump` writes this footer only after the last
+              # object is dumped, so its presence is the property the guard wants; a byte
+              # count is a guess at it. The old floor was 1000 bytes of GZIP, and the
+              # iceberg catalog is metadata only — a valid dump of it compresses below
+              # that, so the check that exists to refuse an EMPTY backup was refusing a
+              # correct one, nightly, and the reason died with the pod.
+              # The last 20 lines, and no pipefail — see the iris job.
+              tail -20 /work/dump.sql | grep -q "PostgreSQL database dump complete" || {
+                echo "[ERR] knowledge dump has no completion footer although pg_dump exited 0;"
+                echo "      last 20 lines were:"; tail -20 /work/dump.sql | sed 's/^/        /'
+                echo "      size: $(wc -c </work/dump.sql) bytes"; exit 1; }
+              gzip -9 /work/dump.sql
+              SZ=$(wc -c </work/dump.sql.gz)
+              [ "$SZ" -gt 200 ] || { echo "[ERR] knowledge dump gzipped to $SZ bytes — that is not a dump"; exit 1; }
+              echo "[backup] knowledge pg_dump size=$SZ bytes"
+            volumeMounts: [{ name: work, mountPath: /work }]
+          containers:
+          - name: upload
+            image: amazon/aws-cli:2.41.1
+            env:
+            - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: access-key } } }
+            - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: secret-key } } }
+            - { name: AWS_DEFAULT_REGION, value: us-east-1 }
+            - { name: S3_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              D=$(date -u +%Y-%m-%d)
+              aws --endpoint-url "$S3_ENDPOINT" s3 cp /work/dump.sql.gz \
+                  "s3://soc-backups/postgres/knowledge/knowledge_$D.sql.gz"
+              echo "[backup] knowledge-postgres → s3://soc-backups/postgres/knowledge/knowledge_$D.sql.gz"
+            volumeMounts: [{ name: work, mountPath: /work }]
+            resources:
+              requests: { memory: 128Mi, cpu: 100m }
+              limits:   { memory: 512Mi, cpu: 500m }
+          volumes:
+          - { name: work, emptyDir: {} }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-qdrant
+  namespace: aletheia
+  labels: { app: backup, component: qdrant }
+spec:
+  schedule: "40 20 * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1200
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata: { labels: { app: backup, component: qdrant } }
+        spec:
+          restartPolicy: Never
+          initContainers:
+          - name: snap
+            image: curlimages/curl:8.23.0
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              # WAIT FOR THE TARGET BEFORE THE ONE-SHOT — the same start-up refusal as the two pg jobs
+              # above (`curl: (7) Failed to connect to qdrant port 6333 after 0 ms` on all three fresh
+              # pods). Probed on the endpoint this job already depends on, not on an assumed health path.
+              i=0
+              until curl -sS --fail --max-time 3 -o /dev/null http://qdrant:6333/collections 2>/dev/null; do
+                i=$((i+1))
+                if [ "$i" -ge 30 ]; then
+                  echo "[ERR] qdrant:6333 refused every attempt for ~60s ($i tries) — no snapshot was taken:"
+                  curl -sS --fail --max-time 3 -o /dev/null http://qdrant:6333/collections || true
+                  exit 1
+                fi
+                sleep 2
+              done
+              echo "[backup] qdrant accepting connections after $i refused attempt(s)"
+              # Snapshot every collection (agent memory schema is multi-coll) into /work.
+              # curl writes to a FILE first (never `curl | sed`): in a pipe a curl failure is
+              # masked by sed's exit 0 → an empty collection list → a silently EMPTY backup.
+              curl -sS --fail http://qdrant:6333/collections -o /tmp/colls.json
+              COLS=$(sed -n 's/.*"name":"\([^"]*\)".*/\1/p' /tmp/colls.json)
+              for C in $COLS; do
+                echo "[qdrant] snapshot $C"
+                curl -sS --fail -X POST "http://qdrant:6333/collections/$C/snapshots" -o /tmp/snap.json
+                NAME=$(sed -n 's/.*"name":"\([^"]*\)".*/\1/p' /tmp/snap.json | head -1)
+                [ -z "$NAME" ] && { echo "[WARN] $C: no snapshot name returned"; continue; }
+                curl -sS --fail -o "/work/$C-$NAME" "http://qdrant:6333/collections/$C/snapshots/$NAME"
+                # Qdrant keeps every snapshot it takes, outside its PVC (the container's own layer, on the
+                # host's root). The copy is in /work now: drop the collection's snapshots there, older days'
+                # leftovers with them. Best-effort — a refusal leaves a file, never fails the backup.
+                if curl -sS --fail "http://qdrant:6333/collections/$C/snapshots" -o /tmp/snaps.json; then
+                  for S in $(grep -o '"name":"[^"]*"' /tmp/snaps.json | cut -d'"' -f4); do
+                    curl -sS --fail -X DELETE -o /dev/null "http://qdrant:6333/collections/$C/snapshots/$S" \
+                      || echo "[WARN] $C: snapshot $S was not deleted on qdrant"
+                  done
+                else
+                  echo "[WARN] $C: its snapshots could not be listed, so none were deleted on qdrant"
+                fi
+              done
+            volumeMounts: [{ name: work, mountPath: /work }]
+          containers:
+          - name: upload
+            image: amazon/aws-cli:2.41.1
+            env:
+            - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: access-key } } }
+            - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: secret-key } } }
+            - { name: AWS_DEFAULT_REGION, value: us-east-1 }
+            - { name: S3_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              D=$(date -u +%Y-%m-%d)
+              if [ -z "$(ls -A /work 2>/dev/null)" ]; then echo "[backup] qdrant: no snapshots"; exit 0; fi
+              aws --endpoint-url "$S3_ENDPOINT" s3 cp /work/ "s3://soc-backups/qdrant/$D/" --recursive
+              echo "[backup] qdrant DONE → s3://soc-backups/qdrant/$D/"
+            volumeMounts: [{ name: work, mountPath: /work }]
+          volumes:
+          - { name: work, emptyDir: {} }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-clickhouse
+  namespace: aletheia
+  labels: { app: backup, component: clickhouse }
+spec:
+  schedule: "50 20 * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 2400
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata: { labels: { app: backup, component: clickhouse } }
+        spec:
+          restartPolicy: Never
+          initContainers:
+          - name: chdump
+            image: curlimages/curl:8.23.0
+            env:
+            - { name: CH, value: "http://clickhouse:8123" }
+            - { name: CH_BACKUP_READER_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: backup-reader-password } } }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              # The account in a curl config file, never on an argv; a quote or backslash would end its value early.
+              case "$CH_BACKUP_READER_PASSWORD" in
+                *'"'*|*'\'*) echo "[ERR] backup-reader-password holds a quote or backslash, which a curl config cannot carry"; exit 1 ;;
+              esac
+              umask 077
+              printf 'header = "X-ClickHouse-User: backup_reader"\nheader = "X-ClickHouse-Key: %s"\n' \
+                "$CH_BACKUP_READER_PASSWORD" >/tmp/ch.cfg
+              i=0
+              until curl -sS --fail --max-time 3 -o /dev/null "$CH/ping" 2>/dev/null; do
+                i=$((i+1))
+                if [ "$i" -ge 30 ]; then
+                  echo "[ERR] clickhouse:8123 refused every attempt for ~60s ($i tries) — nothing was read:"
+                  curl -sS --fail --max-time 3 -o /dev/null "$CH/ping" || true
+                  exit 1
+                fi
+                sleep 2
+              done
+              echo "[backup] clickhouse accepting connections after $i refused attempt(s)"
+              # To files, never piped: a failed read must not read as an empty list.
+              curl -sS -K /tmp/ch.cfg --fail-with-body -o /tmp/tables --data-binary \
+                "SELECT concat(database, '.', name) FROM system.tables WHERE (database = 'soc_state' AND engine LIKE '%MergeTree') OR (database = 'soc' AND name IN ('case_outcomes', 'tuning_proposals', 'hunt_leads', 'hunt_runs', 'airgap_attestations')) ORDER BY 1 FORMAT TSV" \
+                "$CH/" || { echo "[ERR] the table list was refused:"; cat /tmp/tables; exit 1; }
+              for t in soc_state.case_alert soc.case_outcomes soc.hunt_leads soc.hunt_runs soc.airgap_attestations; do
+                grep -qx "$t" /tmp/tables || { echo "[ERR] backup_reader sees no $t — its grant did not take effect; it sees:"; cat /tmp/tables; exit 1; }
+              done
+              : >/work/manifest.tsv
+              for t in $(cat /tmp/tables); do
+                curl -sS -K /tmp/ch.cfg --fail-with-body -o "/work/$t.sql" --data-binary \
+                  "SHOW CREATE TABLE $t FORMAT TSVRaw" "$CH/" \
+                  || { echo "[ERR] $t: its CREATE was refused:"; cat "/work/$t.sql"; exit 1; }
+                # wait_end_of_query: the summary header is sent after the last row, so it carries the rows sent.
+                curl -sS -K /tmp/ch.cfg --fail-with-body -D "/tmp/$t.h" -H 'Accept-Encoding: zstd' \
+                  -o "/work/$t.native.zst" --data-binary "SELECT * FROM $t FORMAT Native" \
+                  "$CH/?wait_end_of_query=1&enable_http_compression=1" \
+                  || { echo "[ERR] $t: the read failed:"; head -c 2000 "/work/$t.native.zst"; echo; exit 1; }
+                rows=$(sed -n 's/.*"result_rows":"\([0-9]*\)".*/\1/p' "/tmp/$t.h" | tail -1)
+                [ -n "$rows" ] || { echo "[ERR] $t: no result_rows in the summary header:"; cat "/tmp/$t.h"; exit 1; }
+                # An empty table's answer is empty and the server does not compress it: written as zstd's frame of
+                # nothing, it is a zero-row file like any other. Any other answer that is not zstd is refused.
+                if ! grep -qi '^content-encoding: *zstd' "/tmp/$t.h"; then
+                  if [ "$rows" = 0 ] && [ ! -s "/work/$t.native.zst" ]; then
+                    printf '\050\265\057\375\044\000\001\000\000\231\351\330\121' >"/work/$t.native.zst"
+                  else
+                    echo "[ERR] $t: the server did not compress the answer — the file is not zstd:"; cat "/tmp/$t.h"; exit 1
+                  fi
+                fi
+                bytes=$(wc -c <"/work/$t.native.zst" | tr -d ' ')
+                printf '%s\t%s\t%s\n' "$t" "$rows" "$bytes" >>/work/manifest.tsv
+                echo "[backup] $t: $rows rows, $bytes bytes"
+              done
+              echo "[backup] $(wc -l </work/manifest.tsv | tr -d ' ') tables read"
+            volumeMounts: [{ name: work, mountPath: /work }]
+            resources:
+              requests: { memory: 64Mi, cpu: 50m }
+              limits:   { memory: 256Mi, cpu: 500m }
+          containers:
+          - name: upload
+            image: amazon/aws-cli:2.41.1
+            env:
+            - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: access-key } } }
+            - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: secret-key } } }
+            - { name: AWS_DEFAULT_REGION, value: us-east-1 }
+            - { name: S3_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              D=$(date -u +%Y-%m-%d)
+              aws --endpoint-url "$S3_ENDPOINT" s3 cp /work/ "s3://soc-backups/clickhouse/$D/" --recursive --only-show-errors
+              echo "[backup] clickhouse → s3://soc-backups/clickhouse/$D/ ($(wc -l </work/manifest.tsv) tables)"
+            volumeMounts: [{ name: work, mountPath: /work }]
+            resources:
+              requests: { memory: 128Mi, cpu: 100m }
+              limits:   { memory: 512Mi, cpu: 500m }
+          volumes:
+          - { name: work, emptyDir: {} }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: soc-backups-init
+  namespace: aletheia
+  labels: { app: backup, component: init }
+spec:
+  activeDeadlineSeconds: 600
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata: { labels: { app: backup, component: init } }
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: init
+        image: amazon/aws-cli:2.41.1
+        env:
+        - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: access-key } } }
+        - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: secret-key } } }
+        - { name: AWS_DEFAULT_REGION, value: us-east-1 }
+        - { name: S3_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+        command: ["sh","-c"]
+        args:
+        - |
+          set -e
+          # BOUNDED, and the give-up arm re-runs the probe unmuted: `>/dev/null 2>&1` renders a
+          # missing endpoint, a refused connection and an AccessDenied as the same silence, and
+          # those have different fixes.
+          # WALL CLOCK, not a sleep counter, and a BOUNDED probe. A first version counted `n+2` per
+          # iteration and gave up at 240 — but each `aws s3 ls` is a fresh aws-cli v2 process (~2s
+          # warm), and against a black-holed endpoint botocore spends connect_timeout 60s × 3
+          # attempts per call. So `n` bore no relation to elapsed time: activeDeadlineSeconds fired
+          # first and killed the pod with an empty log, which is the symptom this arm exists to end.
+          AWSB="--cli-connect-timeout 5 --cli-read-timeout 10"
+          deadline=$(( $(date +%s) + 240 ))
+          until aws $AWSB --endpoint-url "$S3_ENDPOINT" s3 ls >/dev/null 2>&1; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "[init] GAVE UP after 240s — $S3_ENDPOINT did not answer a ListBuckets."
+              echo "[init] the probe, unmuted:"
+              aws $AWSB --endpoint-url "$S3_ENDPOINT" s3 ls 2>&1 | tail -5
+              exit 1
+            fi
+            sleep 2
+          done
+          # ceph-bucket-init creates soc-backups and its policy; this identity only uses it.
+          if ! out=$(aws $AWSB --endpoint-url "$S3_ENDPOINT" s3api head-bucket --bucket soc-backups 2>&1); then
+            echo "[init] soc-backups cannot be reached with the janitor identity (make deploy-ceph creates it):"
+            printf '%s\n' "$out" | sed 's/^/       /'
+            exit 1
+          fi
+          # C31. The file header names bucket-lifecycle expiry as this step's job and this step never
+          # did it: no put-bucket-lifecycle-configuration existed anywhere in the repo, and no pruning
+          # path either, so three nightly uploads accumulated without bound on the same store
+          # that backs the lake. Applied here, and its failure is reported rather than assumed:
+          # the operator has to be told when the control is not in force.
+          cat >/tmp/lifecycle.json <<'JSON'
+          {"Rules":[{"ID":"expire-backups-30d","Status":"Enabled",
+                     "Filter":{"Prefix":""},"Expiration":{"Days":30}}]}
+          JSON
+          # A 200 IS NOT PROOF: the rule is read BACK, and even then "accepted" is not "enforced"
+          # until an object older than the window has gone.
+          if ! lc=$(aws $AWSB --endpoint-url "$S3_ENDPOINT" s3api put-bucket-lifecycle-configuration \
+                      --bucket soc-backups --lifecycle-configuration file:///tmp/lifecycle.json 2>&1); then
+            echo "[init] ⚠ retention REFUSED — soc-backups will grow without bound:"
+            printf '%s\n' "$lc" | sed 's/^/       /'
+            echo "[init]   This file's header names bucket-lifecycle expiry as the control. If the"
+            echo "[init]   store does not implement it, the control has to move to a pruning CronJob"
+            echo "[init]   — it cannot stay a comment. Not failing the Job: the backups themselves"
+            echo "[init]   matter more than their expiry."
+          elif aws $AWSB --endpoint-url "$S3_ENDPOINT" s3api get-bucket-lifecycle-configuration \
+                 --bucket soc-backups 2>/dev/null | grep -q '"Days"[^0-9]*30'; then
+            echo "[init] retention rule ACCEPTED and reads back — objects >30d are marked to expire"
+            echo "[init]   (accepted != enforced: confirm with an object older than the window)"
+          else
+            echo "[init] ⚠ retention was ACCEPTED but does NOT read back — the store took the call"
+            echo "[init]   and kept no rule."
+            echo "[init]   Treat soc-backups as unbounded until a pruning CronJob exists."
+          fi
+          echo "[init] soc-backups bucket ready"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-restore-check
+  namespace: aletheia
+  labels: { app: backup, component: restore-check }
+spec:
+  suspend: true
+  schedule: "0 0 1 1 *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    metadata: { labels: { app: backup, component: restore-check } }
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1200
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata: { labels: { app: backup, component: restore-check } }
+        spec:
+          restartPolicy: Never
+          initContainers:
+          - name: fetch
+            image: amazon/aws-cli:2.41.1
+            env:
+            - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: access-key } } }
+            - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: secret-key } } }
+            - { name: AWS_DEFAULT_REGION, value: us-east-1 }
+            - { name: S3_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+            - { name: RESTORE_DB,     value: "" }
+            - { name: RESTORE_BACKUP, value: "" }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              # The keys the two backup Jobs above write.
+              case "$RESTORE_DB" in
+                iris)    dir=postgres/iris;    pat='^iris_db_[0-9]{4}-[0-9]{2}-[0-9]{2}\.sql\.gz$' ;;
+                iceberg) dir=postgres/iceberg; pat='^iceberg_[0-9]{4}-[0-9]{2}-[0-9]{2}\.sql\.gz$' ;;
+                knowledge) dir=postgres/knowledge; pat='^knowledge_[0-9]{4}-[0-9]{2}-[0-9]{2}\.sql\.gz$' ;;
+                *) echo "[restore] RESTORE_DB='$RESTORE_DB' names no backup: iris, iceberg or knowledge"; exit 1 ;;
+              esac
+              # Bounded wait: a fresh pod's first connections are refused, as in the backup Jobs above.
+              AWSB="--cli-connect-timeout 5 --cli-read-timeout 30"
+              deadline=$(( $(date +%s) + 120 ))
+              until aws $AWSB --endpoint-url "$S3_ENDPOINT" s3 ls >/dev/null 2>&1; do
+                if [ "$(date +%s)" -ge "$deadline" ]; then
+                  echo "[restore] $S3_ENDPOINT did not answer a ListBuckets within 120s:"
+                  aws $AWSB --endpoint-url "$S3_ENDPOINT" s3 ls 2>&1 | tail -5
+                  exit 1
+                fi
+                sleep 2
+              done
+              # To a file, never piped, so a failed listing cannot read as "no backups": an empty
+              # prefix exits 1 with nothing on stderr, a real failure says why there.
+              if ! aws $AWSB --endpoint-url "$S3_ENDPOINT" s3 ls "s3://soc-backups/$dir/" >/tmp/ls 2>/tmp/ls.err \
+                 && [ -s /tmp/ls.err ]; then
+                echo "[restore] listing s3://soc-backups/$dir/ FAILED:"; sed 's/^/          /' /tmp/ls.err; exit 1
+              fi
+              # The date is in the key, so the last match in key order is the newest dump.
+              sort -k4,4 /tmp/ls >/tmp/ls.sorted
+              pick=""
+              while read -r d t size name; do
+                printf '%s\n' "$name" | grep -Eq "$pat" || continue
+                [ -z "$RESTORE_BACKUP" ] || [ "$name" = "$RESTORE_BACKUP" ] || continue
+                pick="$d $t $size $name"
+              done </tmp/ls.sorted
+              if [ -z "$pick" ]; then
+                echo "[restore] no ${RESTORE_BACKUP:-dump} under s3://soc-backups/$dir/ — the listing:"
+                sed 's/^/          /' /tmp/ls.sorted; exit 1
+              fi
+              set -- $pick
+              aws $AWSB --endpoint-url "$S3_ENDPOINT" s3 cp --only-show-errors \
+                  "s3://soc-backups/$dir/$4" /work/dump.sql.gz
+              got=$(wc -c </work/dump.sql.gz)
+              [ "$got" -eq "$3" ] || { echo "[restore] fetched $got bytes of $4; the listing says $3"; exit 1; }
+              age_h=$(( ($(date -u +%s) - $(date -u -d "$1 $2" +%s)) / 3600 ))
+              printf "KEY='%s'\nAGE_H='%s'\n" "s3://soc-backups/$dir/$4" "$age_h" >/work/meta
+              echo "[restore] fetched s3://soc-backups/$dir/$4 — $3 bytes, uploaded $1 $2 UTC (${age_h}h ago)"
+            volumeMounts: [{ name: work, mountPath: /work }]
+            resources:
+              requests: { memory: 128Mi, cpu: 100m }
+              limits:   { memory: 512Mi, cpu: 500m }
+          containers:
+          - name: restore
+            image: postgres:17.12-alpine
+            securityContext: { runAsUser: 70, runAsGroup: 70, runAsNonRoot: true, allowPrivilegeEscalation: false }
+            env:
+            - { name: PGDATA, value: /scratch/data }
+            - { name: PGHOST, value: /scratch }
+            - { name: PGUSER, value: postgres }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -eu
+              . /work/meta
+              initdb --auth=trust --username=postgres --no-sync >/scratch/initdb.log 2>&1 \
+                || { tail -20 /scratch/initdb.log; exit 1; }
+              # listen_addresses='' — a unix socket inside this pod is the only way in.
+              pg_ctl -w -l /scratch/server.log \
+                -o "-c listen_addresses='' -c unix_socket_directories=/scratch -c fsync=off" start >/dev/null \
+                || { tail -20 /scratch/server.log; exit 1; }
+              # From template0, as the pg_dump documentation prescribes for a plain dump: anything
+              # added to template1 would collide with what the dump creates.
+              createdb -T template0 restore
+              # To a file, never `gunzip | psql`: a corrupt archive fails here instead of ending the
+              # stream early and loading as a short restore that reports no error.
+              gunzip -c /work/dump.sql.gz >/scratch/dump.sql
+              t0=$(date +%s)
+              if ! psql -X -q -d restore -v ON_ERROR_STOP=1 --single-transaction -f /scratch/dump.sql \
+                   >/scratch/psql.log 2>&1; then
+                echo "[restore] FAILED — $KEY does not load; psql stopped at:"
+                tail -15 /scratch/psql.log | sed 's/^/          /'
+                exit 1
+              fi
+              secs=$(( $(date +%s) - t0 ))
+              # What the dump holds: the data lines of each table's COPY block, one row per line.
+              awk '/^COPY .* FROM stdin;$/ {t = $2; n = 0; inb = 1; next}
+                   inb && $0 == "\\." {print t, n; inb = 0; next}
+                   inb {n++}' /scratch/dump.sql >/scratch/expected
+              tables=0; rows=0; bad=0
+              while read -r t n; do
+                tables=$((tables + 1)); rows=$((rows + n))
+                got=$(psql -X -At -d restore -c "SELECT count(*) FROM ONLY $t") || got="unreadable"
+                [ "$got" = "$n" ] || { bad=$((bad + 1)); echo "[restore] $t: the dump holds $n rows, the restore $got"; }
+              done </scratch/expected
+              [ "$tables" -gt 0 ] || { echo "[restore] FAILED — $KEY loads but holds no table data: nothing is proven"; exit 1; }
+              [ "$bad" -eq 0 ] || { echo "[restore] FAILED — $bad of $tables tables differ from $KEY"; exit 1; }
+              echo "[restore] largest tables:"; sort -rn -k2,2 /scratch/expected | head -5 | sed 's/^/          /'
+              echo "[restore] VERIFIED $KEY — $tables tables, $rows rows, each equal to the dump; dump age ${AGE_H}h; loaded in ${secs}s"
+            volumeMounts:
+            - { name: work,    mountPath: /work }
+            - { name: scratch, mountPath: /scratch }
+            resources:
+              requests: { memory: 256Mi, cpu: 100m }
+              limits:   { memory: 1Gi,   cpu: 1000m }
+          volumes:
+          - { name: work,    emptyDir: {} }
+          - { name: scratch, emptyDir: {} }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: clickhouse-restore-check
+  namespace: aletheia
+  labels: { app: backup, component: restore-check }
+spec:
+  suspend: true
+  schedule: "0 0 1 1 *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    metadata: { labels: { app: backup, component: restore-check } }
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1200
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata: { labels: { app: backup, component: restore-check } }
+        spec:
+          restartPolicy: Never
+          initContainers:
+          - name: fetch
+            image: amazon/aws-cli:2.41.1
+            env:
+            - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: access-key } } }
+            - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-janitor-credentials, key: secret-key } } }
+            - { name: AWS_DEFAULT_REGION, value: us-east-1 }
+            - { name: S3_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+            - { name: RESTORE_DB,     value: "" }
+            - { name: RESTORE_BACKUP, value: "" }
+            command: ["sh","-c"]
+            args:
+            - |
+              set -e
+              [ "$RESTORE_DB" = clickhouse ] || { echo "[restore] RESTORE_DB='$RESTORE_DB': this check restores clickhouse"; exit 1; }
+              AWSB="--cli-connect-timeout 5 --cli-read-timeout 30"
+              deadline=$(( $(date +%s) + 120 ))
+              until aws $AWSB --endpoint-url "$S3_ENDPOINT" s3 ls >/dev/null 2>&1; do
+                if [ "$(date +%s)" -ge "$deadline" ]; then
+                  echo "[restore] $S3_ENDPOINT did not answer a ListBuckets within 120s:"
+                  aws $AWSB --endpoint-url "$S3_ENDPOINT" s3 ls 2>&1 | tail -5
+                  exit 1
+                fi
+                sleep 2
+              done
+              if ! aws $AWSB --endpoint-url "$S3_ENDPOINT" s3 ls "s3://soc-backups/clickhouse/" >/tmp/ls 2>/tmp/ls.err \
+                 && [ -s /tmp/ls.err ]; then
+                echo "[restore] listing s3://soc-backups/clickhouse/ FAILED:"; sed 's/^/          /' /tmp/ls.err; exit 1
+              fi
+              # One prefix per day, `PRE YYYY-MM-DD/`; the last in order is the newest.
+              pick=""
+              for d in $(sed -n 's|^ *PRE \([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\)/$|\1|p' /tmp/ls | sort); do
+                [ -z "$RESTORE_BACKUP" ] || [ "$d" = "$RESTORE_BACKUP" ] || continue
+                pick=$d
+              done
+              if [ -z "$pick" ]; then
+                echo "[restore] no ${RESTORE_BACKUP:-backup} under s3://soc-backups/clickhouse/ — the listing:"
+                sed 's/^/          /' /tmp/ls; exit 1
+              fi
+              aws $AWSB --endpoint-url "$S3_ENDPOINT" s3 cp "s3://soc-backups/clickhouse/$pick/" /work/ \
+                  --recursive --only-show-errors
+              [ -s /work/manifest.tsv ] || { echo "[restore] s3://soc-backups/clickhouse/$pick/ has no manifest.tsv"; exit 1; }
+              printf "KEY='%s'\n" "s3://soc-backups/clickhouse/$pick/" >/work/meta
+              echo "[restore] fetched s3://soc-backups/clickhouse/$pick/ — $(wc -l </work/manifest.tsv) tables, $(du -sk /work | cut -f1) KiB"
+            volumeMounts: [{ name: work, mountPath: /work }]
+            resources:
+              requests: { memory: 128Mi, cpu: 100m }
+              limits:   { memory: 512Mi, cpu: 500m }
+          containers:
+          - name: restore
+            image: clickhouse/clickhouse-server:26.8.40.7
+            securityContext: { runAsUser: 101, runAsGroup: 101, runAsNonRoot: true, allowPrivilegeEscalation: false }
+            command: ["bash","-c"]
+            args:
+            - |
+              set -eu
+              . /work/meta
+              L="clickhouse local --path /scratch/db"
+              tables=0; rows=0; bad=0
+              while IFS=$'\t' read -r t want bytes; do
+                tables=$((tables + 1)); rows=$((rows + want))
+                # From a file: a CREATE quotes identifiers in backticks, which a shell string would run.
+                { printf 'CREATE DATABASE IF NOT EXISTS %s;\n' "${t%%.*}"; cat "/work/$t.sql"; printf ';\n'; } >/scratch/create.sql
+                if ! $L --queries-file /scratch/create.sql >/scratch/err 2>&1; then
+                  bad=$((bad + 1)); echo "[restore] $t: its CREATE does not run:"; sed 's/^/          /' /scratch/err; continue
+                fi
+                if [ "$want" -gt 0 ] && ! $L -q "INSERT INTO $t SELECT * FROM file('/work/$t.native.zst', Native)" >/scratch/err 2>&1; then
+                  bad=$((bad + 1)); echo "[restore] $t: its file does not load:"; sed 's/^/          /' /scratch/err; continue
+                fi
+                got=$($L -q "SELECT count() FROM $t" 2>&1) || got="unreadable: $got"
+                [ "$got" = "$want" ] || { bad=$((bad + 1)); echo "[restore] $t: the server sent $want rows, the restore holds $got"; }
+              done </work/manifest.tsv
+              [ "$tables" -gt 0 ] || { echo "[restore] FAILED — $KEY lists no table: nothing is proven"; exit 1; }
+              [ "$bad" -eq 0 ] || { echo "[restore] FAILED — $bad of $tables tables differ from $KEY"; exit 1; }
+              echo "[restore] largest tables:"; sort -t "$(printf '\t')" -rn -k2,2 /work/manifest.tsv | head -5 | sed 's/^/          /'
+              echo "[restore] VERIFIED $KEY — $tables tables, $rows rows, each equal to what the server sent"
+            volumeMounts:
+            - { name: work,    mountPath: /work }
+            - { name: scratch, mountPath: /scratch }
+            resources:
+              requests: { memory: 256Mi, cpu: 100m }
+              limits:   { memory: 2Gi,   cpu: 1000m }
+          volumes:
+          - { name: work,    emptyDir: {} }
+          - { name: scratch, emptyDir: {} }

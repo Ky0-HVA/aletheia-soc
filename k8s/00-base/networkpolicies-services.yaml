@@ -1,0 +1,270 @@
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cep-iris-bridge-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: cep-iris-bridge } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - { podSelector: { matchLabels: { app: chatops } } }
+    ports: [{ protocol: TCP, port: 8080 }]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } } }]
+    ports: [{ protocol: TCP, port: 9092 }]
+  - to: [{ podSelector: { matchLabels: { app: dfir-iris } } }]
+    ports: [{ protocol: TCP, port: 8000 }]
+  - to:
+    - { podSelector: { matchLabels: { app: tora-agent } } }
+    - { podSelector: { matchLabels: { app: kira-agent } } }
+    - { podSelector: { matchLabels: { app: hunt-engine } } }
+    ports: [{ protocol: TCP, port: 8080 }]
+  - to: [{ podSelector: { matchLabels: { app: redis } } }]
+    ports: [{ protocol: TCP, port: 6379 }]
+  - to: [{ podSelector: { matchLabels: { app: clickhouse } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+  - to: [{ podSelector: { matchLabels: { app: flink, component: jobmanager } } }]
+    ports: [{ protocol: TCP, port: 8081 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kira-agent-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: kira-agent } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - { podSelector: { matchLabels: { app: cep-iris-bridge } } }
+    ports: [{ protocol: TCP, port: 8080 }]
+  egress:
+  - to:
+    - { podSelector: { matchLabels: { app: tora-agent } } }
+    - { podSelector: { matchLabels: { app: vera-agent } } }
+    - { podSelector: { matchLabels: { app: hunt-engine } } }
+    ports: [{ protocol: TCP, port: 8080 }]
+  - to: [{ podSelector: { matchLabels: { app: dfir-iris } } }]
+    ports: [{ protocol: TCP, port: 8000 }]
+  - to: [{ podSelector: { matchLabels: { app: redis } } }]
+    ports: [{ protocol: TCP, port: 6379 }]
+  - to:
+    - { podSelector: { matchLabels: { app: ollama-local } } }
+    - { podSelector: { matchLabels: { app: ollama-heavy } } }
+    ports: [{ protocol: TCP, port: 11434 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: redis } }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - { podSelector: { matchLabels: { app: tora-agent } } }
+    - { podSelector: { matchLabels: { app: vera-agent } } }
+    - { podSelector: { matchLabels: { app: kira-agent } } }
+    - { podSelector: { matchLabels: { app: cep-iris-bridge } } }
+    - { podSelector: { matchLabels: { app: feedback-collector } } }
+    - { podSelector: { matchLabels: { app: hunt-engine } } }
+    ports: [{ protocol: TCP, port: 6379 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ollama-heavy-allow
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: ollama-heavy } }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - { podSelector: { matchLabels: { app: tora-agent } } }
+    - { podSelector: { matchLabels: { app: vera-agent } } }
+    - { podSelector: { matchLabels: { app: kira-agent } } }
+    ports: [{ protocol: TCP, port: 11434 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redpanda-allow-services
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: redpanda } }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - { podSelector: { matchLabels: { app: cep-iris-bridge } } }
+    - { podSelector: { matchLabels: { app: hunt-engine } } }
+    ports: [{ protocol: TCP, port: 9092 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: flink-jobmanager-allow-services
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: flink, component: jobmanager } }
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{ podSelector: { matchLabels: { app: cep-iris-bridge } } }]
+    ports: [{ protocol: TCP, port: 8081 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dfir-iris-allow-services
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: dfir-iris } }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - { podSelector: { matchLabels: { app: cep-iris-bridge } } }
+    - { podSelector: { matchLabels: { app: kira-agent } } }
+    ports: [{ protocol: TCP, port: 8000 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ollama-local-allow-kira
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: ollama-local } }
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{ podSelector: { matchLabels: { app: kira-agent } } }]
+    ports: [{ protocol: TCP, port: 11434 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-egress-services
+  namespace: aletheia
+spec:
+  podSelector:
+    matchExpressions:
+    - { key: app, operator: In, values: [tora-agent, vera-agent] }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: redis } } }]
+    ports: [{ protocol: TCP, port: 6379 }]
+  - to: [{ podSelector: { matchLabels: { app: ollama-heavy } } }]
+    ports: [{ protocol: TCP, port: 11434 }]
+  - to: [{ podSelector: { matchLabels: { app: phishing-mcp } } }]
+    ports: [{ protocol: TCP, port: 8080 }]
+  - to: [{ podSelector: { matchLabels: { app: ti-enrich-mcp } } }]
+    ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vera-egress-feedback
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: vera-agent } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: feedback-collector } } }]
+    ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tora-egress-feedback
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: tora-agent } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: feedback-collector } } }]
+    ports: [{ protocol: TCP, port: 8081 }, { protocol: TCP, port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kira-egress-feedback
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: kira-agent } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: feedback-collector } } }]
+    ports: [{ protocol: TCP, port: 8081 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bridge-egress-feedback
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: cep-iris-bridge } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: feedback-collector } } }]
+    ports: [{ protocol: TCP, port: 8081 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: feedback-collector-redis
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: feedback-collector } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: redis } } }]
+    ports: [{ protocol: TCP, port: 6379 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: entity-graph-refresh-egress
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: entity-graph-refresh } }
+  policyTypes: [Egress]
+  egress:
+  - to: [{ podSelector: { matchLabels: { app: clickhouse } } }]
+    ports: [{ protocol: TCP, port: 8123 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: clickhouse-allow-services
+  namespace: aletheia
+spec:
+  podSelector: { matchLabels: { app: clickhouse } }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - { podSelector: { matchLabels: { app: hunt-engine } } }
+    - { podSelector: { matchLabels: { app: entity-graph-refresh } } }
+    - { podSelector: { matchLabels: { app: feedback-collector } } }
+    - { podSelector: { matchLabels: { app: cep-iris-bridge } } }
+    - { podSelector: { matchLabels: { app: iris-mcp } } }
+    - { podSelector: { matchLabels: { app: backup, component: clickhouse } } }
+    - { podSelector: { matchLabels: { app: vector-sink } } }
+    ports: [{ protocol: TCP, port: 8123 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ollama-allow
+  namespace: aletheia
+spec:
+  podSelector:
+    matchExpressions:
+    - { key: app, operator: In, values: [ollama-local, ollama-heavy] }
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - { podSelector: { matchLabels: { app: kira-agent } } }
+    - { podSelector: { matchLabels: { app: tora-agent } } }
+    - { podSelector: { matchLabels: { app: vera-agent } } }
+    - { podSelector: { matchLabels: { app: feedback-collector } } }
+    ports: [{ protocol: TCP, port: 11434 }]

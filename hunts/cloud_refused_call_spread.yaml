@@ -1,0 +1,82 @@
+name: cloud_refused_call_spread
+title: "Many different cloud calls refused within an hour, to one address or one identity"
+hypothesis: |
+  A credential in the wrong hands is tried against everything: the provider refuses call after call, each on another
+  service or another object. An application that lacks one permission is refused the same call again and again, so
+  this counts different pairs of call and object, never refusals. An object of S3 counts as its bucket.
+
+  It is the slower and wider half of the stream rule CLOUD_CALLS_REFUSED_BURST (15 pairs in fifteen minutes from one
+  address): 10 pairs in a clock hour, counted for the address and for the identity. Someone who changes address with
+  every call is still one identity, and someone who tries many keys from one place is still one address. Each call
+  counts once, under whichever of the two was refused more, so one sweep is one row. The hunt reads the lake, so it
+  also finds the sweep whose events the stream rule never saw or saw too late.
+
+  Who does this by right: a security audit or an infrastructure tool run with a role that may read only part of the
+  account, and an office whose people share one address, each opening consoles they may not use: then the row names no
+  identity and lists several. A sweep over the turn of an hour is counted in two halves. A CloudTrail record with no
+  address is a call an AWS service made, and does not count.
+mitre_tactics:    ["TA0007"]
+mitre_techniques: ["T1580", "T1526"]
+playbook:         cloud
+schedule:         "*/30 * * * *"
+lookback_days:    1
+tenants:          ["all"]
+sql: |
+  SELECT
+    if(by_address > by_caller, address, caller)                      AS refused_to,
+    hour,
+    -- The identity, when there was one: of several behind one address none is the row's, and the row lists them.
+    if(uniqExact(caller) = 1, argMin(user_name, time), NULL)         AS actor,
+    if(uniqExact(caller) = 1, argMin(user_key, time), NULL)          AS user_key,
+    if(uniqExact(caller) = 1, min(user_key_basis), NULL)             AS user_key_basis,
+    -- The first address it called from: a row that grows between two runs keeps it, and with it its case. `addresses` lists them all.
+    argMin(src_ip, time)                                             AS client_ip,
+    uniqExact(caller)                                                AS distinct_callers,
+    groupUniqArray(20)(caller)                                       AS involved_users,
+    uniqExact(src_ip)                                                AS distinct_addresses,
+    groupUniqArray(20)(src_ip)                                       AS addresses,
+    uniqExact(call)                                                  AS refused_pairs,
+    count()                                                          AS refusals,
+    uniqExact(rule_id)                                               AS distinct_apis,
+    groupUniqArray(20)(rule_id)                                      AS apis,
+    {{ provenance }},
+    min(time)                                                        AS first_seen,
+    max(time)                                                        AS last_seen
+  FROM (
+    SELECT
+      *,
+      if(address = '', 0, uniqExact(call) OVER (PARTITION BY hour, address)) AS by_address,
+      if(caller = '', 0, uniqExact(call) OVER (PARTITION BY hour, caller))   AS by_caller
+    FROM (
+      SELECT
+        user_name, user_key, user_key_basis, src_ip, rule_id, time, raw, event_id,
+        toStartOfHour(time) AS hour,
+        coalesce(src_ip, '') AS address,
+        if(positionCaseInsensitive(coalesce(user_key, user_name, ''), ':assumed-role/awsreservedsso_') > 0,
+           coalesce(user_key, user_name, ''),
+           replaceRegexpOne(coalesce(user_key, user_name, ''),
+                            '(?i)^(arn:[^:]+:sts::[0-9]+:assumed-role/[^/]+)/.*$', '\\1')) AS caller,
+        -- A permission on S3 is given on a bucket: a job that may not write there is refused on every key it tries.
+        concat(coalesce(rule_id, ''), ' ',
+               if(position(coalesce(rule_id, ''), 'Object') > 0,
+                  replaceRegexpOne(coalesce(url_path, ''), '^(arn:[^/,]*:)?([^/,]+)/.*$', '\\2'),
+                  coalesce(url_path, ''))) AS call
+      FROM soc.events_all
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND {{ window }}
+        AND class_uid = 6003
+        AND device_product IN ('cloudtrail', 'azure_activity', 'azure_key_vault')
+        -- The gateway gives 3 to a refused authorisation and a rejected credential only: a throttled, not-found or
+        -- malformed call never counts.
+        AND severity_id >= 3
+        AND outcome = 'failure'
+        AND (src_ip != '' OR device_product != 'cloudtrail')
+    )
+    WHERE caller != '' OR address != ''
+  )
+  GROUP BY refused_to, hour
+  HAVING refused_pairs >= 10
+severity_expr: "3"
+iris:
+  case_title: "Cloud calls refused — {{ refused_to }} was refused {{ refused_pairs }} different calls in an hour ({{ tenant_id }})"
+  classification: "Discovery — cloud permission enumeration"

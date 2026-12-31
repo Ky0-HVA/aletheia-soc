@@ -1,0 +1,53 @@
+domain: tool
+
+checks:
+  - id: tool.binaries
+    question: Which binaries ran on this host — by name, the name they were built with, path, hash, parent and command?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT process_name, original_file_name, process_path, process_hash, parent_process_name,
+             any(cmd_line) AS command, any(user_name) AS account, count() AS launches,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND {window}
+      GROUP BY process_name, original_file_name, process_path, process_hash, parent_process_name
+      ORDER BY first_seen
+      LIMIT 200
+    reads:
+      - {fact: hashes, take: values, column: process_hash}
+      - {fact: binaries, take: rows}
+    supports: "A built-with name that differs from the running one, a temp or user path, a hash threat intel knows as bad or has never seen."
+    refutes: "The vendor's build where the vendor installs it. A threat-intel miss is unknown, never clean."
+    scope_exempt: true
+
+  - id: tool.downloads
+    question: What brought files onto this host — curl, wget, certutil, BITS, a PowerShell web request, a browser — and from where?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT rule_id, process_name, user_name, file_path, file_hash,
+             any(coalesce(cmd_line, rule_description)) AS command,
+             any(coalesce(url_path, dst_hostname, dns_query)) AS source, any(raw) AS record,
+             count() AS events, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND ((class_uid = 1007 AND cmd_line ILIKE {list:downloaders.marker})
+          OR (rule_id IN ('win_eid_11', 'win_eid_15') AND process_name IN {list:downloaders.process}))
+      GROUP BY rule_id, process_name, user_name, file_path, file_hash, cmd_line
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: writers, take: values, column: process_name}
+      - {fact: files, take: values, column: file_path}
+      - {fact: sources, take: values, column: source}
+    supports: "The tool arrived just before it ran, from an address or a domain with no history here (a Zone.Identifier keeps the URL)."
+    refutes: "Software deployment from the estate's own distribution point."
+    stage: TA0011
+    mechanism: c2.external_channel
+    proof_role: precondition

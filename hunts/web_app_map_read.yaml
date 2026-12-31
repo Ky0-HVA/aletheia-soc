@@ -1,0 +1,76 @@
+name: web_app_map_read
+title: "One client read an application's own map: its API contract and three other lists of paths"
+hypothesis: |
+  Before it attacks, a tool or an agent collects what an application says about itself: the API contract (OpenAPI,
+  Swagger, GraphQL) and then robots.txt, the sitemap, `/.well-known/`, the JavaScript bundles and their source maps, the
+  management endpoints, a forgotten `.env` or `.git`. Each request is ordinary. One client asking one site for the
+  contract and for at least three other KINDS of map within ten minutes, twenty at most, is not how a person or a browser
+  uses it. The hunt counts kinds, never requests, and does not read the user agent: `web_automated_recon` needs a scripting
+  library's name there, which one header changes.
+
+  Severity 3 when at least four kinds were served, and 2, a lead, when the site refused or redirected most of them:
+  scanners of the whole internet ask every host for these paths and get a 404, or are sent on to HTTPS or a login page.
+  What it cannot tell from ordinary work: the team's own scanner, a developer with the API documentation open, a
+  search engine on a site that publishes its contract. BLIND where a proxy or a content network hides the client's
+  address, since every visitor is then one client, and where no web log carries the path. A client that reads
+  the contract alone, or slowly, is not seen here.
+mitre_tactics:    ["TA0043"]
+mitre_techniques: ["T1595.003"]
+playbook:         public_service
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    src_ip,
+    hostname,
+    max(asked)                            AS kinds_asked,
+    max(served)                           AS kinds_served,
+    groupUniqArrayArray(kinds)            AS kinds,
+    groupUniqArrayArray(20)(url_paths)    AS paths,
+    groupUniqArrayArray(5)(agents)        AS user_agents,
+    groupUniqArrayArray(sim_run_id)       AS sim_run_id,
+    groupUniqArrayArray(sim_scenario)     AS sim_scenario,
+    groupUniqArrayArray(102)(event_ids)   AS event_ids,
+    min(first_at)                         AS first_seen,
+    max(last_at)                          AS last_seen
+  FROM (
+    SELECT
+      src_ip,
+      hostname,
+      uniqExact(kind)                     AS asked,
+      -- A redirect handed out nothing. A log without the status does not say the site refused.
+      uniqExactIf(kind, ifNull(http_status, 0) < 300) AS served,
+      groupUniqArray(kind)                AS kinds,
+      groupUniqArray(20)(url_path)        AS url_paths,
+      groupUniqArray(5)(http_user_agent)  AS agents,
+      {{ provenance }},
+      min(time)                           AS first_at,
+      max(time)                           AS last_at
+    FROM (
+      SELECT
+        src_ip, hostname, url_path, http_status, http_user_agent, time, raw, event_id,
+        multiIf(match(lower(url_path), 'openapi|swagger|/api-docs|graphql|graphiql'), 'contract',
+                match(lower(url_path), 'robots\\.txt'),              'robots',
+                match(lower(url_path), 'sitemap'),                   'sitemap',
+                match(lower(url_path), '/\\.well-known/'),           'well-known',
+                match(lower(url_path), '\\.bundle\\.js|\\.js\\.map'), 'script',
+                match(lower(url_path), '/actuator'),                 'management',
+                'left-behind')                                       AS kind,
+        -- Each request counts in two windows of 20 minutes, ten minutes apart, so any ten minutes lie whole inside one.
+        arrayJoin([0, 600])               AS shift
+      FROM soc.events_all
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND {{ window }}
+        AND class_uid = 4002
+        AND coalesce(src_ip, '') != ''
+        AND match(lower(coalesce(url_path, '')), 'openapi|swagger|/api-docs|graphql|graphiql|robots\\.txt|sitemap|/\\.well-known/|\\.bundle\\.js|\\.js\\.map|/actuator|/\\.env|/\\.git/')
+    )
+    GROUP BY src_ip, hostname, shift, intDiv(toUnixTimestamp(time) + shift, 1200)
+    HAVING asked >= 4 AND has(kinds, 'contract')
+  )
+  GROUP BY src_ip, hostname
+severity_expr: "3 if kinds_served >= 4 else 2"
+iris:
+  case_title: "Application map read — {{ src_ip }} asked {{ hostname }} for {{ kinds_asked }} kinds ({{ tenant_id }})"
+  classification: "Reconnaissance"

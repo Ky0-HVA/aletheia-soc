@@ -1,0 +1,85 @@
+name: iam_privilege_escalation
+title: "IAM / RBAC privilege escalation"
+hypothesis: |
+  An identity binds itself (or another) to a privileged policy / role /
+  cluster-role. In cloud + Kubernetes this is the standard privilege-
+  escalation primitive after an initial foothold. Off-hours or first-time
+  actors are the highest-fidelity subset.
+
+  Attaching a managed policy, making a role, a key, a password or a policy version is also what an
+  infrastructure tool and an identity team do every week, so those calls are kept as leads
+  (severity 2). They are raised (3) when the call itself says more: it was refused, it hands out
+  administrator rights, it changes who may assume a role, it makes a key or a password for another
+  account, or a machine made it under its own role. A role made for another account to assume stays a lead:
+  monitoring and backup services are set up that way.
+mitre_tactics:    ["TA0003", "TA0004"]
+mitre_techniques: ["T1098"]
+playbook:         cloud
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    rule_id,
+    src_ip,
+    groupUniqArray(20)(target_user) AS changed_users,
+    groupUniqArray(20)(url_path)    AS objects,
+    countIf(rule_id NOT IN ('AttachUserPolicy', 'AttachRolePolicy', 'AttachGroupPolicy', 'CreateRole',
+                            'CreatePolicyVersion', 'SetDefaultPolicyVersion', 'UpdateAssumeRolePolicy',
+                            'CreateAccessKey', 'CreateLoginProfile', 'UpdateLoginProfile')) AS direct_grants,
+    countIf(outcome = 'failure'
+            OR rule_id = 'UpdateAssumeRolePolicy'
+            OR match(coalesce(url_path, ''), ':policy/(AdministratorAccess|IAMFullAccess|PowerUserAccess)')
+            OR match(JSONExtractString(raw, 'requestParameters', 'policyDocument'),
+                     '"Action"\\s*:\\s*\\[?\\s*"(iam:)?\\*"')
+            OR (rule_id IN ('CreateAccessKey', 'CreateLoginProfile', 'UpdateLoginProfile')
+                AND lower(coalesce(target_user, user_name, '')) != lower(coalesce(user_name, '')))
+            OR match(coalesce(user_name, ''), ':assumed-role/[^/]+/i-[0-9a-f]+$')) AS telling_calls,
+    count()   AS actions,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND match(rule_id,
+        '(PutUserPolicy|PutRolePolicy|PutGroupPolicy|AddUserToGroup|SetIAMPolicy|^(create|update|patch):(cluster)?rolebindings$|AddRoleToInstanceProfile|^Attach(User|Role|Group)Policy$|^Create(Role|PolicyVersion|AccessKey|LoginProfile)$|^SetDefaultPolicyVersion$|^Update(AssumeRolePolicy|LoginProfile)$)')
+  GROUP BY user_key, ifNull(user_key, user_name), rule_id, src_ip
+  HAVING actions >= 1
+severity_expr: "5 if direct_grants else (3 if telling_calls else 2)"
+iris:
+  case_title: "IAM privilege escalation — {{ actor }} ({{ rule_id }})"
+  classification: "Privilege escalation"
+fixtures:
+  positive:
+    why: "an inline policy written directly onto a user"
+    event:
+      rule_id: PutUserPolicy
+      user_name: dev.contractor
+  also:
+    - why: "administrator rights attached to a role by its managed policy"
+      event:
+        rule_id: AttachRolePolicy
+        user_name: dev.contractor
+        url_path: "arn:aws:iam::aws:policy/AdministratorAccess"
+    - why: "a second key made for another account"
+      event:
+        rule_id: CreateAccessKey
+        user_name: dev.contractor
+        target_user: svc.backup
+    - why: "the trust of a role rewritten"
+      event:
+        rule_id: UpdateAssumeRolePolicy
+        user_name: dev.contractor
+  negative:
+    - why: "reading a policy is not granting one"
+      event:
+        rule_id: GetUserPolicy
+        user_name: dev.contractor
+    - why: "a policy taken off a role grants nothing"
+      event:
+        rule_id: DetachRolePolicy
+        user_name: dev.contractor

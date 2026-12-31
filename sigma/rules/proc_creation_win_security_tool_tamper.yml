@@ -1,0 +1,40 @@
+title: Endpoint Protection Disabled or Stopped
+id: f37fd221-31fb-4faa-a79f-b4864e61bbe2
+status: test
+description: |
+  Defender's protections switched off, or a whole drive or a folder any user writes to excluded from them,
+  or an EDR / audit agent stopped, deleted or disabled with Stop-Service, net or sc. These agents are meant to run continuously, so blinding one is a defense-evasion
+  precursor to hands-on activity. The realtime counterpart of the Windows half of the
+  `security_tool_tamper` hunt.
+author: Aletheia SOC
+date: 2026-10-04
+tags:
+  - attack.defense-evasion
+  - attack.t1562.001
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_defender:
+    CommandLine|contains|all:
+      - 'set-mppreference'
+      - ' -disable'
+  selection_defender_alias:
+    CommandLine|re|i: 'set-mppreference\b.*\s-(drtm|dbm|dioavp|dscrptsc|dbaf|dips)\b'
+  selection_defender_exclusion:
+    CommandLine|re|i: '(add|set)-mppreference\b.*-exclusionpath[\s:]+([^;|]*,\s*)?["'']?(([a-z]:(\\programdata)?|%programdata%|\$env:programdata)\\?\*?["'']?(\s|,|;|$)|\S*\\(users|temp)\b|\$env:(te?mp|public|userprofile|(local)?appdata)\b)'
+  stop_service:
+    - CommandLine|contains: 'stop-service'
+    - CommandLine|re|i: '\b(net1?|sc)(\.exe)?"?\s+(\\\\\S+\s+)?(stop|delete)\s|\bsc(\.exe)?"?\s+(\\\\\S+\s+)?config\s.*start=\s*disabled|\bset-service\b.*-startuptype[\s:]+["'']?disabled'
+  stop_target:
+    CommandLine|contains:
+      - 'windefend'
+      - 'defender'
+      - 'wazuh'
+      - 'falcon'
+      - 'crowdstrike'
+      - 'sentinel'
+  condition: 1 of selection_* or (stop_service and stop_target)
+falsepositives:
+  - An administrator troubleshooting the agent itself
+level: high

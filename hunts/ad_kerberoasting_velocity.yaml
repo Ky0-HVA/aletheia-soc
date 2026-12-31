@@ -1,0 +1,83 @@
+name: ad_kerberoasting_velocity
+title: "Kerberoasting by velocity — one account, many service accounts' tickets in minutes"
+hypothesis: |
+  One user account obtained Kerberos service tickets (Security Event ID 4769, success) for many
+  DISTINCT user-backed service accounts inside one five-minute window, whatever the ticket's
+  encryption type. A roasting tool asks for a ticket per account that carries an SPN, one after the
+  other (`T1558.003`); `ad_kerberoasting` sees it only when the ticket comes back RC4, so a tool that
+  takes AES tickets, or a domain where RC4 is off, passes it. The count of distinct services is the
+  shape that stays.
+
+  Fields, from the event's own reference (learn.microsoft.com, "4769(S, F): A Kerberos service ticket
+  was requested", generated only on domain controllers, once per TGS request): `TargetUserName` is the
+  requester as `account@REALM`, a computer account's name part ends in `$`; `ServiceName` is "the name
+  of the account or computer for which the service ticket was requested" — an account name, not the
+  SPN string, so `krbtgt` and names ending in `$` are the ticket-granting service and machine
+  services and are left out; `Status` `0x0` is KDC_ERR_NONE; `TicketEncryptionType` is reported, not
+  filtered. Read from the flat Windows forwarding keys and from Wazuh `eventchannel`
+  (`data.win.eventdata.<camelCase>`).
+
+  Benign neighbours a tenant declares in its known environment: an inventory or vulnerability
+  scanner, a monitoring account that logs on to every SQL and web service account in a sweep. The
+  threshold is not yet measured on a lab domain.
+
+  The identity playbook opens credential access when the `identity.kerberoast` fact
+  `user_services` is above four. That is not this hunt's floor: the fact counts distinct
+  user-backed service names over the whole case window, not one five-minute bucket, so a case this
+  hunt raises gets the credential checks, and so does a user who reached five such services over a
+  day. The fact is read only by the SQL engine (`user_backed_service` is a computed column); on the
+  search engine it is absent, the branch does not open, and that reads as UNKNOWN, not clean.
+mitre_tactics:    ["TA0006"]
+mitre_techniques: ["T1558.003"]
+playbook:         identity
+schedule:         "*/20 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    argMax(hostname, time)                           AS hostname,
+    argMax(user_name, time)                          AS actor,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    argMax(src_ip, time)                             AS src_ip,
+    bucket                                           AS window_start,
+    uniqExact(lower(service_name))                   AS distinct_services,
+    -- Every service name whole; the count beside it says how many there are.
+    groupUniqArray(service_name)                     AS services,
+    groupUniqArray(enc_type)                         AS enc_types,
+    count()                                          AS ticket_requests,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM (
+    SELECT
+      hostname, user_name, user_key, user_key_basis, src_ip, time, raw, event_id,
+      toStartOfInterval(time, INTERVAL 5 MINUTE) AS bucket,
+      coalesce(nullIf(JSONExtractString(raw, 'ServiceName'), ''),
+               JSONExtractString(raw, 'data', 'win', 'eventdata', 'serviceName')) AS service_name,
+      coalesce(nullIf(JSONExtractString(raw, 'TicketEncryptionType'), ''),
+               JSONExtractString(raw, 'data', 'win', 'eventdata', 'ticketEncryptionType')) AS enc_type
+    FROM soc.events_all
+    WHERE tenant_id = '{{ tenant_id }}'
+      AND {{ window }}
+      AND rule_id IN ('win_eid_4769')
+      AND lower(coalesce(nullIf(outcome, ''),
+                         nullIf(JSONExtractString(raw, 'Status'), ''),
+                         JSONExtractString(raw, 'data', 'win', 'eventdata', 'status'))) IN
+            ('success', '0x0', '0')
+      AND NOT (
+        lower(coalesce(nullIf(JSONExtractString(raw, 'ServiceName'), ''),
+                       JSONExtractString(raw, 'data', 'win', 'eventdata', 'serviceName'))) IN ('krbtgt', '')
+        OR coalesce(nullIf(JSONExtractString(raw, 'ServiceName'), ''),
+                    JSONExtractString(raw, 'data', 'win', 'eventdata', 'serviceName')) ILIKE 'krbtgt/%'
+        OR coalesce(nullIf(JSONExtractString(raw, 'ServiceName'), ''),
+                    JSONExtractString(raw, 'data', 'win', 'eventdata', 'serviceName')) LIKE '%$'
+      )
+      AND NOT (match(ifNull(user_name, ''), '\\$(@|$)'))
+  )
+  GROUP BY user_key, ifNull(user_key, user_name), bucket
+  HAVING distinct_services >= 5
+severity_expr: "4 if distinct_services >= 10 else 3"
+iris:
+  case_title: "Kerberoasting sweep — {{ distinct_services }} service accounts by {{ actor }} ({{ tenant_id }})"
+  classification: "Credential access"

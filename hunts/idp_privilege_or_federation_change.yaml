@@ -1,0 +1,139 @@
+name: idp_privilege_or_federation_change
+title: "IdP admin role granted or a federation trust added"
+hypothesis: |
+  A principal was granted administrator privilege at the IdP, or a new identity
+  provider / federation trust was created. Adding a federation trust is the
+  Golden-SAML persistence used in SolarWinds: once an attacker controls a trusted
+  IdP or the token-signing trust, they can mint any identity and every downstream
+  service accepts it — no password, no MFA, invisible to per-account detection.
+  An admin-role grant is the same escalation one level down. Both are rare,
+  high-fidelity, and change the blast radius to the whole tenant.
+mitre_tactics:    ["TA0003", "TA0004"]
+mitre_techniques: ["T1484.002", "T1098.003"]
+playbook:         identity
+schedule:         "*/30 * * * *"
+lookback_days:    7
+tenants:          ["all"]
+sql: |
+  SELECT
+    argMax(user_name, time)                          AS actor,
+    user_key,
+    min(user_key_basis)                              AS user_key_basis,
+    coalesce(nullIf(JSONExtractString(raw, 'eventType'), ''), rule_id) AS event_type,
+    coalesce(nullIf(JSONExtractString(arrayElement(JSONExtractArrayRaw(coalesce(raw, ''), 'target'), 1), 'alternateId'), ''),
+             nullIf(target_user, ''), nullIf(app_name, ''),
+             nullIf(JSONExtractString(raw, 'targetResources', 1, 'displayName'), ''),
+             -- A group or an application: Entra's Event Hub envelope, then the Unified Audit Log.
+             nullIf(JSONExtractString(raw, 'properties', 'targetResources', 1, 'displayName'), ''),
+             JSONExtractString(raw, 'ObjectId'))         AS target,
+    -- A grant the provider refused is an attempt, not an administrator.
+    coalesce(nullIf(outcome, ''), 'UNKNOWN')         AS result,
+    extract(lower(coalesce(raw, '')), '"role.displayname"[^{}]*"newvalue"[^,{}]*?([^"\\\\]*administrator[^"\\\\]*)') AS role_granted,
+    src_ip,
+    count()                                          AS changes,
+    {{ provenance }},
+    min(time)                                        AS first_seen,
+    max(time)                                        AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid IN (3002, 6003)
+    -- Okta (3002) names the act in `eventType`. Entra has no such field: its directory audit and the Unified
+    -- Audit Log (6003 both) name the act in the activity, kept as `rule_id`, and the role in a modifiedProperties
+    -- entry, whose new value is the role given and whose old value is the role taken away.
+    AND (JSONExtractString(raw, 'eventType') IN
+           ('user.account.privilege.grant', 'group.privilege.grant',
+            'system.idp.lifecycle.create', 'system.idp.lifecycle.activate',
+            'system.idp.lifecycle.update')
+         OR rule_id IN ('o365-set domain authentication.', 'o365-set federation settings on domain.')
+         OR match(lower(coalesce(raw, '')), '"role.displayname"[^{}]*"newvalue"[^,{}]*administrator'))
+  GROUP BY user_key, ifNull(user_key, user_name), event_type, target, role_granted, result, src_ip
+  HAVING changes >= 1
+severity_expr: "5"
+iris:
+  case_title: "IdP privilege / federation change — {{ event_type }} ({{ tenant_id }})"
+  classification: "Persistence + privilege escalation at the IdP"
+fixtures:
+  positive:
+    why: "a new identity provider added to the tenant — a second front door"
+    event:
+      user_name: admin.root
+      raw:
+        eventType: system.idp.lifecycle.create
+        target: "SAML — partner-idp"
+  also:
+    - why: "Entra's directory audit: a person is given Global Administrator"
+      event: &entra_role_change
+        class_uid: 6003
+        rule_id: "o365-add member to role."
+        user_name: alice.k@corp.example
+        target_user: bob.m@corp.example
+        raw:
+          activityDisplayName: Add member to role
+          loggedByService: Core Directory
+          targetResources:
+            - type: User
+              userPrincipalName: bob.m@corp.example
+              modifiedProperties:
+                - {displayName: Role.DisplayName, oldValue: null, newValue: '"Global Administrator"'}
+    - why: "the same grant as the Unified Audit Log writes it, the role under its older name"
+      event:
+        class_uid: 6003
+        rule_id: "o365-add member to role."
+        user_name: alice.k@corp.example
+        raw:
+          Workload: AzureActiveDirectory
+          Operation: Add member to role.
+          ObjectId: bob.m@corp.example
+          ModifiedProperties:
+            - {Name: Role.DisplayName, NewValue: Company Administrator, OldValue: ""}
+    - why: "an application is given the role: an account nobody signs in with, which a password reset does not end"
+      event:
+        class_uid: 6003
+        rule_id: "o365-add member to role."
+        user_name: alice.k@corp.example
+        app_name: evil-backup-app
+        raw:
+          activityDisplayName: Add member to role
+          targetResources:
+            - type: ServicePrincipal
+              displayName: evil-backup-app
+              modifiedProperties:
+                - {displayName: Role.DisplayName, oldValue: null, newValue: '"Global Administrator"'}
+    - why: "a domain of the Entra tenant now trusts another identity provider"
+      event:
+        class_uid: 6003
+        rule_id: "o365-set federation settings on domain."
+        user_name: alice.k@corp.example
+        raw:
+          activityDisplayName: Set federation settings on domain
+  negative:
+    - why: "removing an IdP shrinks the trust surface; the hypothesis is about widening it"
+      event:
+        user_name: admin.root
+        raw:
+          eventType: system.idp.lifecycle.deactivate
+          target: "SAML — retired-idp"
+    - why: "the same Entra operation gives a role that administers nothing"
+      event:
+        <<: *entra_role_change
+        raw:
+          activityDisplayName: Add member to role
+          loggedByService: Core Directory
+          targetResources:
+            - type: User
+              userPrincipalName: bob.m@corp.example
+              modifiedProperties:
+                - {displayName: Role.DisplayName, oldValue: null, newValue: '"Directory Readers"'}
+    - why: "Global Administrator taken away: the role is the old value, in either order the fields come in"
+      event:
+        <<: *entra_role_change
+        rule_id: "o365-remove member from role."
+        raw:
+          activityDisplayName: Remove member from role
+          loggedByService: Core Directory
+          targetResources:
+            - type: User
+              userPrincipalName: bob.m@corp.example
+              modifiedProperties:
+                - {displayName: Role.DisplayName, newValue: null, oldValue: '"Global Administrator"'}

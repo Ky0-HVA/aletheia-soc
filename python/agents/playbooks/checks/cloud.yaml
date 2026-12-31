@@ -1,0 +1,391 @@
+domain: cloud
+
+checks:
+  - id: cloud.call_trail
+    question: Which calls did this principal make around the alert, from where, and which failed?
+    applies_to: [user]
+    role: any
+    needs: [cloud_audit]
+    sql: |
+      SELECT rule_id, src_ip, outcome, http_user_agent, actor_user, user_name, event_id,
+             {workload} AS workload, count() AS calls, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND {window}
+      GROUP BY rule_id, src_ip, outcome, http_user_agent, actor_user, user_name, event_id, workload
+      ORDER BY first_seen, event_id
+      LIMIT 200
+    reads:
+      - {fact: calls, take: sum, column: calls}
+      - {fact: apis, take: values, column: rule_id}
+      - {fact: failures, take: sum, column: calls, where: {outcome: [failure]}}
+    supports: "A burst of denied calls (enumerating what the key may do), then the privileged call that succeeded."
+    refutes: "Test the automation explanation against the full session and change record. Routine calls alone cannot exclude a second actor. At the row limit, split the window before inferring continuity."
+    scope_exempt: true
+
+  - id: cloud.first_calls
+    question: Which calls did this principal make for the first time in its history inside the incident window?
+    applies_to: [user]
+    role: any
+    needs: [cloud_audit]
+    baseline: true
+    sql: |
+      SELECT rule_id, uniqExact(src_ip) AS sources, count() AS calls, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND ({baseline} OR {window})
+      GROUP BY rule_id
+      ORDER BY first_seen DESC
+      LIMIT 300
+    reads:
+      - {fact: new_calls, take: new, column: first_seen}
+    supports: "A principal that never granted, exported or created keys doing so now — the call is new for it, not just rare."
+    refutes: "Every call has a history for this principal."
+    scope_exempt: true
+
+  - id: cloud.source_addresses
+    question: From which addresses and clients did this principal call the control plane, and which are new in its history?
+    applies_to: [user]
+    role: any
+    needs: [cloud_audit]
+    baseline: true
+    sql: |
+      SELECT src_ip, http_user_agent, count() AS calls, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND ({baseline} OR {window})
+      GROUP BY src_ip, http_user_agent
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_sources, take: new, column: first_seen}
+      - {fact: sources, take: values, column: src_ip}
+    supports: "A key used from an address or a client the principal never used — a stolen key, not the owner's automation."
+    refutes: "The principal's own address and client throughout the history. The region is only in the raw line."
+    scope_exempt: true
+
+  - id: cloud.console_signins
+    question: Did this principal sign in to a console or assume a role, with or without MFA?
+    applies_to: [user]
+    role: any
+    needs: [cloud_audit]
+    sql: |
+      SELECT rule_id, src_ip, auth_protocol, outcome, count() AS signins, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND {window}
+        AND (rule_id IN ('ConsoleLogin', 'AssumeRole', 'AssumeRoleWithSAML', 'AssumeRoleWithWebIdentity',
+                         'GetSessionToken', 'GetFederationToken')
+          OR rule_id LIKE 'auth-%-vsphere')
+      GROUP BY rule_id, src_ip, auth_protocol, outcome
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: signins, take: sum, column: signins}
+      - {fact: without_mfa, take: sum, column: signins, where: {auth_protocol: [password]}}
+    supports: "A console sign-in with a password and no MFA, or a role assumed from a new source, right before the privileged calls."
+    refutes: "MFA sign-ins from the principal's usual address."
+    stage: TA0001
+    mechanism: initial_access.cloud_console_signin
+    proof_role: precondition
+
+  - id: cloud.grant_changes
+    question: Was a policy, role or binding granted to or by this principal — IAM policies, group membership, trust policies, cluster role bindings, vCenter permissions?
+    applies_to: [user]
+    role: any
+    needs: [cloud_audit]
+    sql: |
+      SELECT rule_id, actor_user, target_user, src_ip, outcome, count() AS changes, any(raw) AS record,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND {window}
+        AND (rule_id IN ('AttachUserPolicy', 'AttachRolePolicy', 'AttachGroupPolicy', 'PutUserPolicy', 'PutRolePolicy',
+                         'PutGroupPolicy', 'CreatePolicyVersion', 'SetDefaultPolicyVersion', 'AddUserToGroup',
+                         'UpdateAssumeRolePolicy', 'CreateRole', 'AddRoleToInstanceProfile', 'SetIamPolicy',
+                         'SetIAMPolicy')
+          OR rule_id LIKE 'create:%rolebindings' OR rule_id LIKE 'update:%rolebindings' OR rule_id LIKE 'patch:%rolebindings'
+          OR rule_id LIKE 'create:%roles' OR rule_id LIKE 'update:%roles' OR rule_id LIKE 'patch:%roles'
+          OR rule_id LIKE 'vsphere-%permission%' OR rule_id LIKE 'vsphere-%role%')
+      GROUP BY rule_id, actor_user, target_user, src_ip, outcome
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: changes, take: sum, column: changes}
+      - {fact: apis, take: values, column: rule_id}
+      - {fact: targets, take: values, column: target_user}
+    supports: "A permission granted shortly before it was used — CloudTrail does not record which policy allowed a call, so the grant before it is the provenance."
+    refutes: "Infrastructure-as-code deploying under its own role at its usual time."
+    stage: TA0004
+    mechanism: privesc.cloud_iam_grant
+    proof_role: precondition
+    bears: {reading: malicious, fact: changes, weight_tier: E1, mechanism: iam_or_rbac_grant}
+
+  - id: cloud.grant_baseline
+    question: Did this principal routinely grant roles, policies or bindings before the incident window — a legitimate GitOps or provisioning controller rather than a newly abused service account?
+    applies_to: [user]
+    role: any
+    needs: [cloud_audit]
+    baseline: true
+    sql: |
+      SELECT rule_id, src_ip, outcome, count() AS changes, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND ({baseline} OR {window})
+        AND outcome = 'success'
+        AND (rule_id IN ('AttachUserPolicy', 'AttachRolePolicy', 'AttachGroupPolicy', 'PutUserPolicy', 'PutRolePolicy',
+                         'PutGroupPolicy', 'CreatePolicyVersion', 'SetDefaultPolicyVersion', 'AddUserToGroup',
+                         'UpdateAssumeRolePolicy', 'CreateRole', 'AddRoleToInstanceProfile', 'SetIamPolicy',
+                         'SetIAMPolicy')
+          OR rule_id LIKE 'create:%rolebindings' OR rule_id LIKE 'update:%rolebindings' OR rule_id LIKE 'patch:%rolebindings'
+          OR rule_id LIKE 'create:%roles' OR rule_id LIKE 'update:%roles' OR rule_id LIKE 'patch:%roles'
+          OR rule_id LIKE 'vsphere-%permission%' OR rule_id LIKE 'vsphere-%role%')
+      GROUP BY rule_id, src_ip, outcome
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: seen_before_grants, take: seen_before, column: first_seen}
+      - {fact: baseline_apis, take: values, column: rule_id, before: first_seen, since: last_seen}
+    supports: "The principal granted the same class of roles or bindings before the incident window: an existing GitOps or IAM provisioning controller."
+    refutes: "The principal has no history of granting roles, policies or cluster bindings before the incident window."
+    stage: TA0004
+    mechanism: privesc.cloud_iam_grant
+    proof_role: anchor
+    bears: {reading: benign, fact: seen_before_grants, weight_tier: B1}
+
+  - id: cloud.new_credentials
+    question: Did this principal create keys, users, login profiles, service accounts or identity providers — a way back into the plane?
+    applies_to: [user]
+    role: any
+    needs: [cloud_audit]
+    sql: |
+      SELECT rule_id, actor_user, target_user, src_ip, outcome, count() AS created, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND {window}
+        AND (rule_id IN ('CreateAccessKey', 'CreateLoginProfile', 'UpdateLoginProfile', 'CreateUser',
+                         'CreateServiceSpecificCredential', 'UploadSSHPublicKey', 'UploadSigningCertificate',
+                         'CreateSAMLProvider', 'UpdateSAMLProvider', 'CreateOpenIDConnectProvider',
+                         'DeactivateMFADevice', 'DeleteVirtualMFADevice')
+          OR rule_id LIKE 'create:serviceaccounts%'
+          OR (rule_id = 'create:secrets' AND NOT match(raw, '"objectRef":\\s*\\{[^{}]*"name":\\s*"sh\\.helm\\.release\\.v1\\.[^"]+\\.v[0-9]+"'))
+          OR rule_id LIKE 'vsphere-%account.create%')
+      GROUP BY rule_id, actor_user, target_user, src_ip, outcome
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: created, take: sum, column: created}
+      - {fact: apis, take: values, column: rule_id}
+    supports: "A new access key, login profile or identity provider made by a principal that does not provision — persistence that survives revoking the session."
+    refutes: "The identity team's provisioning role."
+    stage: TA0003
+    mechanism: persistence.cloud_credential
+    proof_role: precondition
+    bears: {reading: malicious, fact: created, weight_tier: E1, mechanism: credential_provisioning}
+
+  - id: cloud.data_access
+    question: Did this principal read, copy or share data in bulk — objects, tables, snapshots, exports, secrets?
+    applies_to: [user]
+    role: any
+    needs: [cloud_audit]
+    sql: |
+      SELECT rule_id, src_ip, outcome, count() AS calls, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND {window}
+        AND (rule_id IN ('GetObject', 'SelectObjectContent', 'GetObjectTorrent', 'BatchGetItem', 'Scan',
+                         'DownloadDBLogFilePortion', 'CreateSnapshot', 'CopySnapshot', 'ModifySnapshotAttribute',
+                         'ModifyDBSnapshotAttribute', 'CopyDBSnapshot', 'CreateInstanceExportTask', 'PutBucketPolicy',
+                         'PutBucketAcl', 'DeleteBucketPublicAccessBlock', 'GetSecretValue')
+          OR rule_id ILIKE '%export%' OR rule_id ILIKE '%download%'
+          OR rule_id LIKE 'get:secrets%' OR rule_id LIKE 'list:secrets%')
+      GROUP BY rule_id, src_ip, outcome
+      ORDER BY calls DESC
+      LIMIT 100
+    reads:
+      - {fact: calls, take: sum, column: calls}
+      - {fact: apis, take: values, column: rule_id}
+      - {fact: sources, take: values, column: src_ip}
+    supports: "Hundreds of reads, a snapshot shared outside the account or a bucket opened to the world, from a source new for the principal — collection and exfiltration."
+    refutes: "The backup or analytics role reading what it reads every day."
+    stage: TA0009
+    mechanism: collection.cloud_bulk_read
+    proof_role: precondition
+
+  - id: cloud.cluster_exec
+    question: Did this principal open a shell into a pod, attach to one, forward a port, or start a privileged pod?
+    applies_to: [user]
+    role: any
+    needs: [cloud_audit]
+    sql: |
+      SELECT rule_id, src_ip, url_path, {workload} AS workload, outcome, count() AS calls, min(time) AS first_seen,
+             max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND {window}
+        AND (rule_id IN ('create:pods/exec', 'create:pods/attach', 'create:pods/portforward', 'get:pods/exec',
+                         'create:nodes/proxy', 'patch:pods/ephemeralcontainers')
+          OR (rule_id = 'create:pods' AND (raw ILIKE '%"privileged":true%' OR raw ILIKE '%"hostpid":true%'
+            OR raw ILIKE '%"hostnetwork":true%' OR raw ILIKE '%"hostpath"%')))
+      GROUP BY rule_id, src_ip, url_path, workload, outcome
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: calls, take: sum, column: calls}
+      - {fact: paths, take: values, column: url_path}
+      - {fact: workloads, take: values, column: workload}
+    supports: "An exec into a pod or a privileged pod by a principal that deploys through CI — a hand on the cluster, and a path to the node."
+    refutes: "The platform team's break-glass account, recorded as such."
+    stage: TA0002
+    mechanism: execution.pod_exec
+    proof_role: precondition
+    bears: {reading: malicious, fact: calls, weight_tier: E1, mechanism: cluster_exec}
+
+  - id: cloud.swarm_got_through
+    question: While this swarm was being refused, did any account get a sensitive Kubernetes action accepted — a Secret read, a binding, an exec, a workload write — that it had never had accepted before?
+    applies_to: [swarm]
+    role: any
+    needs: [cloud_audit]
+    baseline: true
+    sql: |
+      SELECT user_name, user_key, src_ip, rule_id, count() AS actions, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND ({baseline} OR {window})
+        AND rule_id IN ('list:secrets', 'get:secrets', 'create:pods/exec', 'get:pods/exec', 'create:pods/attach',
+                        'create:clusterrolebindings', 'create:rolebindings', 'patch:clusterrolebindings',
+                        'create:pods', 'create:deployments', 'create:daemonsets', 'create:jobs', 'create:cronjobs',
+                        'patch:deployments', 'patch:daemonsets', 'create:serviceaccounts/token')
+        AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+        AND user_name NOT LIKE 'system:node:%'
+        AND (user_name NOT IN ('system:kube-controller-manager', 'system:kube-scheduler')
+          OR ifNull(src_ip, '') NOT IN ('127.0.0.1', '::1')
+          OR (ifNull(http_user_agent, '') NOT LIKE 'kube-controller-manager/%'
+            AND ifNull(http_user_agent, '') NOT LIKE 'kube-scheduler/%'))
+      GROUP BY user_name, user_key, src_ip, rule_id
+      ORDER BY first_seen
+      LIMIT 200
+    reads:
+      - {fact: got_through, take: new, column: first_seen}
+      - {fact: accounts, take: values, column: user_name}
+    supports: "An account had a sensitive action accepted for the first time while the swarm drew the eye: the intrusion the swarm was cover for."
+    refutes: "Asked, and nothing new got through in the window: what was accepted there had been accepted before."
+    stage: TA0005
+    mechanism: evasion.swarm_cover
+    proof_role: effect
+    bears: {reading: malicious, fact: got_through, weight_tier: E1, mechanism: swarm_cover_breach}
+
+  - id: cloud.hypervisor_control
+    question: Did this principal, or anyone on this ESXi host, enable SSH or the shell, leave lockdown, add an account or a permission, or power off or remove virtual machines?
+    applies_to: [user, host]
+    role: any
+    needs: [cloud_audit]
+    sql: |
+      SELECT event_id, outcome,
+             hostname, rule_id, actor_user, src_ip, any(rule_description) AS what, count() AS events,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND rule_id LIKE 'vsphere-%'
+        AND {window}
+        AND (rule_id ILIKE '%ssh%' OR rule_id ILIKE '%shell%' OR rule_id ILIKE '%lockdown%'
+          OR rule_id ILIKE '%account.create%' OR rule_id ILIKE '%permission%' OR rule_id ILIKE '%role%'
+          OR rule_id ILIKE '%poweredoff%' OR rule_id ILIKE '%removed%' OR rule_id ILIKE '%datastore%')
+      GROUP BY event_id, outcome, hostname, rule_id, actor_user, src_ip
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: changes, take: sum, column: events}
+      - {fact: kinds, take: values, column: rule_id}
+    supports: "SSH enabled and lockdown left, then machines powered off — the hypervisor ransomware preparation, below every guest's own controls."
+    refutes: "Maintenance by the virtualisation team inside a change window."
+    stage: TA0040
+    mechanism: impact.hypervisor_control
+    proof_role: precondition
+    bears: {reading: malicious, fact: changes, weight_tier: E2, mechanism: hypervisor_control_change}
+
+  - id: cloud.k8s_control_plane_tamper
+    question: Did this principal alter Kubernetes NetworkPolicies or cluster Mutating/ValidatingWebhookConfigurations outside system controllers — disabling network isolation or hooking admission control?
+    applies_to: [user]
+    role: any
+    needs: [cloud_audit]
+    sql: |
+      SELECT rule_id, actor_user, src_ip, outcome, count() AS calls, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND {window}
+        AND outcome = 'success'
+        AND rule_id IN (
+          'delete:networkpolicies',
+          'patch:networkpolicies',
+          'update:networkpolicies',
+          'create:mutatingwebhookconfigurations',
+          'update:mutatingwebhookconfigurations',
+          'patch:mutatingwebhookconfigurations',
+          'delete:mutatingwebhookconfigurations',
+          'create:validatingwebhookconfigurations',
+          'update:validatingwebhookconfigurations',
+          'patch:validatingwebhookconfigurations',
+          'delete:validatingwebhookconfigurations'
+        )
+      GROUP BY rule_id, actor_user, src_ip, outcome
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: tamper_calls, take: sum, column: calls}
+      - {fact: apis, take: values, column: rule_id}
+    supports: "An application or CI principal deleting NetworkPolicies or registering admission webhooks weakens cluster boundaries and establishes cluster-wide persistence."
+    refutes: "A cluster CNI or cert-manager controller performing scheduled reconciliation."
+    stage: TA0005
+    mechanism: evasion.k8s_policy_tamper
+    proof_role: precondition
+    bears: {reading: malicious, fact: tamper_calls, weight_tier: E1, mechanism: admission_or_policy_tamper}
+
+  - id: cloud.k8s_control_plane_baseline
+    question: Did this principal routinely reconcile Kubernetes NetworkPolicies or admission webhook configurations before the incident window — a legitimate CNI/cert-manager operator rather than tampering?
+    applies_to: [user]
+    role: any
+    needs: [cloud_audit]
+    baseline: true
+    sql: |
+      SELECT rule_id, src_ip, count() AS calls, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE {entity}
+        AND class_uid = 6003
+        AND ({baseline} OR {window})
+        AND outcome = 'success'
+        AND rule_id IN (
+          'delete:networkpolicies',
+          'patch:networkpolicies',
+          'update:networkpolicies',
+          'create:mutatingwebhookconfigurations',
+          'update:mutatingwebhookconfigurations',
+          'patch:mutatingwebhookconfigurations',
+          'delete:mutatingwebhookconfigurations',
+          'create:validatingwebhookconfigurations',
+          'update:validatingwebhookconfigurations',
+          'patch:validatingwebhookconfigurations',
+          'delete:validatingwebhookconfigurations'
+        )
+      GROUP BY rule_id, src_ip
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: seen_before_tamper, take: seen_before, column: first_seen}
+      - {fact: apis, take: values, column: rule_id, before: first_seen, since: last_seen}
+    supports: "The principal reconciled NetworkPolicies or admission webhooks routinely prior to the incident window."
+    refutes: "No prior history of NetworkPolicy or admission webhook writes exists for this principal."
+    stage: TA0005
+    mechanism: evasion.k8s_policy_tamper
+    proof_role: anchor
+    bears: {reading: benign, fact: seen_before_tamper, weight_tier: B1}

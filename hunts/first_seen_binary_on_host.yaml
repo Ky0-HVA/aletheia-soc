@@ -1,0 +1,90 @@
+name: first_seen_binary_on_host
+title: "A binary or parent→child pair seen on this host for the first time"
+hypothesis: |
+  "Has this host ever behaved unusually" needs a baseline, and the platform
+  already keeps one: soc.entity_nodes carries first_seen per entity. It simply
+  had no rows for processes, so every never-seen-before question had to build
+  its own anti-join over raw events — which is why exactly one such hunt
+  existed.
+
+  Scoped PER HOST on purpose. A binary that is ordinary on a build server is
+  not ordinary on a domain controller, and a fleet-wide baseline hides exactly
+  the case worth finding.
+
+  Volume control is the baseline itself: on a settled host the set of binaries
+  stops growing, so a burst of first-sightings is the signal. A newly onboarded
+  host reports its whole inventory once — expected, and the reason first_seen
+  is compared against the entity's own age rather than a fixed date.
+
+  An install is context, never an alert by itself: it starts a dozen helpers for the
+  first time and brings the program that is then tried. The row is a lead (severity 2:
+  stored, no case) when every launch of the entity came at most ten minutes after an
+  install run of the same account on the host. The table holds no command line, so that
+  is read from the launches of the same days. A program an intruder installs and then
+  runs is a lead here too: what it does, a scan or a logon elsewhere, is for the hunts
+  and rules of that act. A launch under another account, or later, is a finding.
+mitre_tactics:    ["TA0002"]
+mitre_techniques: ["T1204", "T1059"]
+playbook:         endpoint
+schedule:         "7 */6 * * *"
+tenants:          ["all"]
+lookback_days:    2
+sql: |
+  SELECT
+    splitByChar('|', n.entity_id)[1]        AS hostname,
+    n.entity_type                           AS kind,
+    n.entity_id                             AS entity,
+    n.first_seen                            AS first_seen,
+    n.last_seen                             AS last_seen,
+    n.event_count                           AS hits,
+    h.first_seen                            AS host_first_seen,
+    p.by_install                            AS by_install
+  FROM soc.entity_nodes AS n
+  INNER JOIN (
+    SELECT entity_id, min(first_seen) AS first_seen
+    FROM soc.entity_nodes
+    WHERE tenant_id = '{{ tenant_id }}' AND entity_type = 'host'
+    GROUP BY entity_id
+  ) AS h ON h.entity_id = splitByChar('|', n.entity_id)[1]
+  LEFT JOIN (
+    -- A program and its pair, every launch of which came within ten minutes of an install run of the same account.
+    SELECT
+      arrayJoin([concat(e.hostname, '|', coalesce(e.process_name, '')),
+                 concat(e.hostname, '|', coalesce(e.parent_process_name, ''), '>', coalesce(e.process_name, ''))]) AS entity,
+      min(coalesce(e.time BETWEEN i.installed_at AND i.installed_at + INTERVAL 10 MINUTE, 0)) AS by_install
+    FROM soc.events_all AS e
+    LEFT JOIN (
+      -- No window token here or below: the retro run would then run this hunt, whose table has no ingest time.
+      -- What the same account began on the host within ten minutes of an install run, the run itself included: by its pid, name
+      -- and day, so that a pid used again is another launch, with the latest run before it (ASOF). One text in three hunts.
+      SELECT l.host AS begun_host, l.launch AS begun, max(r.run_at) AS installed_at, argMax(r.run_line, r.run_at) AS install_line
+      FROM (
+        SELECT coalesce(hostname, '') AS host, coalesce(user_name, '') AS account, assumeNotNull(time) AS began_at,
+               concat(coalesce(process_pid, ''), '|', lowerUTF8(coalesce(process_name, '')), '|', toString(toDate(began_at))) AS launch
+        FROM soc.events_all
+        WHERE tenant_id = '{{ tenant_id }}' AND class_uid = 1007 AND time > now() - INTERVAL {{ lookback_days }} DAY AND coalesce(user_name, '') != '' AND coalesce(process_pid, '') != ''
+      ) AS l
+      ASOF INNER JOIN (
+        SELECT coalesce(hostname, '') AS run_host, coalesce(user_name, '') AS run_account, assumeNotNull(time) AS run_at, coalesce(cmd_line, '') AS run_line
+        FROM soc.events_all
+        WHERE tenant_id = '{{ tenant_id }}' AND class_uid = 1007 AND time > now() - INTERVAL {{ lookback_days }} DAY
+          -- In a lambda, or the offline row model reads the pattern as what this hunt looks for.
+          AND arrayExists(x -> match(x, '^((\\x22[^\\x22]*[/\\\\]|\\S*[/\\\\])?(node|ruby|bash|sh|python[0-9.]*)(\\.exe)?\\x22?(\\s+-\\S+(\\s+[^-\\s]\\S*)?)*?\\s+)?(\\x22[^\\x22]*[/\\\\]|\\S*[/\\\\])?(((npm(-cli\\.js|\\.cmd)?|pnpm(\\.c?js|\\.cmd)?|yarn(-[0-9.]+\\.cjs|\\.js|\\.cmd)?|node-gyp(\\.js)?|pip[0-9.]*(\\.exe)?|gem|cargo|brew(\\.rb|\\.sh)?|dnf|yum)\\x22?(\\s+-\\S+(\\s+[^-\\s]\\S*)?)*?\\s+(install|i|ci|add|update|upgrade|reinstall|rebuild)|apt(-get)?(\\s+--?[^s\\s-]\\S*(\\s+[^-\\s]\\S*)?)*?\\s+(install|reinstall|(full-|dist-)?upgrade)|(npx(-cli\\.js|\\.cmd)?|postinstall\\.rb)\\x22?)(\\s|$)|yarn(-[0-9.]+\\.cjs|\\.js|\\.cmd)?\\x22?(\\s+--?[^\\s\\-vh]\\S*)*$)'), [lowerUTF8(coalesce(cmd_line, ''))])
+      ) AS r ON r.run_host = l.host AND r.run_account = l.account AND l.began_at >= r.run_at
+      WHERE l.began_at <= r.run_at + INTERVAL 10 MINUTE
+      GROUP BY begun_host, begun
+    ) AS i ON i.begun_host = e.hostname AND i.begun = concat(coalesce(e.process_pid, ''), '|', lowerUTF8(coalesce(e.process_name, '')), '|', coalesce(toString(toDate(e.time)), ''))
+    WHERE e.tenant_id = '{{ tenant_id }}' AND e.class_uid = 1007 AND e.time > now() - INTERVAL {{ lookback_days }} DAY
+    GROUP BY entity
+  ) AS p ON p.entity = n.entity_id
+  WHERE n.tenant_id = '{{ tenant_id }}'
+    AND n.entity_type IN ('process', 'parent_child', 'module')
+    AND n.first_seen > now() - INTERVAL {{ lookback_days }} DAY
+    AND n.event_count <= 5
+    -- Against the HOST's own age, as the hypothesis says: in its first day a host reports its whole
+    -- inventory, which is onboarding, not change.
+    AND n.first_seen > h.first_seen + INTERVAL 1 DAY
+severity_expr: "2 if by_install else 3"
+iris:
+  case_title: "First-seen on host — {{ hostname }} ({{ tenant_id }})"
+  classification: "Execution"

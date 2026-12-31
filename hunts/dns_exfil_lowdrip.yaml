@@ -1,0 +1,34 @@
+name: dns_exfil_lowdrip
+title: "DNS tunneling — sustained low-rate exfil over 14d"
+hypothesis: |
+  A single source IP performs 1000+ TXT/A queries to one base domain
+  over 14 days, with high-entropy subdomain labels. None of the
+  individual hourly bins is anomalous — only the aggregate pattern.
+mitre_tactics:    ["TA0011", "TA0010"]
+mitre_techniques: ["T1071.004", "T1041"]
+playbook:         network
+schedule:         "0 * * * *"
+tenants:          ["all"]
+lookback_days:    14
+sql: |
+  SELECT
+    src_ip,
+    -- The query name from the `dns_query` column the gateway fills (Suricata EVE, Sysmon 22), or
+    -- from Suricata's raw record. The registered domain, not the last two labels: `co.uk`, `com.vn`.
+    cutToFirstSignificantSubdomain(coalesce(nullIf(dns_query, ''), JSONExtractString(raw, 'dns', 'rrname'), '')) AS base_domain,
+    count() AS query_count,
+    uniq(coalesce(nullIf(dns_query, ''), JSONExtractString(raw, 'dns', 'rrname'), '')) AS distinct_labels,
+    {{ provenance }},
+  max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    -- Filter on the DATA SHAPE, not a vendor or a class: any source that names a DNS query
+    -- qualifies, and Sysmon 22 is not class 4001.
+    AND coalesce(nullIf(dns_query, ''), JSONExtractString(raw, 'dns', 'rrname'), '') != ''
+  GROUP BY src_ip, base_domain
+  HAVING query_count > 1000 AND distinct_labels > 500
+severity_expr: "5 if query_count > 5000 else 4"
+iris:
+  case_title: "DNS exfil drip — {{ src_ip }} → {{ base_domain }} ({{ tenant_id }})"
+  classification: "Exfiltration"

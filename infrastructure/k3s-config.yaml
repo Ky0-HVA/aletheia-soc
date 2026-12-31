@@ -1,0 +1,80 @@
+# /etc/rancher/k3s/config.yaml
+# Aletheia SOC v0.1 — hardened K3s server config.
+# Deployed by infrastructure/scripts/setup-host-net.sh, which drops a line ending in `host:<FLAG>` where the
+# site file does not turn that lab part on, and fills __NODEPORT_ADDRESSES__ from the parts the host has.
+
+write-kubeconfig-mode: "0640"
+# Embedded etcd, not the default SQLite: SQLite in WAL mode lost its last commits on a power loss
+# (Flink HA pointers rolled back). A server started with this on an existing SQLite store migrates it once.
+cluster-init: true
+etcd-snapshot-schedule-cron: "0 */6 * * *"
+etcd-snapshot-retention: 28
+write-kubeconfig-group: "k3s"
+
+node-ip: "__K3S_MGMT_ADDR__"        # host:HOST_K3S_MGMT
+bind-address: "__K3S_MGMT_ADDR__"   # host:HOST_K3S_MGMT
+
+tls-san:
+  - "__K3S_MGMT_ADDR__"               # host:HOST_K3S_MGMT
+  - "127.0.0.1"
+  - "__SYSTEM_HOSTNAME__"
+
+# No packaged ingress or load balancer: nothing here uses them, and servicelb's svclb pods bind host ports on
+# every address, the tailnet's included, outside the host firewall's NodePort rules.
+disable:
+  - traefik
+  - servicelb
+
+flannel-backend: "host-gw"
+# Aletheia uses NetworkPolicy heavily (default-deny + allowlists per workload),
+# so we MUST keep policy enforcement on. Do NOT disable this for lab speed.
+disable-network-policy: false
+
+cluster-cidr: "10.42.0.0/16"
+service-cidr: "10.43.0.0/16"
+cluster-dns: "10.43.0.10"
+
+# kube-proxy
+kube-proxy-arg:
+  - "proxy-mode=iptables"
+  # setup-host-net.sh step 7 fills the list with the k3s-mgmt address (__K3S_MGMT_ADDR__/32) when HOST_K3S_MGMT=1;
+  # otherwise it drops the line and NodePorts answer on every address of the host. Never 127.0.0.0/8:
+  # kube-proxy would set route_localnet.
+  - "nodeport-addresses=__NODEPORT_ADDRESSES__"
+  - "healthz-bind-address=127.0.0.1"
+  - "metrics-bind-address=127.0.0.1:10249"
+
+# API Server hardening
+kube-apiserver-arg:
+  - "anonymous-auth=false"
+  - "profiling=false"
+  - "audit-policy-file=/etc/rancher/k3s/audit-policy.yaml"
+  - "audit-log-path=/var/log/k3s/audit.log"
+  - "audit-log-maxage=30"
+  - "audit-log-maxbackup=5"
+  - "audit-log-maxsize=100"
+  - "request-timeout=300s"
+  - "tls-min-version=VersionTLS12"
+  - "tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+
+# Kubelet hardening
+kubelet-arg:
+  - "anonymous-auth=false"
+  - "protect-kernel-defaults=true"
+  - "resolv-conf=__RESOLV_CONF__"   # setup-host-net.sh sed-replaces
+  - "healthz-bind-address=127.0.0.1"
+  - "streaming-connection-idle-timeout=5m"
+  - "event-qps=100"
+  - "event-burst=200"
+  - "rotate-server-certificates=true"
+  # Disk clean-up by free bytes, not by percentage: a large disk at 85% still has room (setup-host sed-replaces).
+  - "image-gc-high-threshold=100"
+  - "eviction-hard=memory.available<100Mi,nodefs.available<__KUBELET_DISK_FREE_MIN__,imagefs.available<__KUBELET_DISK_FREE_MIN__,nodefs.inodesFree<5%,imagefs.inodesFree<5%"
+  - "eviction-minimum-reclaim=nodefs.available=__KUBELET_DISK_RECLAIM__,imagefs.available=__KUBELET_DISK_RECLAIM__"
+
+secrets-encryption: true
+
+# Node labels
+node-label:
+  - "role=soc-host"
+  - "nvidia.com/gpu=true"      # ← setup-host-net.sh only emits this when nvidia-smi finds a GPU

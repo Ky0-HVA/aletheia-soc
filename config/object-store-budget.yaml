@@ -1,0 +1,33 @@
+bar: { memory: 6Gi }
+stores:
+  ceph:
+    operator:
+      at: "k8s/01-storage/ceph/rook-values.yaml#resources"
+      requests: { cpu: 50m, memory: 128Mi }
+      limits:   { cpu: 150m, memory: 256Mi }
+    csi-operator:
+      at: "k8s/01-storage/ceph/rook-values.yaml#ceph-csi-operator.controllerManager.manager.resources"
+      requests: { cpu: 10m, memory: 64Mi }
+      limits:   { cpu: 100m, memory: 128Mi }
+    mon:
+      at: "k8s/01-storage/ceph/cluster.yaml#CephCluster/rook-ceph/spec.resources.mon"
+      requests: { cpu: 50m, memory: 256Mi }
+      limits:   { cpu: 150m, memory: 1Gi }
+    mgr:
+      at: "k8s/01-storage/ceph/cluster.yaml#CephCluster/rook-ceph/spec.resources.mgr"
+      requests: { cpu: 50m, memory: 256Mi }
+      limits:   { cpu: 150m, memory: 512Mi }
+    osd:
+      at: "k8s/01-storage/ceph/cluster.yaml#CephCluster/rook-ceph/spec.resources.osd"
+      requests: { cpu: 250m, memory: 2Gi }
+      limits:   { cpu: "1", memory: 2560Mi }
+    rgw:
+      at: "k8s/01-storage/ceph/object-store.yaml#CephObjectStore/soc/spec.gateway.resources"
+      requests: { cpu: 140m, memory: 448Mi }
+      limits:   { cpu: 950m, memory: 1664Mi }
+transient:
+  ceph:
+    osd-prepare:
+      at: "k8s/01-storage/ceph/cluster.yaml#CephCluster/rook-ceph/spec.resources.prepareosd"
+      requests: { cpu: 50m, memory: 128Mi }
+      limits:   { cpu: 500m, memory: 1Gi }

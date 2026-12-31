@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aletheia-infrastructure
+  namespace: aletheia
+  labels: { aletheia.io/owner: runtime }
+data:
+  _shared.txt: |
+    # Applies to EVERY tenant. Keep this for your own management estate only.
+    # e.g.  MSP management : 172.16.9.0/24
+  lab.txt: |
+    # The lab tenant. Add the resolvers and egress this estate actually uses.
+    # e.g.  internal resolver : 10.0.50.53, 10.0.50.54
+    #       egress NAT        : 203.0.113.10
+    #       proxy             : 10.0.60.0/24

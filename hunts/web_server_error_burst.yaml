@@ -1,0 +1,83 @@
+name: web_server_error_burst
+title: "One client drew a burst of server errors from a web application"
+hypothesis: |
+  A 5xx is the server saying a request broke it. One is routine, and a broken
+  page answers every visitor with a few. Twenty in ten minutes from ONE client is
+  something else: deserialization and parser exploits are tried until they work,
+  and a fuzzer or an injection tool walks a page's parameters, and both leave the
+  worker throwing exceptions at that one address, whether or not a request ever
+  succeeds. Grouped by client, so an outage's many clients with a few errors each
+  stay below it. Monitoring paths are out: a probe on a sick service repeats by
+  design.
+
+  Each 5xx alone raises nothing: the gateway rates a status under the vendor-alert
+  floor, so this and `web_error_then_worker_activity` are where a server error
+  becomes a detection.
+mitre_tactics:    ["TA0001"]
+mitre_techniques: ["T1190"]
+playbook:         public_service
+schedule:         "*/30 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    hostname,
+    device_ip,
+    src_ip,
+    toStartOfTenMinutes(time) AS burst_start,
+    count()                   AS errors,
+    uniqExact(url_path)       AS paths,
+    uniqExact(concat(coalesce(http_method, ''), ' ', coalesce(url_path, ''), ' -> ', toString(coalesce(http_status, 0)))) AS distinct_requests,
+    groupUniqArray(20)(concat(coalesce(http_method, ''), ' ', coalesce(url_path, ''), ' -> ', toString(coalesce(http_status, 0)))) AS requests,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 4002
+    AND http_status IN (500, 501, 502, 503, 504)
+    AND url_path NOT ILIKE '%/health%'
+    AND url_path NOT ILIKE '%/ping%'
+    AND url_path NOT ILIKE '%/ready%'
+  GROUP BY hostname, device_ip, src_ip, burst_start
+  HAVING errors >= 20
+severity_expr: "4 if errors >= 200 else 3"
+iris:
+  case_title: "Burst of server errors — {{ src_ip }} → {{ hostname }} ({{ tenant_id }})"
+  classification: "Initial Access"
+fixtures:
+  positive:
+    why: "one client's POSTs breaking a SharePoint page: the worker answering 500 at that address"
+    repeat: 20
+    event:
+      class_uid: 4002
+      http_status: 500
+      http_method: POST
+      url_path: "/_layouts/15/ToolPane.aspx"
+      src_ip: 203.0.113.9
+      hostname: web01
+  negative:
+    - why: "a scanner's 404s: a client error says the page is not there, not that a request broke the server"
+      event:
+        class_uid: 4002
+        http_status: 404
+        url_path: "/wp-login.php"
+        src_ip: 203.0.113.9
+    - why: "the same request answered: no error"
+      event:
+        class_uid: 4002
+        http_status: 200
+        url_path: "/_layouts/15/ToolPane.aspx"
+        src_ip: 203.0.113.9
+    - why: "a load balancer's probe of a sick backend repeats by design"
+      event:
+        class_uid: 4002
+        http_status: 503
+        url_path: "/healthz"
+        src_ip: 10.0.0.2
+    - why: "a status on a record that is no web request"
+      event:
+        class_uid: 4001
+        http_status: 500
+        url_path: "/x"

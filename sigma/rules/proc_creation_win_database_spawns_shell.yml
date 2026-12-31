@@ -1,0 +1,119 @@
+title: Database Server Started a Command Interpreter or System Tool on Windows
+id: 7b0e6f0c-3d52-4c1e-9a86-2f7d5c94e1b3
+status: test
+description: |
+  A database server process started a command interpreter, a script host, a system administration
+  tool or a program from a world-writable directory. A database engine answers queries; it has no
+  such work of its own, so one event is enough. The ways in are a stored procedure or CLR assembly
+  that runs commands, COPY FROM PROGRAM, a user-defined function, or an exploit of the engine.
+  The child is matched on its image name and on the original file name the event carries, so a
+  renamed interpreter still matches; Security 4688 carries no original file name. Helpers an engine
+  ships (conhost, SQLDumper, DatabaseMail, the native compiler) are named by no list here. SQL
+  Server Agent is not a parent of this rule: running jobs is its role.
+author: Aletheia SOC
+date: 2026-12-29
+tags:
+  - attack.persistence
+  - attack.execution
+  - attack.t1505.001
+  - attack.t1059
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_parent:
+    ParentImage|endswith:
+      - '\sqlservr.exe'
+      - '\postgres.exe'
+      - '\mysqld.exe'
+      - '\mariadbd.exe'
+      - '\oracle.exe'
+      - '\extproc.exe'
+  selection_child_interpreter:
+    - Image|endswith:
+        - '\cmd.exe'
+        - '\powershell.exe'
+        - '\powershell_ise.exe'
+        - '\pwsh.exe'
+        - '\wscript.exe'
+        - '\cscript.exe'
+        - '\mshta.exe'
+        - '\bash.exe'
+        - '\sh.exe'
+        - '\wsl.exe'
+        - '\python.exe'
+        - '\perl.exe'
+    - OriginalFileName:
+        - 'Cmd.Exe'
+        - 'PowerShell.EXE'
+        - 'powershell_ise.EXE'
+        - 'pwsh.dll'
+        - 'wscript.exe'
+        - 'cscript.exe'
+        - 'MSHTA.EXE'
+        - 'bash.exe'
+        - 'sh.exe'
+        - 'wsl.exe'
+        - 'python.exe'
+        - 'perl.exe'
+  selection_child_tool:
+    - Image|endswith:
+        - '\whoami.exe'
+        - '\net.exe'
+        - '\net1.exe'
+        - '\nltest.exe'
+        - '\systeminfo.exe'
+        - '\tasklist.exe'
+        - '\ipconfig.exe'
+        - '\hostname.exe'
+        - '\quser.exe'
+        - '\nslookup.exe'
+        - '\certutil.exe'
+        - '\bitsadmin.exe'
+        - '\curl.exe'
+        - '\rundll32.exe'
+        - '\regsvr32.exe'
+        - '\forfiles.exe'
+        - '\reg.exe'
+        - '\sc.exe'
+        - '\schtasks.exe'
+        - '\wmic.exe'
+        - '\netsh.exe'
+    - OriginalFileName:
+        - 'whoami.exe'
+        - 'net.exe'
+        - 'net1.exe'
+        - 'nltestrk.exe'
+        - 'sysinfo.exe'
+        - 'tasklist.exe'
+        - 'ipconfig.exe'
+        - 'hostname.exe'
+        - 'quser.exe'
+        - 'nslookup.exe'
+        - 'CertUtil.exe'
+        - 'bitsadmin.exe'
+        - 'curl.exe'
+        - 'RUNDLL32.EXE'
+        - 'REGSVR32.EXE'
+        - 'forfiles.exe'
+        - 'reg.exe'
+        - 'sc.exe'
+        - 'schtasks.exe'
+        - 'wmic.exe'
+        - 'netsh.exe'
+  selection_child_dropped:
+    Image|contains:
+      - '\Windows\Temp\'
+      - '\AppData\Local\Temp\'
+      - '\Users\Public\'
+      - '\PerfLogs\'
+  filter_postgres_parent:
+    ParentImage|endswith: '\postgres.exe'
+  filter_wal_copy:
+    CommandLine|re|i:
+      - '^"?([a-z]:\\windows\\(system32|syswow64)\\)?cmd(\.exe)?"?\s+/c\s+"*copy\s+(/y\s+)?"?pg_(wal|xlog)[\\/]([0-9a-f]{24}(\.partial|\.[0-9a-f]{8}\.backup)?|[0-9a-f]{8}\.history)"?\s+"?[^"&|<>^%\r\n]+"*\s*$'
+      - '^"?([a-z]:\\windows\\(system32|syswow64)\\)?cmd(\.exe)?"?\s+/c\s+"*copy\s+(/y\s+)?"?[^"&|<>^%\r\n]*[\\/]([0-9a-f]{24}(\.partial|\.[0-9a-f]{8}\.backup)?|[0-9a-f]{8}\.history)"?\s+"?pg_(wal|xlog)[\\/]RECOVERY(XLOG|HISTORY)"*\s*$'
+  condition: selection_parent and 1 of selection_child_* and not all of filter_*
+falsepositives:
+  - A site that runs operating-system jobs through the engine itself (xp_cmdshell). Declare it as a tenant fact with a check that confirms it; do not widen this rule.
+level: critical

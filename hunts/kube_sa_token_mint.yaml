@@ -1,0 +1,89 @@
+name: kube_sa_token_mint
+title: "K8s TokenRequest minted a ServiceAccount token outside node/system lifecycle"
+hypothesis: |
+  A non-node, non-system principal calls create on `serviceaccounts/token`
+  (TokenRequest API) to mint a short-lived or bound bearer token for another
+  ServiceAccount. Legitimate projected volume mounts
+  come from `system:node:*` (kubelet), not arbitrary workload or CI accounts.
+mitre_tactics:    ["TA0006"]
+mitre_techniques: ["T1528"]
+playbook:         cloud
+schedule:         "15 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    user_name,
+    user_key,
+    user_key_basis,
+    src_ip,
+    rule_id,
+    JSONExtractString(raw, 'objectRef', 'namespace')     AS namespace,
+    JSONExtractString(raw, 'objectRef', 'name')          AS target_sa,
+    coalesce(JSONExtractString(raw, 'sim_run_id'), '')   AS sim_run_id,
+    coalesce(JSONExtractString(raw, 'sim_scenario'), '') AS sim_scenario,
+    time,
+    time AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id = 'create:serviceaccounts/token'
+    AND outcome = 'success'
+    AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+    AND user_name NOT LIKE 'system:node:%'
+    AND NOT (user_name IN ('system:kube-controller-manager', 'system:apiserver'))
+severity_expr: "4"
+fixtures:
+  positive:
+    why: "CI runner ServiceAccount mints a bearer token for another deployment ServiceAccount"
+    event:
+      rule_id: "create:serviceaccounts/token"
+      outcome: "success"
+      user_name: "system:serviceaccount:default:gitlab-runner"
+      hostname: "k3s-cp"
+      raw:
+        objectRef:
+          namespace: "default"
+          name: "purple-deploy-sa"
+          resource: "serviceaccounts"
+          subresource: "token"
+  negative:
+    - why: "kubelet mounting projected pod tokens on the node uses system:node:* identity"
+      event:
+        rule_id: "create:serviceaccounts/token"
+        outcome: "success"
+        user_name: "system:node:k8s-node01"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            namespace: "default"
+            name: "purple-deploy-sa"
+            resource: "serviceaccounts"
+            subresource: "token"
+    - why: "kube-system token minting belongs to control-plane operations"
+      event:
+        rule_id: "create:serviceaccounts/token"
+        outcome: "success"
+        user_name: "system:serviceaccount:kube-system:coredns"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            namespace: "kube-system"
+            name: "coredns"
+            resource: "serviceaccounts"
+            subresource: "token"
+    - why: "denied TokenRequest issued no bearer credential"
+      event:
+        rule_id: "create:serviceaccounts/token"
+        outcome: "failure"
+        user_name: "system:serviceaccount:default:gitlab-runner"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            namespace: "default"
+            name: "purple-deploy-sa"
+            resource: "serviceaccounts"
+            subresource: "token"
+iris:
+  case_title: "K8s ServiceAccount token minted — {{ namespace }}/{{ target_sa }} by {{ user_name }} ({{ tenant_id }})"
+  classification: "Credential access"

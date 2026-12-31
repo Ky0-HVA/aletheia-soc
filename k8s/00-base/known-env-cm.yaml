@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aletheia-known-env
+  namespace: aletheia
+  labels: { aletheia.io/owner: runtime }
+data:
+  lab.yaml: |
+  sys.yaml: |

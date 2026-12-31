@@ -1,0 +1,92 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kira-agent
+  namespace: aletheia
+  labels: { app: kira-agent, component: ai-agent }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: kira-agent } }
+  template:
+    metadata:
+      labels: { app: kira-agent, component: ai-agent }
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser:    1000
+        runAsGroup:   1000
+        fsGroup:      1000
+        seccompProfile: { type: RuntimeDefault }
+      automountServiceAccountToken: false
+      initContainers:
+      - name: wait-deps
+        image: busybox:1.37
+        command: ["sh","-c","until nc -z tora-agent 8080; do sleep 2; done; until nc -z iris-mcp 8081; do sleep 2; done"]
+      terminationGracePeriodSeconds: 480
+      containers:
+      - name: kira
+        image: aletheia-soc/agents:v0.1.0
+        imagePullPolicy: IfNotPresent
+        command: ["python","-m","agents.kira_agent"]
+        envFrom:
+        - configMapRef: { name: agent-llm-routing }
+        - configMapRef: { name: agent-llm-lanes }
+        env:
+        - { name: AGENT_ROLE, value: "KIRA" }
+        - { name: LOCAL_OLLAMA_URL,    value: "http://ollama-heavy.aletheia.svc.cluster.local:11434" }
+        - { name: PRIMARY_MODEL,       value: "qwen3:14b" }
+        - { name: LOCAL_VRAM_BUDGET_MB,     valueFrom: { configMapKeyRef: { name: agent-llm-heavy, key: vram-budget-mb } } }
+        - { name: LOCAL_MODEL_VRAM_COST_MB, value: "9500" }
+        - { name: ROUTER_LANE_SLOTS,        valueFrom: { configMapKeyRef: { name: agent-llm-heavy, key: kira-lane-slots } } }
+        - { name: FORCE_FALLBACK_ON_TOKENS, value: "12000" }
+        - { name: ROUTER_PRIMARY_TIMEOUT_S, value: "190" }
+        - { name: KNOWLEDGE_API_URL, value: "http://feedback-collector.aletheia.svc.cluster.local:8081" }
+        - { name: KNOWLEDGE_READ_SECRET, valueFrom: { secretKeyRef: { name: knowledge-read-credentials, key: secret } } }
+        - { name: ROUTER_HEAVY_PREFERS, value: "local" }
+        - { name: FALLBACK_OLLAMA_URL, value: "http://llm-backup.aletheia.svc.cluster.local:11434" }
+        - { name: ROUTER_FALLBACK_TIMEOUT_S, value: "255" }
+        - { name: ROUTER_NODE_TIMEOUT_S, value: "480" }
+        - { name: KIRA_CHECKS_MAX,    value: "133" }
+        - { name: KIRA_CHECKS_WALL_S, value: "300" }
+        - { name: KIRA_EXPLORE_UNITS, value: "8" }
+        - { name: KIRA_TORA_SCOUT,    value: "1" }
+        - { name: KIRA_TASK_MAX_ATTEMPTS, value: "2" }
+        - { name: REASONING_MODEL, value: "Qwen4:latest" }
+        - { name: FALLBACK_MODEL,  value: "Qwen4:latest" }
+        - { name: TORA_URL,     value: "http://tora-agent.aletheia.svc.cluster.local:8080" }
+        - { name: VERA_URL,     value: "http://vera-agent.aletheia.svc.cluster.local:8080" }
+        - { name: TOPOLOGY_URL, value: "http://hunt-engine.aletheia.svc.cluster.local:8080" }
+        - { name: IRIS_TRANSPORT, value: "mcp" }
+        - { name: IRIS_MCP_URL,   value: "http://iris-mcp.aletheia.svc.cluster.local:8081/mcp" }
+        - { name: CACHE_REDIS_URL, value: "redis://redis.aletheia.svc.cluster.local:6379/0" }
+        ports: [ { containerPort: 8080, name: http } ]
+        volumeMounts:
+        - { name: llm-whitelist, mountPath: /etc/aletheia, readOnly: true }
+        - { name: crown-jewels,  mountPath: /etc/aletheia-crown-jewels, readOnly: true }
+        - { name: net-baselines,  mountPath: /etc/aletheia-network-baselines, readOnly: true }
+        - { name: infra-cm,       mountPath: /etc/aletheia-infrastructure, readOnly: true }
+        - { name: known-env,      mountPath: /etc/aletheia-known-env, readOnly: true }
+        - { name: content,      mountPath: /etc/aletheia-content, readOnly: true }
+        - { name: content-key,  mountPath: /etc/aletheia-content-key, readOnly: true }
+        readinessProbe: { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 15, periodSeconds: 10 }
+        livenessProbe:  { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 60, periodSeconds: 30 }
+        resources:
+          requests: { memory: 320Mi, cpu: 300m }
+          limits:   { memory: 2Gi,   cpu: 2000m }
+      volumes:
+      - { name: llm-whitelist, configMap: { name: llm-model-whitelist } }
+      - { name: crown-jewels,  configMap: { name: aletheia-crown-jewels, optional: true } }
+      - { name: net-baselines,  configMap: { name: aletheia-network-baselines, optional: true } }
+      - { name: infra-cm,       configMap: { name: aletheia-infrastructure, optional: true } }
+      - { name: known-env,      configMap: { name: aletheia-known-env, optional: true } }
+      - { name: content,      secret: { secretName: aletheia-content, optional: true } }
+      - { name: content-key,  secret: { secretName: aletheia-content-verify-key, optional: true } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: kira-agent, namespace: aletheia }
+spec:
+  selector: { app: kira-agent }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]

@@ -1,0 +1,207 @@
+category: network
+description: Network alerts (firewall / IDS / IPS / NetFlow — port scan, C2, lateral SMB, exfil).
+investigation_phases:
+  - id: 1
+    name: "Entity Graph"
+    todo: "Map what this address reached and what reached it: its 1-hop edges in the entity graph (`entity_context`), host role, and zone"
+    checks: ["network.flow_profile", "network.fan_out"]
+    evidence: "Alert `src_ip`/`dst_ip`/`dst_port`/`protocol`, host hostname/role (`host_role`), internal vs external zone, and 24h sibling alerts."
+    if_found: "Anchor internal host(s) and external peer(s) in scope."
+    if_empty: "If asset/zone resolution is absent (`BLIND`), inspect DHCP/flow raw lines before classifying internal vs external."
+  - id: 2
+    name: "Flow profile"
+    todo: "Establish flow direction (`src_ip` outbound vs `dst_ip` inbound) and peer zones; use connection counts — no lake table holds byte counts unless vendor raw line states them"
+    checks: ["network.flow_profile", "network.new_external", "network.steady_destinations", "network.web_inbound"]
+    evidence: "Outbound vs inbound flow counts, historical tenant peers (`steady_destinations` vs `new_external`), web exposure hits, and raw byte counts if present."
+    if_found: "Expand scope across every first-seen external destination contacted around the alert window and inbound exploit targets."
+    if_empty: "Traffic that reaches only established `steady_destinations` matching host role with 0 new external peers supports the benign reading only: narrow only when the host-side process behind the flows is attributed on non-BLIND telemetry or a `known_env` entry's `confirm` checks passed; otherwise keep scope open."
+  - id: 3
+    name: "Beaconing / periodicity"
+    todo: "Check regular-interval connections to the same external destination over 24h (`c2_beaconing` signature) and outbound remote/admin channels"
+    checks: ["network.remote_channels", "network.new_external", "network.steady_destinations"]
+    evidence: "Inter-arrival timing/jitter, persistent destination IP/port, RMM/tunnel tool destinations, and TLS/JA3 metadata in raw logs."
+    if_found: "Open `c2_beaconing` or `remote_access` branch and add the internal originating host and external C2 peer to priority containment scope."
+    if_empty: "If connections show human/interactive variance matching approved SaaS/telemetry (`steady_destinations`), no C2 beacon cadence found."
+  - id: 4
+    name: "Port / service fan-out"
+    todo: "Count distinct destination ports or internal hosts touched by one source (`discovery_scan` / `lateral_movement`), including SMB/WinRM/RDP/SSH service logons"
+    checks: ["network.fan_out", "network.admin_out", "network.admin_in", "lateral_movement.service_logons"]
+    evidence: "Unique internal `dst_ip` / `dst_port` counts, admin-protocol fan-out vs inbound admin (`admin_in`), and correlated service logons."
+    if_found: "Open `discovery_scan` for wide port sweeps or `lateral_movement` when admin ports (`445`/`3389`/`5985`/`22`) reach peer hosts with logons."
+    if_empty: "`fan_out` and `admin_out` from a documented scanner/management server (`host_role`) support the benign reading only: rule out lateral movement when the reached peers show 0 logons from this source on non-BLIND authentication logs (`lateral_movement` branch, `lateral_movement.logons_from_address`) or a `known_env` entry's `confirm` checks passed for the scanner."
+  - id: 5
+    name: "DNS"
+    todo: "Inspect DNS queries resolved by the source around the alert: many distinct subdomains under one parent signals DNS tunneling; a first-seen domain paired with the flow names the C2 domain"
+    checks: ["network.new_external", "network.flow_profile"]
+    evidence: "Sysmon/CoreDNS/DNS resolver logs (`dns_query`), subdomain entropy/cardinality, NXDOMAIN bursts, and temporal pairing with new IP flows."
+    if_found: "Add resolved C2/tunnel domain(s) and every internal host querying those domains within 24h to case scope."
+    if_empty: "If DNS telemetry is collected and shows 0 anomalous/first-seen domains (`0 rows`), rely on IP/flow/TI checks; if DNS logs are absent, state `BLIND`."
+  - id: 6
+    name: "Reputation"
+    todo: "Enrich external IPs/domains via TI sources and triage `TI_IOC_MATCH` alerts (`PRODUCER_PLAYBOOK` routes them here): verify whether matched traffic succeeded vs was blocked/DNS-only, check feed staleness/shared CDN, and pivot to host process; treat a TI miss as UNKNOWN (not clean)"
+    checks: ["network.new_external", "network.remote_channels", "network.web_inbound"]
+    evidence: "TI hits (matched IOC value, threat feed confidence/age, ASN/hosting/VPN/Tor, passive DNS), `outcome` (allowed vs blocked on `TI_IOC_MATCH`), and raw firewall/EDR process-to-socket linkage."
+    if_found: "Elevate scope immediately to host compromise + perimeter block when malicious TI traffic succeeded (`allowed`/`established`), bullet-proof hosting, or raw dropper process agrees."
+    if_empty: "Never dismiss a suspicious `new_external` cadence just because TI returned 0 hits (private/fresh attacker C2 often has clean TI initially); conversely, if `TI_IOC_MATCH` was blocked at perimeter with 0 host process activity (telemetry non-BLIND), keep scope pre-connection."
+  - id: 7
+    name: "Synthesis"
+    todo: "Verdict + MITRE (TA0011 C2 / TA0008 lateral / TA0010 exfil) + IOCs (IPs, ports, domains) + timeline; record any missing PCAP/byte/DNS visibility as BLIND"
+    checks: ["network.flow_profile", "network.fan_out", "network.new_external", "network.admin_out"]
+    evidence: "Correlated host role, periodic/fan-out flow evidence, DNS resolution, TI enrichment, and internal lateral targets."
+    if_found: "Confirm perimeter + host containment plan only after confirming internal peer/egress dependencies."
+    if_empty: "Close benign only when host process attribution and DNS checks answered non-BLIND with nothing malicious AND a `known_env` entry's `confirm` checks passed or the owner confirmed the infrastructure/patching job; flows matching a known-good baseline support that reading but never close the case alone."
+response_tasks:
+  - id: preserve-network-flow-evidence
+    action: "export 24h flow/firewall/DNS logs, raw vendor lines (if holding byte counts/TLS SNI), and active socket/process snapshot on source hosts before blocking"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation of network and host socket telemetry"
+    auto_execute: false
+  - id: contain-block-perimeter-quarantine
+    action: "block src/dst at the perimeter + quarantine the affected hosts"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: network
+    service_impact: "the quarantined hosts lose the network; the blocked addresses become unreachable for the estate"
+    precautions:
+      - "Verify neither address is the estate's own service or VPN egress before blocking"
+      - "Tell NetOps and the perimeter/firewall team before the rule is pushed when an address may be a shared CDN/SaaS/VPN IP"
+    auto_execute: false
+  - id: notify-network-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify NetOps, affected host owners, and the perimeter/firewall team of the blocks and quarantines now in place and the hosts awaiting eradication"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "coordination notice only; prevents accidental corporate VPN/SaaS outage"
+    precautions:
+      - "List each blocked address and quarantined host so the owners can report a shared CDN/SaaS/NAT dependency the block broke"
+    auto_execute: false
+  - id: eradicate-remove-implant
+    action: "remove the tool or implant behind the traffic on each internal host"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: network
+    service_impact: "may need restarts on each host"
+    precautions:
+      - "Hash and collect each binary before removing it"
+    auto_execute: false
+  - id: verify-network-clean-state
+    action: "verify 0 ongoing connections/DNS queries toward blocked IOCs across ALL tenant hosts over 24h-48h"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only perimeter and DNS verification"
+    auto_execute: false
+  - id: recover-release-hosts
+    action: "release the hosts and lift the perimeter rule once no persistence remains"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: network
+    service_impact: "the hosts and the blocked addresses are reachable again"
+    precautions:
+      - "Lift the rule only after every host's persistence check is clean"
+    auto_execute: false
+  - id: lessons-record-network
+    action: "record root cause, detection/egress policy gap, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: false
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; this is the incident record"
+    auto_execute: false
+checklist:
+  - "Check `network.flow_profile` and host role (`entity_context`) to verify whether src->dst direction fits a workstation, server, or perimeter device"
+  - "Check `network.new_external` vs `network.steady_destinations` to confirm whether `dst_ip` is a known-good SaaS/telemetry peer or tenant first-seen"
+  - "Analyze cadence (periodic beacon vs bulk burst) and check `network.remote_channels` for unauthorized RMM/SSH/tunnel egress"
+  - "Inspect `network.fan_out`, `network.admin_out`, `network.admin_in`, and `lateral_movement.service_logons` for port scanning or internal admin movement"
+  - "Correlate DNS queries (`dns_query`) for tunneling high-entropy labels or newly seen C2 domains; state clearly if byte counts are unavailable in normalized stores"
+  - "Enrich external peers via TI sources (and for `TI_IOC_MATCH` alerts, verify `outcome` allowed vs blocked, feed freshness/shared CDN overlap, and host process owner; recognizing TI miss = UNKNOWN, never clean)"
+decision_logic: |
+  IF network.admin_out / lateral_movement.service_logons shows unbaselined internal spread OR periodic new_external / remote_channels matches C2/RMM without IT sanction:
+    VERDICT = CONFIRMED_NETWORK_THREAT · open lateral_movement / c2_beaconing / remote_access branch, contain host + block IOC
+  ELSE IF host process attribution is clean (non-BLIND) AND a `known_env` entry's `confirm` checks passed for the approved scanner or CDN/telemetry egress (documented `steady_destinations` history supports this, never decides it alone):
+    VERDICT = BENIGN_NETWORK_BASELINE
+  ELSE IF byte counts, DNS queries, or process-socket owner are UNMEASURED:
+    VERDICT = HOLD_FOR_REVIEW · correlate host-side socket owner (`endpoint`) or firewall raw logs before closing or blocking
+  ELSE:
+    VERDICT = NEEDS_HUNT · monitor source host and external peer for 24h recurrence
+expected_outcomes:
+  benign:
+    - "Approved security/vulnerability scanner (`fan_out` from scanner host_role) or CDN/OS update/EDR telemetry matching `steady_destinations`"
+    - "Legitimate IT administration from known jump host (`admin_in` / `admin_out` matching maintenance window)"
+  malicious:
+    - "Workstation initiating regular-interval HTTPS/DNS beacons or SSH/chisel/ngrok tunnels to a first-seen VPS IP (`new_external`)"
+    - "Compromised server scanning internal subnet (`fan_out`) and attempting SMB/WinRM/RDP logons (`admin_out` + `service_logons`)"
+  ambiguous_needs_context:
+    - "Periodic outbound traffic to an unfamiliar CDN/cloud IP with TI unknown and no matching host process logged yet"
+common_mistakes:
+  - "Assuming a TI miss (`0 detections` on VirusTotal) means the external destination IP is legitimate, or treating a blocked/stale CDN `TI_IOC_MATCH` identically to an active outbound C2 session"
+  - "Blocking a shared CDN or corporate NAT/VPN IP at the firewall without verifying `steady_destinations` first"
+  - "Reporting an invented byte volume when only connection counts exist in ClickHouse/NetFlow (check `raw` vendor log line)"
+escalate_if:
+  - "Outbound beaconing or unauthorized remote tunnel originates from a workstation/server to a fresh or malicious external IP"
+  - "Internal `fan_out` + `admin_out` hits domain controllers, databases, hypervisors, or backup subnets"
+  - "Signs of DNS tunneling or sustained high-cadence egress outside approved SaaS"
+time_budget:
+  total_minutes: 35
+  per_check:
+    network.flow_profile: 6
+    network.fan_out: 6
+    network.new_external: 6
+    network.admin_out: 6
+    network.remote_channels: 6
+    lateral_movement.service_logons: 5
+tora_hints:
+  - "Is this src→dst flow direction expected for this host's role (server vs workstation)?"
+  - "Has this dst_ip ever been contacted by this tenant before, or is it first-seen?"
+  - "Did the source query many distinct names under one domain, or a first-seen domain, around this connection (dns_query)?"
+scope:
+  pivot: src_ip
+checks:
+  - network.flow_profile
+  - network.fan_out
+  - network.admin_out
+  - network.admin_in
+  - network.remote_channels
+  - network.new_external
+  - network.steady_destinations
+  - network.web_inbound
+  - lateral_movement.service_logons
+branches:
+  - when: {check: network.fan_out, fact: peak_hosts, above: 10, strong: 20}
+    open: discovery_scan
+    why: "One source tried more than a client's handful of internal hosts within one hour; past 20 it is a sweep."
+  - when: {check: network.fan_out, fact: peak_ports, above: 10, strong: 20}
+    open: discovery_scan
+    why: "One source tried more distinct ports within one hour than a domain client uses; past 20 it is a sweep."
+  - when: {check: network.admin_out, fact: new_peers, above: 0}
+    open: lateral_movement
+    why: "The address opened admin-protocol sessions to internal peers new in its baseline."
+  - when: {check: network.admin_in, fact: new_sources, above: 0}
+    open: lateral_movement
+    why: "A peer new in the baseline reached the address over an admin protocol, a remote tool's port or a VPN."
+  - when: {check: network.remote_channels, fact: hits, above: 0}
+    open: remote_access
+    why: "The address talked to a remote-access or VPN/overlay service by its port, App-ID or vendor name."
+  - when: {check: network.web_inbound, fact: connections, above: 0}
+    open: public_service
+    why: "A server answering web connections from outside: the public-service questions apply."
+  - when: {check: network.steady_destinations, fact: destinations, above: 0}
+    open: c2_beaconing
+    why: "One outbound destination in many separate hours with small, even volumes — the shape of a beacon; the C2 playbook tells it from update and SaaS traffic."
+  - when: {check: network.new_external, fact: new_destinations, above: 0, strong: 5}
+    open: c2_beaconing
+    why: "A destination with no history for this machine: the start of a command channel, if a cadence follows."
+  - when: {check: network.new_external, fact: new_destinations, above: 0, strong: 5}
+    open: data_exfiltration
+    why: "A destination with no history for this machine: where data goes, if staging or a volume out of proportion comes with it."
+  - when: {check: lateral_movement.service_logons, fact: new_targets, above: 0}
+    open: lateral_movement
+    entries: {fact: new_targets, kind: host}
+    why: "The address logged on to a database, or opened a database port on a peer, it never used: the hop no admin protocol shows."

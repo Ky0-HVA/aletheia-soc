@@ -1,0 +1,1659 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: clickhouse
+  namespace: aletheia
+  labels: { app: clickhouse }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: clickhouse } }
+  template:
+    metadata:
+      labels: { app: clickhouse }
+    spec:
+      containers:
+      - name: clickhouse
+        image: clickhouse/clickhouse-server:26.8.40.7
+        env:
+        - { name: CLICKHOUSE_DB,   value: "soc" }
+        - { name: CLICKHOUSE_USER, value: "default" }
+        - { name: CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT, value: "1" }
+        - { name: CLICKHOUSE_ALWAYS_RUN_INITDB_SCRIPTS, value: "true" }
+        - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-reader-credentials, key: access-key } } }
+        - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-reader-credentials, key: secret-key } } }
+        - { name: CATALOG_REST_BEARER_TOKEN, valueFrom: { secretKeyRef: { name: iceberg-catalog-token, key: token } } }
+        - { name: S3_ENDPOINT, valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+        - { name: CH_AGENT_READER_PASSWORD_LAB, valueFrom: { secretKeyRef: { name: clickhouse-agent-reader-credentials, key: lab-password } } }
+        - { name: CH_AGENT_READER_PASSWORD_SYS, valueFrom: { secretKeyRef: { name: clickhouse-agent-reader-credentials, key: sys-password } } }
+        - { name: CLICKHOUSE_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-default-credentials, key: password } } }
+        - { name: CH_HUNT_READER_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: reader-password } } }
+        - { name: CH_HUNT_WRITER_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: writer-password } } }
+        - { name: CH_AUDITOR_PASSWORD,     valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: auditor-password } } }
+        - { name: CH_OUTCOME_WRITER_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: outcome-writer-password, optional: true } } }
+        - { name: CH_BRIDGE_READER_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: bridge-reader-password, optional: true } } }
+        - { name: CH_STATE_WRITER_PASSWORD,    valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: state-writer-password, optional: true } } }
+        - { name: CH_DECISION_WRITER_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: decision-writer-password, optional: true } } }
+        - { name: CH_BACKUP_READER_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: backup-reader-password, optional: true } } }
+        - { name: CH_HOT_WRITER_PASSWORD, valueFrom: { secretKeyRef: { name: clickhouse-service-credentials, key: hot-writer-password, optional: true } } }
+        ports:
+        - { containerPort: 8123, name: http }
+        - { containerPort: 9000, name: native }
+        volumeMounts:
+        - { name: config,  mountPath: /etc/clickhouse-server/config.d }
+        - { name: users, mountPath: /etc/clickhouse-server/users.d/profiles.xml, subPath: profiles.xml, readOnly: true }
+        - { name: initsql, mountPath: /docker-entrypoint-initdb.d }
+        - { name: data,    mountPath: /var/lib/clickhouse }
+        - { name: tmpdata, mountPath: /var/lib/clickhouse-tmp }
+        startupProbe:
+          httpGet: { path: /ping, port: 8123 }
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 30
+        readinessProbe:
+          httpGet: { path: /ping, port: 8123 }
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        livenessProbe:
+          httpGet: { path: /ping, port: 8123 }
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 6
+        resources:
+          requests: { memory: 4Gi, cpu: 500m }
+          limits:   { memory: 10Gi, cpu: 4000m }
+      volumes:
+      - name: data
+        persistentVolumeClaim: { claimName: clickhouse-data }
+      - name: tmpdata
+        emptyDir: { sizeLimit: 5Gi, medium: "" }
+      - { name: config,  configMap: { name: clickhouse-config } }
+      - { name: users,   configMap: { name: clickhouse-users } }
+      - { name: initsql, configMap: { name: clickhouse-init-sql } }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: clickhouse-data
+  namespace: aletheia
+  labels: { app: clickhouse }
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources: { requests: { storage: 10Gi } }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: clickhouse-users, namespace: aletheia }
+data:
+  profiles.xml: |
+    <clickhouse>
+      <profiles>
+        <default>
+          <allow_database_iceberg>1</allow_database_iceberg>
+          <use_iceberg_partition_pruning>1</use_iceberg_partition_pruning>
+          <use_iceberg_metadata_files_cache>1</use_iceberg_metadata_files_cache>
+          <allow_insert_into_iceberg>0</allow_insert_into_iceberg>
+          <!-- On, each lake file of 20 MiB or less gets a whole-object GET that is read for 1 MiB, then reset. -->
+          <remote_filesystem_read_prefetch>0</remote_filesystem_read_prefetch>
+          <!-- Query limits belong in profiles; server-level config does not apply them.
+               Two 2GiB queries and vector-sink's two 1GiB inserts fit inside the 8GiB server tracker
+               with 2GiB to spare; a heavy third query, which the select ceiling still admits, is
+               REJECTED by the tracker rather than served. That rejection is the intended visible failure.
+               Spill early to the disk-backed emptyDir rather than consuming VM host RAM. -->
+          <max_threads>2</max_threads>
+          <max_memory_usage>2147483648</max_memory_usage>
+          <max_bytes_before_external_group_by>536870912</max_bytes_before_external_group_by>
+          <max_bytes_before_external_sort>536870912</max_bytes_before_external_sort>
+          <distributed_aggregation_memory_efficient>1</distributed_aggregation_memory_efficient>
+          <max_execution_time>120</max_execution_time>
+        </default>
+        <agent_reader_profile>
+          <readonly>2</readonly>
+          <allow_database_iceberg>1</allow_database_iceberg>
+          <use_iceberg_partition_pruning>1</use_iceberg_partition_pruning>
+          <use_iceberg_metadata_files_cache>1</use_iceberg_metadata_files_cache>
+          <allow_insert_into_iceberg>0</allow_insert_into_iceberg>
+          <remote_filesystem_read_prefetch>0</remote_filesystem_read_prefetch>
+          <max_threads>2</max_threads>
+          <max_memory_usage>2147483648</max_memory_usage>
+          <max_bytes_before_external_group_by>536870912</max_bytes_before_external_group_by>
+          <max_bytes_before_external_sort>536870912</max_bytes_before_external_sort>
+          <!-- Ends before the agent's MCP clock (30 s) with its slot waits (query_clickhouse.AGENT_CH_RETRIES):
+               a statement still running when its caller gave up holds one of the tenant's two slots. -->
+          <max_execution_time>20</max_execution_time>
+          <max_result_rows>10000</max_result_rows>
+          <result_overflow_mode>break</result_overflow_mode>
+          <max_concurrent_queries_for_user>2</max_concurrent_queries_for_user>
+          <constraints><max_concurrent_queries_for_user><readonly/></max_concurrent_queries_for_user></constraints>
+        </agent_reader_profile>
+        <hunt_reader_profile>
+          <profile>default</profile>
+          <max_concurrent_queries_for_user>3</max_concurrent_queries_for_user>
+          <constraints><max_concurrent_queries_for_user><readonly/></max_concurrent_queries_for_user></constraints>
+        </hunt_reader_profile>
+        <service_profile>
+          <profile>default</profile>
+          <max_concurrent_queries_for_user>1</max_concurrent_queries_for_user>
+          <constraints><max_concurrent_queries_for_user><readonly/></max_concurrent_queries_for_user></constraints>
+        </service_profile>
+        <!-- The backup reads whole tables, one at a time: a read-only account (2, so the HTTP request may set
+             its own compression and buffering) with a batch's time, not a query's. -->
+        <backup_profile>
+          <profile>default</profile>
+          <readonly>2</readonly>
+          <max_execution_time>1800</max_execution_time>
+          <max_concurrent_queries_for_user>1</max_concurrent_queries_for_user>
+          <constraints><max_concurrent_queries_for_user><readonly/></max_concurrent_queries_for_user></constraints>
+        </backup_profile>
+        <!-- vector-sink's inserts into soc.events_recent: two at once, as its sink sends them (request.concurrency),
+             a batch's memory and time, no DDL. The INSERT grant is the account's only right (02-events-recent.sh). -->
+        <hot_writer_profile>
+          <max_threads>2</max_threads>
+          <max_insert_threads>1</max_insert_threads>
+          <!-- A re-read of the two topics from their start can put more arrival days in one batch than the
+               default 100 partitions an INSERT may touch; refused, the sink would retry that batch for ever. -->
+          <max_partitions_per_insert_block>0</max_partitions_per_insert_block>
+          <max_execution_time>60</max_execution_time>
+          <max_memory_usage>1073741824</max_memory_usage>
+          <max_bytes_before_external_group_by>268435456</max_bytes_before_external_group_by>
+          <max_bytes_before_external_sort>268435456</max_bytes_before_external_sort>
+          <allow_ddl>0</allow_ddl>
+          <max_concurrent_queries_for_user>2</max_concurrent_queries_for_user>
+          <constraints>
+            <max_concurrent_queries_for_user><readonly/></max_concurrent_queries_for_user>
+            <max_memory_usage><readonly/></max_memory_usage>
+          </constraints>
+        </hot_writer_profile>
+        <state_profile>
+          <max_threads>2</max_threads>
+          <max_execution_time>5</max_execution_time>
+          <max_memory_usage>268435456</max_memory_usage>
+          <max_bytes_before_external_group_by>134217728</max_bytes_before_external_group_by>
+          <max_bytes_before_external_sort>134217728</max_bytes_before_external_sort>
+          <async_insert>1</async_insert>
+          <wait_for_async_insert>1</wait_for_async_insert>
+          <allow_ddl>0</allow_ddl>
+          <max_concurrent_queries_for_user>4</max_concurrent_queries_for_user>
+          <constraints>
+            <max_concurrent_queries_for_user><readonly/></max_concurrent_queries_for_user>
+            <max_memory_usage><readonly/></max_memory_usage>
+            <max_execution_time><readonly/></max_execution_time>
+          </constraints>
+        </state_profile>
+        <decision_profile>
+          <max_threads>2</max_threads>
+          <max_execution_time>5</max_execution_time>
+          <max_memory_usage>268435456</max_memory_usage>
+          <max_bytes_before_external_group_by>134217728</max_bytes_before_external_group_by>
+          <max_bytes_before_external_sort>134217728</max_bytes_before_external_sort>
+          <async_insert>1</async_insert>
+          <wait_for_async_insert>1</wait_for_async_insert>
+          <allow_ddl>0</allow_ddl>
+          <max_concurrent_queries_for_user>1</max_concurrent_queries_for_user>
+          <constraints>
+            <max_concurrent_queries_for_user><readonly/></max_concurrent_queries_for_user>
+            <max_memory_usage><readonly/></max_memory_usage>
+            <max_execution_time><readonly/></max_execution_time>
+          </constraints>
+        </decision_profile>
+      </profiles>
+    </clickhouse>
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: clickhouse-config, namespace: aletheia }
+data:
+  memory-budget.xml: |
+    <clickhouse>
+      <max_server_memory_usage>8589934592</max_server_memory_usage>
+      <!-- The part caches, set rather than left at the server defaults (mark cache 5GiB, capped near half the
+           container's RAM), because soc.events_recent is the first large MergeTree table here and would warm them
+           past the 2GiB the query budget leaves spare. 512MiB + 256MiB + 128MiB + 64MiB = 960MiB, so two 2GiB
+           queries, vector-sink's two 1GiB inserts and full caches stay inside the 8GiB tracker with about 1GiB
+           left. Starting values, to be tuned on a running cluster: after a week of ingest read MarkCacheBytes and
+           UncompressedCacheBytes in system.asynchronous_metrics and the merge memory in system.merges. -->
+      <mark_cache_size>536870912</mark_cache_size>
+      <uncompressed_cache_size>268435456</uncompressed_cache_size>
+      <index_mark_cache_size>134217728</index_mark_cache_size>
+      <index_uncompressed_cache_size>67108864</index_uncompressed_cache_size>
+      <!-- The sum of every account's own cap (max_concurrent_queries_for_user, fixed in its profile in
+           clickhouse-users): the lake accounts 13 (hunt_reader 3, agent_reader_lab, _sys and _range 2 each,
+           hunt_writer, ch_auditor, outcome_writer, bridge_reader 1 each), the case store's state_writer 4
+           and decision_writer 1, the nightly backup's backup_reader 1, and vector-sink's hot_writer 2 (an account that
+           only inserts takes no select slot; its cap is counted so the sum stays the one rule). At the sum, a hunt sweep can fill its own slots and never the store's.
+           A ceiling below the workloads that use it was the old failure: four, met every half hour by
+           the hunt sweep, a dozen hunts per sweep recorded as errors with code 202. This is the
+           CONCURRENCY guard only; memory stays with the tracker above, which rejects a burst of heavy
+           queries whatever their number. A deploy gate holds this number to the caps and to the workloads the
+           netpols let reach the server. -->
+      <max_concurrent_select_queries>21</max_concurrent_select_queries>
+      <!-- Spill must fail visibly before it fills the 5Gi emptyDir used by all queries. -->
+      <max_temporary_data_on_disk_size>4294967296</max_temporary_data_on_disk_size>
+    </clickhouse>
+  custom-settings.xml: |
+    <clickhouse>
+      <custom_settings_prefixes>tenant_</custom_settings_prefixes>
+    </clickhouse>
+
+  query-masking.xml: |
+    <clickhouse>
+      <query_masking_rules>
+        <rule>
+          <name>aws secret key</name>
+          <regexp>(aws_secret_access_key|aws_access_key_id)\s*=\s*'[^']*'</regexp>
+          <replace>\1 = '[HIDDEN]'</replace>
+        </rule>
+        <rule>
+          <name>bearer token</name>
+          <regexp>(auth_header|Authorization)\s*[=:]\s*'?[Bb]earer\s+[^'"\s,)]*'?</regexp>
+          <replace>\1 = 'Bearer [HIDDEN]'</replace>
+        </rule>
+        <rule>
+          <name>identified by</name>
+          <regexp>IDENTIFIED\s+(WITH\s+\w+\s+)?BY\s+'[^']*'</regexp>
+          <replace>IDENTIFIED \1BY '[HIDDEN]'</replace>
+        </rule>
+        <rule>
+          <name>generic secret assignment</name>
+          <regexp>(password|secret|token|api_key)\s*=\s*'[^']*'</regexp>
+          <replace>\1 = '[HIDDEN]'</replace>
+        </rule>
+      </query_masking_rules>
+    </clickhouse>
+
+  async-load.xml: |
+    <clickhouse>
+      <async_load_databases>true</async_load_databases>
+    </clickhouse>
+
+  listen.xml: |
+    <clickhouse>
+      <listen_host>0.0.0.0</listen_host>
+      <listen_try>1</listen_try>
+    </clickhouse>
+
+  merge-tree.xml: |
+    <clickhouse>
+      <merge_tree>
+        <max_part_loading_threads>1</max_part_loading_threads>
+      </merge_tree>
+    </clickhouse>
+
+  tmp-path.xml: |
+    <clickhouse>
+      <tmp_path>/var/lib/clickhouse-tmp/</tmp_path>
+    </clickhouse>
+
+  system-log-ttl.xml: |
+    <clickhouse>
+      <query_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></query_log>
+      <query_thread_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></query_thread_log>
+      <query_views_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></query_views_log>
+      <part_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></part_log>
+      <trace_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></trace_log>
+      <text_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></text_log>
+      <metric_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></metric_log>
+      <asynchronous_metric_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></asynchronous_metric_log>
+      <query_metric_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></query_metric_log>
+      <error_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></error_log>
+    </clickhouse>
+
+  logger-console.xml: |
+    <clickhouse>
+      <logger>
+        <console>1</console>
+        <!-- Stock image defaults to trace → floods kubectl logs with per-part
+             MergeTree/SystemLog debug. information keeps startup/listen/Ready +
+             warnings/errors, drops the Debug/Trace spam. -->
+        <level>information</level>
+      </logger>
+    </clickhouse>
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: clickhouse-init-sql, namespace: aletheia }
+data:
+  01-state.sh: |
+    #!/bin/bash
+    clickhouse-client -n <<'SQL' || echo "[case-state] FATAL: soc_state tables NOT created — every state write fails (iris-mcp: CASE_STATE ready=0)"
+    CREATE DATABASE IF NOT EXISTS soc_state;
+    CREATE TABLE IF NOT EXISTS soc_state.case_alert (
+      tenant_id           String,
+      case_system         LowCardinality(String) DEFAULT 'iris',
+      alert_key           String,
+      case_id             UInt64,
+      iris_epoch          String,
+      state               LowCardinality(String),
+      kind                LowCardinality(String),
+      alert_id            String,
+      rule_id             String,
+      pivot               String,
+      severity_at_create  UInt8,
+      sim_run_id          Array(String),
+      triage_state        LowCardinality(String),
+      triage_verdict      LowCardinality(String),
+      triage_confidence   Nullable(Float32),
+      triage_rationale    String,
+      triage_insufficient UInt8,
+      alert_json          String CODEC(ZSTD(3)),
+      alert_sha256        String,
+      received_at         Nullable(DateTime64(3, 'UTC')),
+      attempts            UInt16,
+      next_attempt_at     Nullable(DateTime64(3, 'UTC')),
+      last_error          String,
+      retry_json          String CODEC(ZSTD(3)),
+      policy_rev          LowCardinality(String),
+      reason_code         LowCardinality(String),
+      code_version        LowCardinality(String),
+      bundle_rev          LowCardinality(String),
+      author_role         LowCardinality(String),
+      version             DateTime64(6, 'UTC') DEFAULT now64(6),
+      INDEX case_id_idx case_id TYPE bloom_filter GRANULARITY 1
+    ) ENGINE = ReplacingMergeTree(version)
+      ORDER BY (tenant_id, case_system, alert_key);
+    CREATE TABLE IF NOT EXISTS soc_state.case_members (
+      tenant_id         String,
+      case_system       LowCardinality(String) DEFAULT 'iris',
+      umbrella_case_id  UInt64,
+      iris_epoch        String,
+      member_key        String,
+      role              LowCardinality(String),
+      state             LowCardinality(String),
+      member_case_id    UInt64,
+      member_iris_epoch String,
+      fold_basis        String,
+      provenance        LowCardinality(String),
+      rule_id           String,
+      entity            String,
+      severity          UInt8,
+      event_time        Nullable(DateTime64(3, 'UTC')),
+      member_alert_json String CODEC(ZSTD(3)),
+      moved_tasks       UInt32,
+      merged_answers    UInt32,
+      copied_notes      UInt32,
+      dropped_answers   UInt32,
+      copied_files      UInt32,
+      failed            UInt32,
+      unreadable        UInt32,
+      policy_rev        LowCardinality(String),
+      reason_code       LowCardinality(String),
+      code_version      LowCardinality(String),
+      bundle_rev        LowCardinality(String),
+      author_role       LowCardinality(String),
+      version           DateTime64(6, 'UTC') DEFAULT now64(6),
+      INDEX member_case_idx member_case_id TYPE bloom_filter GRANULARITY 1
+    ) ENGINE = ReplacingMergeTree(version)
+      ORDER BY (tenant_id, case_system, umbrella_case_id, member_key);
+    CREATE TABLE IF NOT EXISTS soc_state.case_transitions (
+      tenant_id      String,
+      case_system    LowCardinality(String) DEFAULT 'iris',
+      case_id        UInt64,
+      iris_epoch     String,
+      transition_id  String,
+      state          LowCardinality(String),
+      dispatch_id    String,
+      queue_pos      Int64,
+      close_reason   LowCardinality(String),
+      source_request String,
+      snapshot_json  String CODEC(ZSTD(3)),
+      band           LowCardinality(String),
+      score          Int32,
+      reasons        Array(String),
+      policy_rev     LowCardinality(String),
+      reason_code    LowCardinality(String),
+      code_version   LowCardinality(String),
+      author_role    LowCardinality(String),
+      at             DateTime64(6, 'UTC') DEFAULT now64(6)
+    ) ENGINE = MergeTree
+      ORDER BY (tenant_id, case_system, case_id, transition_id);
+    CREATE TABLE IF NOT EXISTS soc_state.case_verdicts (
+      tenant_id           String,
+      case_system         LowCardinality(String) DEFAULT 'iris',
+      case_id             UInt64,
+      iris_epoch          String,
+      run_id              String,
+      dispatch_id         String,
+      trigger             LowCardinality(String),
+      ai_proposed_verdict LowCardinality(String),
+      ai_final_verdict    LowCardinality(String),
+      ai_final_by         LowCardinality(String),
+      ai_final_conclusion LowCardinality(String),
+      result_key          String,
+      report_md           String CODEC(ZSTD(3)),
+      report_sha256       String,
+      summary_line        LowCardinality(String),
+      checks_json         String CODEC(ZSTD(3)),
+      author_role         LowCardinality(String),
+      at                  DateTime64(6, 'UTC') DEFAULT now64(6)
+    ) ENGINE = MergeTree
+      ORDER BY (tenant_id, case_system, case_id, run_id);
+    CREATE TABLE IF NOT EXISTS soc_state.case_requests (
+      tenant_id       String,
+      case_system     LowCardinality(String) DEFAULT 'iris',
+      case_id         UInt64,
+      iris_epoch      String,
+      anchor_task_id  UInt64,
+      generation      UInt32,
+      source          LowCardinality(String),
+      target_agent    LowCardinality(String),
+      action          LowCardinality(String),
+      args            String,
+      requester_login String,
+      attribution     LowCardinality(String),
+      reason_len      UInt32,
+      reason_sha      String,
+      state           LowCardinality(String),
+      reason_code     LowCardinality(String),
+      runs            UInt32,
+      dispatch_id     String,
+      queue_pos       Int64,
+      anchor_case_id  UInt64,
+      author_role     LowCardinality(String),
+      at              DateTime64(6, 'UTC') DEFAULT now64(6)
+    ) ENGINE = MergeTree
+      ORDER BY (tenant_id, case_system, case_id, anchor_task_id, generation);
+    CREATE TABLE IF NOT EXISTS soc_state.task_results (
+      tenant_id       String,
+      case_system     LowCardinality(String) DEFAULT 'iris',
+      case_id         UInt64,
+      iris_epoch      String,
+      task_id         UInt64,
+      run_id          String,
+      agent           LowCardinality(String),
+      rows            UInt64,
+      rows_platform   UInt64,
+      failed          UInt8,
+      handed_back     UInt8,
+      handed_back_why LowCardinality(String),
+      tested_negative UInt8,
+      task_identity   String,
+      facts_json      String CODEC(ZSTD(3)),
+      check_window    String,
+      author_role     LowCardinality(String),
+      at              DateTime64(6, 'UTC') DEFAULT now64(6)
+    ) ENGINE = MergeTree
+      ORDER BY (tenant_id, case_system, case_id, task_id, run_id);
+    CREATE TABLE IF NOT EXISTS soc_state.case_decisions (
+      tenant_id   String,
+      case_system LowCardinality(String) DEFAULT 'iris',
+      case_id     UInt64,
+      iris_epoch  String,
+      record_id   String,
+      action      LowCardinality(String),
+      decision    LowCardinality(String),
+      analyst     String,
+      rationale   String CODEC(ZSTD(3)),
+      receipt     String,
+      author_role LowCardinality(String),
+      at          DateTime64(6, 'UTC') DEFAULT now64(6)
+    ) ENGINE = MergeTree
+      ORDER BY (tenant_id, case_system, case_id, record_id);
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[case-state] FATAL: soc_state.case_transitions has no band/score/reasons — every dispatch and queue write fails"
+    ALTER TABLE soc_state.case_transitions ADD COLUMN IF NOT EXISTS band LowCardinality(String) AFTER snapshot_json;
+    ALTER TABLE soc_state.case_transitions ADD COLUMN IF NOT EXISTS score Int32 AFTER band;
+    ALTER TABLE soc_state.case_transitions ADD COLUMN IF NOT EXISTS reasons Array(String) AFTER score;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[case-state] FATAL: soc_state.case_alert has no retry columns — an alert IRIS refuses cannot wait for its retry"
+    ALTER TABLE soc_state.case_alert ADD COLUMN IF NOT EXISTS received_at Nullable(DateTime64(3, 'UTC')) AFTER alert_sha256;
+    ALTER TABLE soc_state.case_alert ADD COLUMN IF NOT EXISTS attempts UInt16 AFTER received_at;
+    ALTER TABLE soc_state.case_alert ADD COLUMN IF NOT EXISTS next_attempt_at Nullable(DateTime64(3, 'UTC')) AFTER attempts;
+    ALTER TABLE soc_state.case_alert ADD COLUMN IF NOT EXISTS last_error String AFTER next_attempt_at;
+    ALTER TABLE soc_state.case_alert ADD COLUMN IF NOT EXISTS retry_json String CODEC(ZSTD(3)) AFTER last_error;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[case-state] FATAL: soc_state.case_requests has no dispatch_id/queue_pos/anchor_case_id — every request write fails"
+    ALTER TABLE soc_state.case_requests ADD COLUMN IF NOT EXISTS dispatch_id String AFTER runs;
+    ALTER TABLE soc_state.case_requests ADD COLUMN IF NOT EXISTS queue_pos Int64 AFTER dispatch_id;
+    ALTER TABLE soc_state.case_requests ADD COLUMN IF NOT EXISTS anchor_case_id UInt64 AFTER queue_pos;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[case-state] FATAL: soc_state task_results/case_members lack the D8/D9 columns — every task result and fold write fails"
+    ALTER TABLE soc_state.task_results ADD COLUMN IF NOT EXISTS task_identity String AFTER tested_negative;
+    ALTER TABLE soc_state.task_results ADD COLUMN IF NOT EXISTS facts_json String CODEC(ZSTD(3)) AFTER task_identity;
+    ALTER TABLE soc_state.task_results ADD COLUMN IF NOT EXISTS check_window String AFTER facts_json;
+    ALTER TABLE soc_state.case_members ADD COLUMN IF NOT EXISTS dropped_answers UInt32 AFTER copied_notes;
+    ALTER TABLE soc_state.case_members ADD COLUMN IF NOT EXISTS copied_files UInt32 AFTER dropped_answers;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[case-state] FATAL: soc_state.case_verdicts has no checks_json — every conclusion write fails"
+    ALTER TABLE soc_state.case_verdicts ADD COLUMN IF NOT EXISTS checks_json String CODEC(ZSTD(3)) AFTER summary_line;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[case-state] FATAL: soc_state.case_links NOT created — every same-host link write fails"
+    CREATE TABLE IF NOT EXISTS soc_state.case_links (
+      tenant_id         String,
+      case_system       LowCardinality(String) DEFAULT 'iris',
+      case_id           UInt64,
+      iris_epoch        String,
+      link_id           String,
+      linked_case_id    UInt64,
+      linked_iris_epoch String,
+      entity_kind       LowCardinality(String),
+      entity            String,
+      actor             LowCardinality(String),
+      reason            String,
+      window_s          UInt32,
+      event_time        Nullable(DateTime64(3, 'UTC')),
+      linked_event_time Nullable(DateTime64(3, 'UTC')),
+      impact            String,
+      policy_rev        LowCardinality(String),
+      reason_code       LowCardinality(String),
+      code_version      LowCardinality(String),
+      author_role       LowCardinality(String),
+      at                DateTime64(6, 'UTC') DEFAULT now64(6)
+    ) ENGINE = MergeTree
+      ORDER BY (tenant_id, case_system, case_id, link_id);
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[case-state] FATAL: soc_state.case_links has no impact column — every link write fails"
+    ALTER TABLE soc_state.case_links ADD COLUMN IF NOT EXISTS impact String AFTER linked_event_time;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[case-state] FATAL: soc_state has no decision stamp columns — every alert, member, link and grouping transition write fails"
+    ALTER TABLE soc_state.case_alert ADD COLUMN IF NOT EXISTS policy_rev LowCardinality(String) AFTER retry_json;
+    ALTER TABLE soc_state.case_alert ADD COLUMN IF NOT EXISTS reason_code LowCardinality(String) AFTER policy_rev;
+    ALTER TABLE soc_state.case_alert ADD COLUMN IF NOT EXISTS code_version LowCardinality(String) AFTER reason_code;
+    ALTER TABLE soc_state.case_alert ADD COLUMN IF NOT EXISTS bundle_rev LowCardinality(String) AFTER code_version;
+    ALTER TABLE soc_state.case_members ADD COLUMN IF NOT EXISTS policy_rev LowCardinality(String) AFTER unreadable;
+    ALTER TABLE soc_state.case_members ADD COLUMN IF NOT EXISTS reason_code LowCardinality(String) AFTER policy_rev;
+    ALTER TABLE soc_state.case_members ADD COLUMN IF NOT EXISTS code_version LowCardinality(String) AFTER reason_code;
+    ALTER TABLE soc_state.case_members ADD COLUMN IF NOT EXISTS bundle_rev LowCardinality(String) AFTER code_version;
+    ALTER TABLE soc_state.case_transitions ADD COLUMN IF NOT EXISTS policy_rev LowCardinality(String) AFTER reasons;
+    ALTER TABLE soc_state.case_transitions ADD COLUMN IF NOT EXISTS reason_code LowCardinality(String) AFTER policy_rev;
+    ALTER TABLE soc_state.case_transitions ADD COLUMN IF NOT EXISTS code_version LowCardinality(String) AFTER reason_code;
+    ALTER TABLE soc_state.case_links ADD COLUMN IF NOT EXISTS policy_rev LowCardinality(String) AFTER impact;
+    ALTER TABLE soc_state.case_links ADD COLUMN IF NOT EXISTS reason_code LowCardinality(String) AFTER policy_rev;
+    ALTER TABLE soc_state.case_links ADD COLUMN IF NOT EXISTS code_version LowCardinality(String) AFTER reason_code;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[case-state] FATAL: soc_state.case_current NOT created — the tables are unaffected"
+    CREATE OR REPLACE VIEW soc_state.case_current AS
+    SELECT a.tenant_id AS tenant_id, a.case_system AS case_system, a.case_id AS case_id,
+           a.iris_epoch AS iris_epoch, a.kind AS kind, a.alert_key AS alert_key,
+           t.last_state AS lifecycle, t.last_dispatch_id AS dispatch_id, t.last_at AS lifecycle_at,
+           v.last_run_id AS run_id, v.last_verdict AS ai_final_verdict,
+           v.last_conclusion AS ai_final_conclusion, v.last_result_key AS result_key, v.last_at AS verdict_at
+    FROM (SELECT tenant_id, case_system, case_id, iris_epoch, kind, alert_key
+          FROM soc_state.case_alert FINAL WHERE state = 'open') AS a
+    LEFT JOIN (SELECT tenant_id, case_system, case_id, iris_epoch,
+                      argMax(state, at) AS last_state, argMax(dispatch_id, at) AS last_dispatch_id,
+                      max(at) AS last_at
+               FROM soc_state.case_transitions WHERE state NOT IN ('ranked', 'completed_snapshot', 'task_attempt', 'run_book')
+               GROUP BY tenant_id, case_system, case_id, iris_epoch) AS t
+      ON a.tenant_id = t.tenant_id AND a.case_system = t.case_system
+     AND a.case_id = t.case_id AND a.iris_epoch = t.iris_epoch
+    LEFT JOIN (SELECT tenant_id, case_system, case_id, iris_epoch,
+                      argMax(run_id, at) AS last_run_id, argMax(ai_final_verdict, at) AS last_verdict,
+                      argMax(ai_final_conclusion, at) AS last_conclusion,
+                      argMax(result_key, at) AS last_result_key, max(at) AS last_at
+               FROM soc_state.case_verdicts
+               GROUP BY tenant_id, case_system, case_id, iris_epoch) AS v
+      ON a.tenant_id = v.tenant_id AND a.case_system = v.case_system
+     AND a.case_id = v.case_id AND a.iris_epoch = v.iris_epoch;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[case-state] FATAL: state_writer_role/decision_writer_role NOT re-applied — every state write fails"
+    CREATE ROLE IF NOT EXISTS state_writer_role;
+    REVOKE ALL ON *.* FROM state_writer_role;
+    GRANT SELECT, INSERT ON soc_state.case_alert TO state_writer_role;
+    GRANT SELECT, INSERT ON soc_state.case_members TO state_writer_role;
+    GRANT SELECT, INSERT ON soc_state.case_transitions TO state_writer_role;
+    GRANT SELECT, INSERT ON soc_state.case_verdicts TO state_writer_role;
+    GRANT SELECT, INSERT ON soc_state.case_requests TO state_writer_role;
+    GRANT SELECT, INSERT ON soc_state.task_results TO state_writer_role;
+    GRANT SELECT, INSERT ON soc_state.case_links TO state_writer_role;
+    CREATE ROLE IF NOT EXISTS decision_writer_role;
+    REVOKE ALL ON *.* FROM decision_writer_role;
+    GRANT SELECT, INSERT ON soc_state.case_decisions TO decision_writer_role;
+    SQL
+    clickhouse-client -q "GRANT SELECT ON soc_state.case_current TO state_writer_role" \
+      || echo "[case-state] FATAL: state_writer_role cannot read soc_state.case_current"
+    if [ -z "${CH_STATE_WRITER_PASSWORD:-}" ] || [ "${CH_STATE_WRITER_PASSWORD#REPLACE_}" != "$CH_STATE_WRITER_PASSWORD" ]; then
+      echo "[case-state] FATAL: CH_STATE_WRITER_PASSWORD is unset or the template placeholder — state_writer NOT created (iris-mcp: CASE_STATE ready=0)"
+      clickhouse-client -q "DROP USER IF EXISTS state_writer" \
+        || echo "[case-state] FATAL: the state_writer an earlier start created could NOT be dropped"
+    else
+    clickhouse-client -n <<SQL || echo "[case-state] FATAL: DDL failed — state_writer NOT created (iris-mcp: CASE_STATE ready=0)"
+    CREATE USER IF NOT EXISTS state_writer IDENTIFIED WITH sha256_password BY '${CH_STATE_WRITER_PASSWORD}';
+    ALTER  USER state_writer IDENTIFIED WITH sha256_password BY '${CH_STATE_WRITER_PASSWORD}' SETTINGS PROFILE 'state_profile';
+    GRANT state_writer_role TO state_writer;
+    SQL
+    W=$(CLICKHOUSE_PASSWORD="${CH_STATE_WRITER_PASSWORD}" clickhouse-client --user state_writer \
+          -q "SELECT count() FROM soc_state.case_alert WHERE 0" 2>&1 || true)
+    echo "[case-state] state_writer table probe: ${W:-empty response}"
+    echo "[case-state]   ^ must be 0. Anything else is a grant that did not take effect: every state write fails."
+    D=$(CLICKHOUSE_PASSWORD="${CH_STATE_WRITER_PASSWORD}" clickhouse-client --user state_writer \
+          -q "SELECT count() FROM soc_state.case_decisions WHERE 0" 2>&1 || true)
+    echo "[case-state] state_writer scope probe: ${D:-empty response}"
+    echo "[case-state]   ^ must be an ACCESS_DENIED error. A number means state_writer can reach the decision record."
+    R=$(CLICKHOUSE_PASSWORD="${CH_STATE_WRITER_PASSWORD}" clickhouse-client --user state_writer \
+          -q "ALTER TABLE soc_state.case_transitions DELETE WHERE 0" 2>&1 || true)
+    echo "[case-state] state_writer rewrite probe: ${R:-empty response — the journal could be rewritten}"
+    echo "[case-state]   ^ must be refused (ACCESS_DENIED or QUERY_IS_PROHIBITED). Empty means a written row can be changed."
+    fi
+    if [ -z "${CH_DECISION_WRITER_PASSWORD:-}" ] || [ "${CH_DECISION_WRITER_PASSWORD#REPLACE_}" != "$CH_DECISION_WRITER_PASSWORD" ]; then
+      echo "[case-state] FATAL: CH_DECISION_WRITER_PASSWORD is unset or the template placeholder — decision_writer NOT created"
+      clickhouse-client -q "DROP USER IF EXISTS decision_writer" \
+        || echo "[case-state] FATAL: the decision_writer an earlier start created could NOT be dropped"
+    else
+    clickhouse-client -n <<SQL || echo "[case-state] FATAL: DDL failed — decision_writer NOT created"
+    CREATE USER IF NOT EXISTS decision_writer IDENTIFIED WITH sha256_password BY '${CH_DECISION_WRITER_PASSWORD}';
+    ALTER  USER decision_writer IDENTIFIED WITH sha256_password BY '${CH_DECISION_WRITER_PASSWORD}' SETTINGS PROFILE 'decision_profile';
+    GRANT decision_writer_role TO decision_writer;
+    SQL
+    W=$(CLICKHOUSE_PASSWORD="${CH_DECISION_WRITER_PASSWORD}" clickhouse-client --user decision_writer \
+          -q "SELECT count() FROM soc_state.case_decisions WHERE 0" 2>&1 || true)
+    echo "[case-state] decision_writer table probe: ${W:-empty response}"
+    echo "[case-state]   ^ must be 0. Anything else is a grant that did not take effect: no decision can be recorded."
+    D=$(CLICKHOUSE_PASSWORD="${CH_DECISION_WRITER_PASSWORD}" clickhouse-client --user decision_writer \
+          -q "SELECT count() FROM soc_state.case_alert WHERE 0" 2>&1 || true)
+    echo "[case-state] decision_writer scope probe: ${D:-empty response}"
+    echo "[case-state]   ^ must be an ACCESS_DENIED error. A number means decision_writer can reach the case state."
+    fi
+
+  02-events-recent.sh: |
+    #!/bin/bash
+    clickhouse-client -n <<'SQL' || echo "[events-recent] FATAL: soc.events_recent NOT created — vector-sink's inserts are refused and the last 7 days are searchable in the lake alone"
+    CREATE DATABASE IF NOT EXISTS soc;
+    CREATE TABLE IF NOT EXISTS soc.events_recent (
+      -- GENERATED events_recent columns: begin (scripts/gen-lake-schema.py, do not hand-edit)
+      tenant_id String,
+      org_id Nullable(String),
+      event_id String,
+      time DateTime64(6, 'UTC'),
+      category_uid Nullable(Int64),
+      class_uid Nullable(Int64),
+      activity_id Nullable(Int64),
+      severity_id Nullable(Int64),
+      src_ip Nullable(String),
+      dst_ip Nullable(String),
+      hostname Nullable(String),
+      user_name Nullable(String),
+      rule_id Nullable(String),
+      rule_description Nullable(String),
+      raw Nullable(String) CODEC(ZSTD(3)),
+      metadata Map(String, String),
+      ingest_ts DateTime64(6, 'UTC'),
+      process_name Nullable(String),
+      process_pid Nullable(String),
+      parent_process_name Nullable(String),
+      parent_pid Nullable(String),
+      cmd_line Nullable(String),
+      session_id Nullable(String),
+      http_method Nullable(String),
+      url_path Nullable(String),
+      url_query Nullable(String),
+      http_referer Nullable(String),
+      http_user_agent Nullable(String),
+      reg_key Nullable(String),
+      reg_value Nullable(String),
+      file_path Nullable(String),
+      image_loaded Nullable(String),
+      dns_query Nullable(String),
+      wmi_target Nullable(String),
+      dst_port Nullable(Int64),
+      src_port Nullable(Int64),
+      protocol Nullable(String),
+      indicators Nullable(String),
+      fqdn Nullable(String),
+      actor_user Nullable(String),
+      actor_domain Nullable(String),
+      actor_uid Nullable(String),
+      target_user Nullable(String),
+      target_domain Nullable(String),
+      target_uid Nullable(String),
+      logon_type Nullable(String),
+      auth_protocol Nullable(String),
+      src_hostname Nullable(String),
+      dst_hostname Nullable(String),
+      direction Nullable(String),
+      device_vendor Nullable(String),
+      device_product Nullable(String),
+      device_name Nullable(String),
+      outcome Nullable(String),
+      http_status Nullable(Int64),
+      process_hash Nullable(String),
+      file_hash Nullable(String),
+      process_path Nullable(String),
+      original_file_name Nullable(String),
+      parent_cmd_line Nullable(String),
+      app_name Nullable(String),
+      bytes_in Nullable(Int64),
+      bytes_out Nullable(Int64),
+      user_key Nullable(String),
+      user_key_basis Nullable(String),
+      session_issuer Nullable(String),
+      obs_ip Nullable(String),
+      obs_hostname Nullable(String),
+      obs_url Nullable(String),
+      obs_hash Nullable(String),
+      obs_email Nullable(String),
+      device_ip Nullable(String),
+      correlation_uid Nullable(String),
+      duration Nullable(Int64),
+      target_process Nullable(String),
+      src_uid Nullable(String),
+      sink_id String,
+      -- GENERATED events_recent columns: end
+      INDEX time_minmax time TYPE minmax GRANULARITY 1,
+      INDEX event_id_bloom event_id TYPE bloom_filter(0.01) GRANULARITY 4
+    ) ENGINE = ReplacingMergeTree
+      PARTITION BY toDate(ingest_ts)
+      ORDER BY (tenant_id, ingest_ts, sink_id)
+      PRIMARY KEY (tenant_id, ingest_ts)
+      TTL toDateTime(ingest_ts) + INTERVAL 7 DAY DELETE
+      SETTINGS ttl_only_drop_parts = 1;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[events-recent] FATAL: soc.events_recent was NOT brought to the lake's columns — vector-sink's rows lose the new column (skip_unknown_fields)"
+    -- GENERATED events_recent added columns: begin (scripts/gen-lake-schema.py, do not hand-edit)
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS org_id Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS category_uid Nullable(Int64);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS class_uid Nullable(Int64);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS activity_id Nullable(Int64);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS severity_id Nullable(Int64);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS src_ip Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS dst_ip Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS hostname Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS user_name Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS rule_id Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS rule_description Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS raw Nullable(String) CODEC(ZSTD(3));
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS metadata Map(String, String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS process_name Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS process_pid Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS parent_process_name Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS parent_pid Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS cmd_line Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS session_id Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS http_method Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS url_path Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS url_query Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS http_referer Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS http_user_agent Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS reg_key Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS reg_value Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS file_path Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS image_loaded Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS dns_query Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS wmi_target Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS dst_port Nullable(Int64);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS src_port Nullable(Int64);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS protocol Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS indicators Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS fqdn Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS actor_user Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS actor_domain Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS actor_uid Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS target_user Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS target_domain Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS target_uid Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS logon_type Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS auth_protocol Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS src_hostname Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS dst_hostname Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS direction Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS device_vendor Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS device_product Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS device_name Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS outcome Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS http_status Nullable(Int64);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS process_hash Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS file_hash Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS process_path Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS original_file_name Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS parent_cmd_line Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS app_name Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS bytes_in Nullable(Int64);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS bytes_out Nullable(Int64);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS user_key Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS user_key_basis Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS session_issuer Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS obs_ip Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS obs_hostname Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS obs_url Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS obs_hash Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS obs_email Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS device_ip Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS correlation_uid Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS duration Nullable(Int64);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS target_process Nullable(String);
+    ALTER TABLE soc.events_recent ADD COLUMN IF NOT EXISTS src_uid Nullable(String);
+    -- GENERATED events_recent added columns: end
+    SQL
+    if [ -z "${CH_HOT_WRITER_PASSWORD:-}" ] || [ "${CH_HOT_WRITER_PASSWORD#REPLACE_}" != "$CH_HOT_WRITER_PASSWORD" ]; then
+      echo "[events-recent] FATAL: CH_HOT_WRITER_PASSWORD is unset or the template placeholder — hot_writer NOT created; vector-sink writes nothing"
+      clickhouse-client -q "DROP USER IF EXISTS hot_writer" \
+        || echo "[events-recent] FATAL: the hot_writer an earlier start created could NOT be dropped"
+    else
+    clickhouse-client -n <<SQL || echo "[events-recent] FATAL: DDL failed — hot_writer NOT created; vector-sink writes nothing"
+    CREATE ROLE IF NOT EXISTS hot_writer_role;
+    REVOKE ALL ON *.* FROM hot_writer_role;
+    GRANT INSERT ON soc.events_recent TO hot_writer_role;
+    CREATE USER IF NOT EXISTS hot_writer IDENTIFIED WITH sha256_password BY '${CH_HOT_WRITER_PASSWORD}';
+    ALTER  USER hot_writer IDENTIFIED WITH sha256_password BY '${CH_HOT_WRITER_PASSWORD}' SETTINGS PROFILE 'hot_writer_profile';
+    GRANT hot_writer_role TO hot_writer;
+    SQL
+    R=$(CLICKHOUSE_PASSWORD="${CH_HOT_WRITER_PASSWORD}" clickhouse-client --user hot_writer \
+          -q "SELECT count() FROM soc.events_recent WHERE 0" 2>&1 | head -2 | tail -1 || true)
+    echo "[events-recent] scope probe: ${R:-empty response}"
+    echo "[events-recent]   ^ must be an ACCESS_DENIED error. A number means the writer can read every tenant's events."
+    N=$(clickhouse-client -q "SELECT count(), uniqExact(tenant_id), min(ingest_ts), max(ingest_ts) FROM soc.events_recent" 2>&1 || true)
+    echo "[events-recent] rows, tenants, oldest and newest arrival held: ${N:-empty response}"
+    fi
+
+  05-lake.sh: |
+    #!/bin/sh
+    i=0
+    while [ "$i" -lt 30 ]; do
+      clickhouse-client --allow_database_iceberg 1 <<SQL && break
+    CREATE DATABASE IF NOT EXISTS soc_lake
+      ENGINE = DataLakeCatalog('http://iceberg-rest-catalog.aletheia.svc.cluster.local:8181/v1')
+      SETTINGS catalog_type='rest',
+               warehouse='s3://soc-staging/warehouse',
+               storage_endpoint='${S3_ENDPOINT}',
+               auth_header='Authorization: Bearer ${CATALOG_REST_BEARER_TOKEN}',
+               aws_access_key_id='${AWS_ACCESS_KEY_ID}',
+               aws_secret_access_key='${AWS_SECRET_ACCESS_KEY}',
+               vended_credentials=false;
+    SQL
+      i=$((i + 1)); echo "[lake] REST catalog not ready ($i/30) — retry 5s"; sleep 5
+    done
+    if [ "$i" -lt 30 ]; then
+      echo "[lake] soc_lake DataLakeCatalog ready"
+    else
+      echo "[lake] skipped: no REST catalog after 30 tries — soc_lake is what the PVC kept, or absent on a first boot"
+    fi
+
+  10-bootstrap.sh: |
+    #!/bin/bash
+    clickhouse-client -n <<'SQL' || echo "[lake] skipped: soc.events_hot/archive/all NOT re-created — the definitions from the last start stay (none on a first boot)"
+    CREATE DATABASE IF NOT EXISTS soc;
+    CREATE OR REPLACE VIEW soc.events_hot AS
+      SELECT * FROM soc_lake.`soc.events`;
+
+    CREATE OR REPLACE VIEW soc.events_archive AS
+      SELECT * FROM soc_lake.`soc.events_archive`;
+
+    -- Federated view — agents target this by default.
+    -- Partition pruning is REAL here, and now measured rather than assumed: the running server
+    -- reports use_iceberg_partition_pruning=1, so a query carrying tenant_id + a time bound reads
+    -- only the matching (tenant_id, event_day) partitions instead of every file in both tables. That
+    -- is the difference between a hunt that scans a day and one that scans the year, so the setting
+    -- is now DECLARED in the profiles rather than inherited from a version default — see
+    -- clickhouse-users. A hunt that omits either predicate gets no pruning and reads everything.
+    CREATE OR REPLACE VIEW soc.events_all AS
+      SELECT * FROM soc.events_hot
+      UNION ALL
+      SELECT * FROM soc.events_archive;
+    SQL
+
+  50-agent-reader.sh: |
+    #!/bin/bash
+    clickhouse-client -n -q "
+      SET tenant_id = '';
+      CREATE OR REPLACE VIEW soc.agent_events_all
+        DEFINER = default SQL SECURITY DEFINER AS
+        SELECT * FROM soc.events_all WHERE tenant_id = getSetting('tenant_id');
+    " || echo "[lake] skipped: soc.agent_events_all NOT re-created — the definition from the last start stays (none on a first boot)"
+    clickhouse-client -n -q "
+      SET tenant_id = '';
+      CREATE OR REPLACE VIEW soc.agent_process_events
+        DEFINER = default SQL SECURITY DEFINER AS
+        SELECT * FROM soc.process_events WHERE tenant_id = getSetting('tenant_id');
+      CREATE OR REPLACE VIEW soc.agent_entity_nodes
+        DEFINER = default SQL SECURITY DEFINER AS
+        SELECT * FROM soc.entity_nodes WHERE tenant_id = getSetting('tenant_id');
+      CREATE OR REPLACE VIEW soc.agent_entity_edges
+        DEFINER = default SQL SECURITY DEFINER AS
+        SELECT * FROM soc.entity_edges WHERE tenant_id = getSetting('tenant_id');
+
+      CREATE ROLE IF NOT EXISTS agent_reader_role;
+      REVOKE ALL ON *.* FROM agent_reader_role;
+      GRANT SELECT ON soc.agent_events_all TO agent_reader_role;
+      GRANT SELECT ON soc.agent_process_events TO agent_reader_role;
+      GRANT SELECT ON soc.agent_entity_nodes TO agent_reader_role;
+      GRANT SELECT ON soc.agent_entity_edges TO agent_reader_role;
+      DROP USER IF EXISTS agent_reader;
+    " || echo "[agent-reader] FATAL: view/role DDL failed — no tenant account can read the lake (code 516)"
+    clickhouse-client -n -q "
+      SET tenant_id = '';
+      CREATE OR REPLACE VIEW soc.agent_identities
+        DEFINER = default SQL SECURITY DEFINER AS
+        SELECT * FROM soc.identities WHERE tenant_id = getSetting('tenant_id');
+      CREATE OR REPLACE VIEW soc.agent_assets
+        DEFINER = default SQL SECURITY DEFINER AS
+        SELECT * FROM soc.assets WHERE tenant_id = getSetting('tenant_id');
+      GRANT SELECT ON soc.agent_identities TO agent_reader_role;
+      GRANT SELECT ON soc.agent_assets TO agent_reader_role;
+    " || echo "[agent-reader] FATAL: soc.agent_identities/agent_assets NOT re-created or NOT granted — no tenant account can read its identities and assets"
+    clickhouse-client -n -q "
+      SET tenant_id = '';
+      CREATE OR REPLACE VIEW soc.agent_events_recent
+        DEFINER = default SQL SECURITY DEFINER AS
+        SELECT * EXCEPT (sink_id) FROM soc.events_recent WHERE tenant_id = getSetting('tenant_id');
+      GRANT SELECT ON soc.agent_events_recent TO agent_reader_role;
+      DROP VIEW IF EXISTS soc.agent_events_hot;
+    " || echo "[agent-reader] FATAL: soc.agent_events_recent NOT re-created or NOT granted — no tenant account can read the events vector-sink wrote"
+    clickhouse-client -n -q "
+      SET tenant_id = '';
+      CREATE OR REPLACE VIEW soc.agent_value_sightings
+        DEFINER = default SQL SECURITY DEFINER AS
+        SELECT * FROM soc.value_sightings FINAL WHERE tenant_id = getSetting('tenant_id');
+      CREATE OR REPLACE VIEW soc.agent_source_coverage
+        DEFINER = default SQL SECURITY DEFINER AS
+        SELECT * FROM soc.source_coverage FINAL WHERE tenant_id = getSetting('tenant_id');
+      GRANT SELECT ON soc.agent_value_sightings TO agent_reader_role;
+      GRANT SELECT ON soc.agent_source_coverage TO agent_reader_role;
+    " || echo "[agent-reader] FATAL: soc.agent_value_sightings/agent_source_coverage NOT re-created or NOT granted — the backward hunt reads the lake whole and calls no source BLIND"
+    RAW=$(clickhouse-client -q "SELECT count() FROM soc.events_all" 2>&1 || true)
+    SCOPED=$(clickhouse-client -q "SELECT count() FROM soc.agent_events_all SETTINGS tenant_id='__nobody__'" 2>&1 || true)
+    echo "[agent-reader] scoping probe: unfiltered=$RAW scoped-to-a-nonexistent-tenant=$SCOPED"
+    echo "[agent-reader]   ^ SCOPED must be 0. SCOPED==RAW with RAW>0 means the filter is NOT applied."
+    TENANTS=$(env | sed -n 's/^CH_AGENT_READER_PASSWORD_\([A-Z0-9_]*\)=.*/\1/p' | tr 'A-Z' 'a-z')
+    [ -n "$TENANTS" ] || echo "[agent-reader] FATAL: no CH_AGENT_READER_PASSWORD_<TENANT> in this pod — no tenant can read the lake"
+    KEEP=""
+    for T in $TENANTS; do
+      V="CH_AGENT_READER_PASSWORD_$(echo "$T" | tr 'a-z' 'A-Z')"
+      PW=$(printenv "$V" || true)
+      if [ -z "$PW" ] || [ "${PW#REPLACE_}" != "$PW" ]; then
+        echo "[agent-reader] FATAL: $V is unset or still the template placeholder — agent_reader_$T NOT created"
+        continue
+      fi
+      KEEP="$KEEP $T"
+      clickhouse-client -n <<SQL || echo "[agent-reader] FATAL: DDL failed — agent_reader_$T NOT created (tenant $T gets code 516)"
+    CREATE SETTINGS PROFILE OR REPLACE agent_reader_${T}_profile SETTINGS tenant_id = '${T}' CONST INHERIT 'agent_reader_profile';
+    CREATE USER IF NOT EXISTS agent_reader_${T} IDENTIFIED WITH sha256_password BY '${PW}';
+    ALTER USER agent_reader_${T} IDENTIFIED WITH sha256_password BY '${PW}' SETTINGS PROFILE 'agent_reader_${T}_profile';
+    GRANT agent_reader_role TO agent_reader_${T};
+    SQL
+      MINE=$(clickhouse-client -q "SELECT count() FROM soc.events_all WHERE tenant_id = '${T}'" 2>&1 || true)
+      VIA=$(CLICKHOUSE_PASSWORD="$PW" clickhouse-client --user "agent_reader_${T}" -q "SELECT count() FROM soc.agent_events_all" 2>&1 || true)
+      MOVE=$(CLICKHOUSE_PASSWORD="$PW" clickhouse-client --user "agent_reader_${T}" -q "SELECT count() FROM soc.agent_events_all SETTINGS tenant_id = '__another__'" 2>&1 || true)
+      echo "[agent-reader] ${T}: rows via its account=${VIA} · the tenant's own rows=${MINE} · moving the tenant answered: ${MOVE}"
+      echo "[agent-reader]   ^ the two counts must match, and moving the tenant must be refused (SETTING_CONSTRAINT_VIOLATION)."
+      IDA=$(CLICKHOUSE_PASSWORD="$PW" clickhouse-client --user "agent_reader_${T}" -q "SELECT (SELECT count() FROM soc.agent_identities WHERE 0) + (SELECT count() FROM soc.agent_assets WHERE 0)" 2>&1 || true)
+      echo "[agent-reader] ${T}: identities + assets grant probe: ${IDA:-empty response}"
+      echo "[agent-reader]   ^ must be 0. An error is a grant that did not take effect: the agents cannot read who or which machine is which."
+    done
+    for U in $(clickhouse-client -q "SELECT name FROM system.users WHERE startsWith(name, 'agent_reader_')" 2>/dev/null || true); do
+      case " $KEEP " in
+        *" ${U#agent_reader_} "*) ;;
+        *) clickhouse-client -n -q "DROP USER IF EXISTS ${U}; DROP SETTINGS PROFILE IF EXISTS ${U}_profile;" \
+             && echo "[agent-reader] ${U} dropped: its tenant has no password in this pod" \
+             || echo "[agent-reader] FATAL: ${U} has no password in this pod and was NOT dropped" ;;
+      esac
+    done
+    echo "[ch-init] ALL INIT SCRIPTS COMPLETE"
+
+
+  45-hunt-identities.sh: |
+    #!/bin/bash
+    if [ -z "${CH_HUNT_READER_PASSWORD:-}" ] || [ -z "${CH_HUNT_WRITER_PASSWORD:-}" ] \
+       || [ -z "${CH_AUDITOR_PASSWORD:-}" ]; then
+      echo "[hunt-identity] FATAL: CH_HUNT_{READER,WRITER}/CH_AUDITOR_PASSWORD not in env — users NOT created"
+      clickhouse-client -q "DROP USER IF EXISTS hunt_reader, hunt_writer, ch_auditor" \
+        || echo "[hunt-identity] FATAL: the users an earlier start created could NOT be dropped"
+    else
+    clickhouse-client -n -q "
+      CREATE ROLE IF NOT EXISTS hunt_reader_role;
+      REVOKE ALL ON *.* FROM hunt_reader_role;
+      -- events_all is a PLAIN view (events_hot UNION events_archive), not SQL SECURITY DEFINER, so
+      -- ClickHouse checks the caller against every level BEHIND it — and it reports one level at a
+      -- time, so fixing the first denial just surfaces the next. The full chain is
+      -- events_all → events_hot/events_archive → soc_lake.`soc.events*` (DataLakeCatalog), and a
+      -- role needs all three levels or every query through the view is ACCESS_DENIED. A hunt sweeps
+      -- EVERY tenant, so database-wide read on the lake is the right scope here; per-tenant
+      -- isolation for agents is the separate SECURITY DEFINER `soc.agent_events_*` path.
+      GRANT SELECT ON soc.events_all     TO hunt_reader_role;
+      GRANT SELECT ON soc.events_hot     TO hunt_reader_role;
+      GRANT SELECT ON soc.events_archive TO hunt_reader_role;
+      GRANT SELECT ON soc_lake.*         TO hunt_reader_role;
+      -- The non-event tables the hunt tier reads. `entity_nodes` and `process_events` were the two
+      -- the pair-splitting missed: `entity_edges` was granted and its `entity_nodes` half was not,
+      -- so `first_seen_binary_on_host` failed code 497 on all three tenants while every other hunt
+      -- ran clean -- a per-hunt outage that looks exactly like a hunt that found nothing.
+      -- `check-deploy-invariants` holds this list against the tables `hunts/` and
+      -- `python/hunt_engine/` actually reference, so adding a hunt that reads a new table fails the
+      -- build instead of reporting 0 findings.
+      GRANT SELECT ON soc.entity_nodes   TO hunt_reader_role;
+      GRANT SELECT ON soc.entity_edges   TO hunt_reader_role;
+      GRANT SELECT ON soc.entity_risk    TO hunt_reader_role;
+      GRANT SELECT ON soc.network_flows  TO hunt_reader_role;
+      GRANT SELECT ON soc.process_events TO hunt_reader_role;
+      GRANT SELECT ON soc.value_sightings     TO hunt_reader_role;
+      GRANT SELECT ON soc.ip_bindings         TO hunt_reader_role;
+      GRANT SELECT ON soc.source_coverage     TO hunt_reader_role;
+      GRANT SELECT ON soc.network_pairs_daily TO hunt_reader_role;
+      GRANT SELECT ON soc.rollup_watermark    TO hunt_reader_role;
+      -- The scheduler's own output and nothing else: every row a hunt returns is a lead.
+      GRANT SELECT ON soc.hunt_leads          TO hunt_reader_role;
+      GRANT INSERT ON soc.hunt_leads          TO hunt_reader_role;
+      -- And its run record (soc.hunt_runs), append-only, held the way its leads are.
+      GRANT SELECT ON soc.hunt_runs           TO hunt_reader_role;
+      GRANT INSERT ON soc.hunt_runs           TO hunt_reader_role;
+
+      CREATE ROLE IF NOT EXISTS hunt_writer_role;
+      REVOKE ALL ON *.* FROM hunt_writer_role;
+      GRANT SELECT ON soc.events_all     TO hunt_writer_role;
+      GRANT SELECT ON soc.events_hot     TO hunt_writer_role;
+      GRANT SELECT ON soc.events_archive TO hunt_writer_role;
+      -- Same chain: this role held the three soc.* levels but not the lake behind them, so the
+      -- entity-graph refresh could not read soc.events_all either. Its CronJob still reported
+      -- Completed because refresh.py logs a failed statement and exits 0 — a green pod was never
+      -- evidence the privilege chain worked.
+      GRANT SELECT ON soc_lake.*         TO hunt_writer_role;
+      GRANT SELECT, INSERT ON soc.entity_nodes    TO hunt_writer_role;
+      GRANT SELECT, INSERT ON soc.entity_edges    TO hunt_writer_role;
+      GRANT SELECT, INSERT ON soc.entity_risk     TO hunt_writer_role;
+      GRANT SELECT, INSERT ON soc.network_flows   TO hunt_writer_role;
+      GRANT SELECT, INSERT ON soc.process_events  TO hunt_writer_role;
+      GRANT SELECT, INSERT ON soc.hunt_leads          TO hunt_writer_role;
+      GRANT SELECT, INSERT ON soc.value_sightings     TO hunt_writer_role;
+      GRANT SELECT, INSERT ON soc.ip_bindings         TO hunt_writer_role;
+      GRANT SELECT, INSERT ON soc.source_coverage     TO hunt_writer_role;
+      GRANT SELECT, INSERT ON soc.network_pairs_daily TO hunt_writer_role;
+      GRANT SELECT, INSERT ON soc.rollup_watermark    TO hunt_writer_role;
+
+      CREATE USER IF NOT EXISTS hunt_reader IDENTIFIED WITH sha256_password BY '${CH_HUNT_READER_PASSWORD}';
+      ALTER  USER hunt_reader IDENTIFIED WITH sha256_password BY '${CH_HUNT_READER_PASSWORD}' SETTINGS PROFILE 'hunt_reader_profile';
+      GRANT hunt_reader_role TO hunt_reader;
+
+      CREATE USER IF NOT EXISTS hunt_writer IDENTIFIED WITH sha256_password BY '${CH_HUNT_WRITER_PASSWORD}';
+      ALTER  USER hunt_writer IDENTIFIED WITH sha256_password BY '${CH_HUNT_WRITER_PASSWORD}' SETTINGS PROFILE 'service_profile';
+      GRANT hunt_writer_role TO hunt_writer;
+
+      CREATE ROLE IF NOT EXISTS ch_auditor_role;
+      REVOKE ALL ON *.* FROM ch_auditor_role;
+      GRANT SELECT ON system.query_log TO ch_auditor_role;
+      -- The daily air-gap attestation's record (airgap-attestation CronJob): INSERT alone. An audit
+      -- trail its writer can append to and cannot read, rewrite or delete.
+      GRANT INSERT ON soc.airgap_attestations TO ch_auditor_role;
+
+      CREATE USER IF NOT EXISTS ch_auditor IDENTIFIED WITH sha256_password BY '${CH_AUDITOR_PASSWORD}';
+      ALTER  USER ch_auditor IDENTIFIED WITH sha256_password BY '${CH_AUDITOR_PASSWORD}' SETTINGS PROFILE 'service_profile';
+      GRANT ch_auditor_role TO ch_auditor;
+    " || echo "[hunt-identity] FATAL: DDL failed — hunt/auditor users NOT created (code 516 downstream)"
+    clickhouse-client -q "GRANT SELECT ON soc.assets TO hunt_reader_role" \
+      || echo "[hunt-identity] FATAL: hunt_reader_role was NOT granted soc.assets — topology and crown-scan read no inventory"
+    W=$(CLICKHOUSE_PASSWORD="${CH_HUNT_READER_PASSWORD}" clickhouse-client --user hunt_reader \
+          -q "INSERT INTO soc.entity_risk (tenant_id) VALUES ('__probe__')" 2>&1 | head -1 || true)
+    echo "[hunt-identity] reader-write probe: ${W:-UNEXPECTED-SUCCESS}"
+    echo "[hunt-identity]   ^ must be an ACCESS_DENIED error. A success means the split is not real."
+    L=$(CLICKHOUSE_PASSWORD="${CH_HUNT_READER_PASSWORD}" clickhouse-client --user hunt_reader \
+          -q "INSERT INTO soc.hunt_leads SELECT * FROM soc.hunt_leads WHERE 0" 2>&1 | head -1 || true)
+    echo "[hunt-identity] reader-lead probe: ${L:-OK}"
+    echo "[hunt-identity]   ^ must be OK. An error is the scheduler's leads refused: every hunt row is lost but its case."
+    U=$(CLICKHOUSE_PASSWORD="${CH_HUNT_READER_PASSWORD}" clickhouse-client --user hunt_reader \
+          -q "INSERT INTO soc.hunt_runs SELECT * FROM soc.hunt_runs WHERE 0" 2>&1 | head -1 || true)
+    echo "[hunt-identity] reader-run probe: ${U:-OK}"
+    echo "[hunt-identity]   ^ must be OK. An error is every hunt run unrecorded: a hunt that ran reads as one that never did."
+    A=$(CLICKHOUSE_PASSWORD="${CH_AUDITOR_PASSWORD}" clickhouse-client --user ch_auditor \
+          -q "INSERT INTO soc.airgap_attestations (verdict) SELECT '' WHERE 0" 2>&1 | head -1 || true)
+    echo "[hunt-identity] auditor-attestation probe: ${A:-OK}"
+    echo "[hunt-identity]   ^ must be OK. An error is the daily air-gap attestation unrecorded: its Job exits 2."
+    RD_FAIL=""
+    for T in events_all entity_nodes entity_edges entity_risk network_flows assets process_events hunt_leads hunt_runs value_sightings ip_bindings source_coverage network_pairs_daily rollup_watermark; do
+      R=$(CLICKHOUSE_PASSWORD="${CH_HUNT_READER_PASSWORD}" clickhouse-client --user hunt_reader \
+            -q "SELECT count() FROM soc.$T WHERE 0" 2>&1 | head -1 || true)
+      case "$R" in
+        ''|*[!0-9]*) RD_FAIL="${RD_FAIL} soc.$T"
+                     echo "[hunt-identity]   DENIED soc.$T: ${R:-empty response}" ;;
+      esac
+    done
+    if [ -n "$RD_FAIL" ]; then
+      echo "[hunt-identity] FATAL: reader-read probe FAILED — hunt_reader cannot SELECT from:${RD_FAIL}"
+      echo "[hunt-identity]   The hunts reading those tables report 0 findings with no visible cause."
+    else
+      echo "[hunt-identity] reader-read probe: OK (SELECT on every table the hunt tier reads)"
+    fi
+    fi
+    echo "[ch-init] hunt identities done"
+
+  40-comments.sql: |
+    -- Operator notes:
+    --   * Agents prefer `soc.events_all` so we never accidentally lose
+    --     archive coverage on long-tail investigations.
+    --   * For UI tiles that explicitly want "live last 7d" data, query
+    --     `soc.events_hot` directly — saves the archive scan.
+
+  41-entity-graph.sql: |
+    CREATE TABLE IF NOT EXISTS soc.entity_nodes (
+      tenant_id   String,
+      entity_type LowCardinality(String),
+      entity_id   String,
+      first_seen  DateTime,
+      last_seen   DateTime,
+      event_count UInt64,
+      updated_at  DateTime DEFAULT now()
+    ) ENGINE = ReplacingMergeTree(updated_at)
+      ORDER BY (tenant_id, entity_type, entity_id)
+      TTL last_seen + INTERVAL 90 DAY;
+
+    CREATE TABLE IF NOT EXISTS soc.entity_edges (
+      tenant_id   String,
+      edge_type   LowCardinality(String),
+      src_type    LowCardinality(String),
+      src_id      String,
+      dst_type    LowCardinality(String),
+      dst_id      String,
+      first_seen  DateTime,
+      last_seen   DateTime,
+      event_count UInt64,
+      updated_at  DateTime DEFAULT now()
+    ) ENGINE = ReplacingMergeTree(updated_at)
+      ORDER BY (tenant_id, edge_type, src_id, dst_id)
+      TTL last_seen + INTERVAL 90 DAY;
+
+  42-topology.sql: |
+    -- The host inventory is soc.assets (44-identities-assets.sh); the PVC may still hold the table it replaced.
+    DROP TABLE IF EXISTS soc.tenant_assets;
+
+    CREATE TABLE IF NOT EXISTS soc.network_flows (
+      tenant_id   String,
+      src_ip      String,
+      dst_ip      String,
+      direction   LowCardinality(String),
+      event_count UInt64,
+      first_seen  DateTime,
+      last_seen   DateTime,
+      updated_at  DateTime DEFAULT now()
+    ) ENGINE = ReplacingMergeTree(updated_at)
+      ORDER BY (tenant_id, src_ip, dst_ip)
+      TTL last_seen + INTERVAL 365 DAY;
+    -- A year, as the hunt store keeps (the PVC's table was created with 90 days). Longer only, so
+    -- the parts need no rewrite.
+    SET materialize_ttl_after_modify = 0;
+    ALTER TABLE soc.network_flows MODIFY TTL last_seen + INTERVAL 365 DAY;
+
+  43-entity-risk.sql: |
+    CREATE TABLE IF NOT EXISTS soc.entity_risk (
+      tenant_id      String,
+      entity_type    LowCardinality(String),
+      entity_id      String,
+      risk_score     UInt8,
+      distinct_rules UInt32,
+      event_count    UInt64,
+      updated_at     DateTime DEFAULT now()
+    ) ENGINE = ReplacingMergeTree(updated_at)
+      ORDER BY (tenant_id, entity_type, entity_id)
+      TTL updated_at + INTERVAL 30 DAY;
+
+  43-hunt-store.sql: |
+    -- One signal on one entity. `hunt`: a hunt's row, whatever its severity (one row per finding identity
+    -- and day of its last event). `event`: one day of one vendor rule's rows of severity 3 and up on that
+    -- entity, as soc.entity_risk counted them. `operations`: a fault of a host (a full disk), no security finding.
+    -- A lead opens no case; soc.entity_risk is computed from here.
+    CREATE TABLE IF NOT EXISTS soc.hunt_leads (
+      tenant_id   String,
+      source      LowCardinality(String),
+      detector    String,
+      entity_type LowCardinality(String),
+      entity_id   String,
+      lead_key    String,
+      first_seen  DateTime,
+      last_seen   DateTime,
+      severity_id UInt8,
+      hits        UInt64,
+      tactics     Array(LowCardinality(String)),
+      techniques  Array(LowCardinality(String)),
+      event_ids   Array(String),
+      detail      String,
+      mode        LowCardinality(String),
+      updated_at  DateTime DEFAULT now()
+    ) ENGINE = ReplacingMergeTree(updated_at)
+      PARTITION BY toYYYYMM(last_seen)
+      ORDER BY (tenant_id, entity_type, entity_id, source, detector, lead_key)
+      TTL last_seen + INTERVAL 365 DAY;
+
+    -- One run of one hunt on one tenant, as the scheduler recorded it: append-only, never rewritten. A run that
+    -- could not enumerate its tenants is a row on tenant `-` with status `error`, so a silent failure and a
+    -- run that never happened do not look alike. `outcomes`: how many findings landed in each emit outcome.
+    CREATE TABLE IF NOT EXISTS soc.hunt_runs (
+      ts               DateTime64(3, 'UTC'),
+      hunt_name        String,
+      hunt_title       String,
+      tenant_id        String,
+      mode             LowCardinality(String),
+      status           LowCardinality(String),
+      findings         UInt32,
+      error            String,
+      mitre_tactics    Array(LowCardinality(String)),
+      mitre_techniques Array(LowCardinality(String)),
+      outcomes         Map(LowCardinality(String), UInt32),
+      leads_written    UInt32,
+      leads_failed     UInt32,
+      leads_error      String
+    ) ENGINE = MergeTree
+      PARTITION BY toYYYYMM(ts)
+      ORDER BY (tenant_id, hunt_name, ts)
+      TTL toDateTime(ts) + INTERVAL 365 DAY;
+
+    -- A strong value seen by an entity on a day: how rare it is (hosts per value), when it was first seen,
+    -- and a few events that show it. The entity of a sensor's row (firewall, IDS) is the session's source
+    -- address, as on soc.entity_edges.
+    CREATE TABLE IF NOT EXISTS soc.value_sightings (
+      tenant_id   String,
+      value_type  LowCardinality(String),
+      value       String,
+      entity_type LowCardinality(String),
+      entity_id   String,
+      day         Date,
+      first_seen  DateTime,
+      last_seen   DateTime,
+      hits        UInt64,
+      event_ids   Array(String),
+      updated_at  DateTime DEFAULT now()
+    ) ENGINE = ReplacingMergeTree(updated_at)
+      PARTITION BY toYYYYMM(day)
+      ORDER BY (tenant_id, value_type, value, entity_type, entity_id, day)
+      TTL day + INTERVAL 365 DAY;
+
+    -- Which machine held an address on a day, from the address the machine reported as its own
+    -- (`device_ip`, the source soc.assets reads for 14 days).
+    CREATE TABLE IF NOT EXISTS soc.ip_bindings (
+      tenant_id  String,
+      ip         String,
+      device_key String,
+      day        Date,
+      first_seen DateTime,
+      last_seen  DateTime,
+      hits       UInt64,
+      updated_at DateTime DEFAULT now()
+    ) ENGINE = ReplacingMergeTree(updated_at)
+      PARTITION BY toYYYYMM(day)
+      ORDER BY (tenant_id, ip, day, device_key)
+      TTL day + INTERVAL 365 DAY;
+
+    -- What telemetry an entity had on a day: a machine by its host's own rows, an address by the sensors
+    -- that watched it. A host with no row of a kind on a day is BLIND to that kind, not clean.
+    CREATE TABLE IF NOT EXISTS soc.source_coverage (
+      tenant_id   String,
+      entity_type LowCardinality(String),
+      entity_id   String,
+      day         Date,
+      kind        LowCardinality(String),
+      vendor      LowCardinality(String),
+      events      UInt64,
+      updated_at  DateTime DEFAULT now()
+    ) ENGINE = ReplacingMergeTree(updated_at)
+      PARTITION BY toYYYYMM(day)
+      ORDER BY (tenant_id, entity_type, entity_id, day, kind, vendor)
+      TTL day + INTERVAL 365 DAY;
+
+    -- A source, destination and port on a day: connections, bytes, and the spacing of the distinct
+    -- seconds it connected (median and median absolute deviation), which a beacon keeps regular, and
+    -- how much the bytes sent per record vary (bo_cv: stddev / mean; -1 when fewer than two records
+    -- carry a byte count). soc.network_flows is rolled up from here.
+    CREATE TABLE IF NOT EXISTS soc.network_pairs_daily (
+      tenant_id   String,
+      src_ip      String,
+      dst_ip      String,
+      dst_port    UInt32,
+      day         Date,
+      connections UInt64,
+      bytes_out   UInt64,
+      bytes_in    UInt64,
+      first_seen  DateTime,
+      last_seen   DateTime,
+      seconds     UInt32,
+      iv_median   Float32,
+      iv_mad      Float32,
+      bo_cv       Float32 DEFAULT -1,
+      updated_at  DateTime DEFAULT now()
+    ) ENGINE = ReplacingMergeTree(updated_at)
+      PARTITION BY toYYYYMM(day)
+      ORDER BY (tenant_id, src_ip, dst_ip, dst_port, day)
+      TTL day + INTERVAL 90 DAY;
+    ALTER TABLE soc.network_pairs_daily ADD COLUMN IF NOT EXISTS bo_cv Float32 DEFAULT -1 AFTER iv_mad;
+
+    -- The ingest time up to which every tenant-day above was recomputed: the next run recomputes the
+    -- days of rows ingested after it, less a margin for rows the lake sink commits late.
+    CREATE TABLE IF NOT EXISTS soc.rollup_watermark (
+      name       String,
+      ingest_hwm DateTime,
+      updated_at DateTime DEFAULT now()
+    ) ENGINE = ReplacingMergeTree(updated_at)
+      ORDER BY name;
+
+  44-audit-records.sql: |
+    CREATE TABLE IF NOT EXISTS soc.airgap_attestations (
+      ts                           DateTime64(3, 'UTC'),
+      verdict                      LowCardinality(String),
+      breach_count                 UInt16,
+      isolated_count               UInt16,
+      resolvable_count             UInt16,
+      resolution_sinkhole_in_force Bool,
+      pod                          String,
+      doc                          String
+    ) ENGINE = MergeTree
+      PARTITION BY toYYYYMM(ts)
+      ORDER BY ts;
+
+  44-process-tree.sql: |
+    CREATE TABLE IF NOT EXISTS soc.process_events (
+      tenant_id    String,
+      hostname     String,
+      session_id   String,
+      pid          String,
+      ppid         String,
+      process_name String,
+      cmd_line     String,
+      user_name    String,
+      max_severity UInt8,
+      rule_id      String,
+      first_seen   DateTime,
+      last_seen    DateTime,
+      event_count  UInt64,
+      updated_at   DateTime DEFAULT now()
+    ) ENGINE = ReplacingMergeTree(updated_at)
+      ORDER BY (tenant_id, hostname, session_id, pid, ppid, process_name)
+      TTL last_seen + INTERVAL 30 DAY;
+
+    -- ── ON-DEMAND process tree (pid→ppid), scoped to a host + window ──────────
+    -- Run via query_clickhouse with :tenant/:host params. Roots = processes whose
+    -- parent isn't itself in the window (orphans/entrypoints); children recurse on
+    -- ppid==pid within the same (tenant,host). `chain` is the ancestry breadcrumb.
+    --
+    --   WITH RECURSIVE ptree AS (
+    --     SELECT tenant_id, hostname, pid, ppid, process_name, cmd_line, user_name,
+    --            max_severity, first_seen, 1 AS depth, process_name AS chain
+    --     FROM soc.process_events
+    --     WHERE tenant_id = {tenant:String} AND hostname = {host:String}
+    --       AND last_seen >= now() - INTERVAL 1 DAY
+    --       AND ppid NOT IN (SELECT pid FROM soc.process_events
+    --                        WHERE tenant_id = {tenant:String} AND hostname = {host:String})
+    --     UNION ALL
+    --     SELECT c.tenant_id, c.hostname, c.pid, c.ppid, c.process_name, c.cmd_line,
+    --            c.user_name, c.max_severity, c.first_seen, p.depth + 1,
+    --            concat(p.chain, ' > ', c.process_name)
+    --     FROM soc.process_events c
+    --     INNER JOIN ptree p
+    --       ON c.ppid = p.pid AND c.tenant_id = p.tenant_id AND c.hostname = p.hostname
+    --   )
+    --   SELECT depth, chain, pid, ppid, user_name, cmd_line, max_severity, first_seen
+    --   FROM ptree ORDER BY chain, first_seen;
+
+  46-case-outcomes.sh: |
+    #!/bin/bash
+    clickhouse-client -n <<'SQL' || echo "[case-outcomes] FATAL: soc.case_outcomes NOT created — every FP ledger write fails"
+    CREATE TABLE IF NOT EXISTS soc.case_outcomes (
+      tenant_id           String,
+      case_id             UInt64,
+      alert_id            String,
+      pillar              LowCardinality(String),
+      rule_id             String,
+      alert_type          String,
+      hunt_name           String,
+      severity            UInt8,
+      hostname            String,
+      user_name           String,
+      src_ip              String,
+      dst_ip              String,
+      ai_proposed_verdict LowCardinality(String),
+      ai_final_verdict    LowCardinality(String),
+      ai_final_by         LowCardinality(String),
+      ai_final_conclusion LowCardinality(String),
+      ai_label            LowCardinality(String),
+      analyst_verdict     LowCardinality(String),
+      label               LowCardinality(String),
+      label_source        LowCardinality(String),
+      sim_run_id          String,
+      sim_scenario        String,
+      priority_band       LowCardinality(String),
+      opened_at           Nullable(DateTime('UTC')),
+      closed_at           Nullable(DateTime('UTC')),
+      version             UInt64
+    ) ENGINE = ReplacingMergeTree(version)
+      ORDER BY (tenant_id, case_id, alert_id);
+    ALTER TABLE soc.case_outcomes ADD COLUMN IF NOT EXISTS priority_band LowCardinality(String) AFTER sim_scenario;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[case-outcomes] FATAL: soc.detection_fp_rate / soc.ai_agreement NOT created"
+    CREATE OR REPLACE VIEW soc.detection_fp_rate AS
+      SELECT tenant_id, pillar, rule_id, hunt_name, label_source,
+             count()                           AS detections,
+             countIf(closed_at IS NOT NULL)    AS closed,
+             countIf(label = 'TP')             AS tp,
+             countIf(label = 'FP')             AS fp,
+             countIf(label = 'BENIGN')         AS benign,
+             countIf(label = 'UNDECIDED')      AS undecided,
+             round(fp / nullIf(tp + fp, 0), 3) AS fp_rate,
+             maxIf(opened_at, label = 'FP')    AS last_fp
+      FROM soc.case_outcomes FINAL
+      WHERE pillar != 'campaign' AND opened_at >= now() - toIntervalDay({days:UInt16})
+      GROUP BY tenant_id, pillar, rule_id, hunt_name, label_source;
+    CREATE OR REPLACE VIEW soc.ai_agreement AS
+      SELECT tenant_id, label_source AS truth_source, label AS truth, ai_label AS ai,
+             uniqExact(case_id)            AS cases,
+             countIf(pillar != 'campaign') AS detections
+      FROM soc.case_outcomes FINAL
+      WHERE label_source IN ('analyst', 'simulator')
+        AND opened_at >= now() - toIntervalDay({days:UInt16})
+      GROUP BY tenant_id, truth_source, truth, ai;
+    SQL
+    if [ -z "${CH_OUTCOME_WRITER_PASSWORD:-}" ] || [ "${CH_OUTCOME_WRITER_PASSWORD#REPLACE_}" != "$CH_OUTCOME_WRITER_PASSWORD" ]; then
+      echo "[outcome-writer] FATAL: CH_OUTCOME_WRITER_PASSWORD is unset or the template placeholder — outcome_writer NOT created; the FP ledger stays empty"
+      clickhouse-client -q "DROP USER IF EXISTS outcome_writer" \
+        || echo "[outcome-writer] FATAL: the outcome_writer an earlier start created could NOT be dropped"
+    else
+    clickhouse-client -n <<SQL || echo "[outcome-writer] FATAL: DDL failed — outcome_writer NOT created; every FP ledger write is refused"
+    CREATE ROLE IF NOT EXISTS outcome_writer_role;
+    REVOKE ALL ON *.* FROM outcome_writer_role;
+    GRANT SELECT, INSERT ON soc.case_outcomes TO outcome_writer_role;
+    GRANT SELECT ON soc.detection_fp_rate TO outcome_writer_role;
+    GRANT SELECT ON soc.value_sightings TO outcome_writer_role;
+    CREATE USER IF NOT EXISTS outcome_writer IDENTIFIED WITH sha256_password BY '${CH_OUTCOME_WRITER_PASSWORD}';
+    ALTER  USER outcome_writer IDENTIFIED WITH sha256_password BY '${CH_OUTCOME_WRITER_PASSWORD}' SETTINGS PROFILE 'service_profile';
+    GRANT outcome_writer_role TO outcome_writer;
+    SQL
+    W=$(CLICKHOUSE_PASSWORD="${CH_OUTCOME_WRITER_PASSWORD}" clickhouse-client --user outcome_writer \
+          -q "SELECT count() FROM soc.case_outcomes WHERE 0" 2>&1 | head -1 || true)
+    echo "[outcome-writer] table probe: ${W:-empty response}"
+    echo "[outcome-writer]   ^ must be 0. Anything else is a grant that did not take effect: every ledger write fails."
+    D=$(CLICKHOUSE_PASSWORD="${CH_OUTCOME_WRITER_PASSWORD}" clickhouse-client --user outcome_writer \
+          -q "SELECT count() FROM soc.events_all WHERE 0" 2>&1 | head -1 || true)
+    echo "[outcome-writer] scope probe: ${D:-empty response}"
+    echo "[outcome-writer]   ^ must be an ACCESS_DENIED error. A number means the writer can read the lake."
+    fi
+
+  47-bridge-priority.sh: |
+    #!/bin/bash
+    clickhouse-client -n <<'SQL' || echo "[bridge-reader] FATAL: soc.bridge_priority_signals NOT created — Kira's queue orders on the bands recorded at case open"
+    CREATE OR REPLACE VIEW soc.bridge_priority_signals
+      DEFINER = default SQL SECURITY DEFINER AS
+      SELECT tenant_id, 'rule' AS signal, rule_id AS subject,
+             round(fp / (tp + fp), 3) AS value, toFloat64(tp + fp) AS basis
+      FROM (
+        SELECT tenant_id, rule_id, countIf(label = 'TP') AS tp, countIf(label = 'FP') AS fp
+        FROM soc.case_outcomes FINAL
+        WHERE pillar != 'campaign' AND label_source = 'analyst'
+          AND opened_at >= now() - toIntervalDay(30)
+        GROUP BY tenant_id, rule_id
+        HAVING tp + fp > 0
+      )
+      UNION ALL
+      SELECT r.tenant_id, 'entity', concat(r.entity_type, ':', r.entity_id),
+             toFloat64(r.risk_score), toFloat64(q.p90)
+      FROM (SELECT tenant_id, entity_type, entity_id, risk_score FROM soc.entity_risk FINAL) AS r
+      INNER JOIN (SELECT tenant_id, quantileExact(0.9)(risk_score) AS p90
+                  FROM soc.entity_risk FINAL GROUP BY tenant_id) AS q ON r.tenant_id = q.tenant_id
+      WHERE r.risk_score >= q.p90 AND r.risk_score > 0;
+    SQL
+    if [ -z "${CH_BRIDGE_READER_PASSWORD:-}" ] || [ "${CH_BRIDGE_READER_PASSWORD#REPLACE_}" != "$CH_BRIDGE_READER_PASSWORD" ]; then
+      echo "[bridge-reader] FATAL: CH_BRIDGE_READER_PASSWORD is unset or the template placeholder — bridge_reader NOT created; Kira's queue orders on the bands recorded at case open"
+      clickhouse-client -q "DROP USER IF EXISTS bridge_reader" \
+        || echo "[bridge-reader] FATAL: the bridge_reader an earlier start created could NOT be dropped"
+    else
+    clickhouse-client -n <<SQL || echo "[bridge-reader] FATAL: DDL failed — bridge_reader NOT created; Kira's queue orders on the bands recorded at case open"
+    CREATE ROLE IF NOT EXISTS bridge_reader_role;
+    REVOKE ALL ON *.* FROM bridge_reader_role;
+    GRANT SELECT ON soc.bridge_priority_signals TO bridge_reader_role;
+    CREATE USER IF NOT EXISTS bridge_reader IDENTIFIED WITH sha256_password BY '${CH_BRIDGE_READER_PASSWORD}';
+    ALTER  USER bridge_reader IDENTIFIED WITH sha256_password BY '${CH_BRIDGE_READER_PASSWORD}' SETTINGS PROFILE 'service_profile';
+    GRANT bridge_reader_role TO bridge_reader;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[bridge-reader] FATAL: soc.bridge_address_holders NOT created or NOT granted — no alert address binds to a machine"
+    CREATE OR REPLACE VIEW soc.bridge_address_holders
+      DEFINER = default SQL SECURITY DEFINER AS
+      SELECT tenant_id, ip, device_key, held_from, held_to
+      FROM soc.assets
+      ARRAY JOIN ips AS ip, ip_first_seen AS held_from, ip_last_seen AS held_to;
+    GRANT SELECT ON soc.bridge_address_holders TO bridge_reader_role;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[bridge-reader] FATAL: soc.bridge_recent_newest NOT created or NOT granted — the bot cannot see the recent-events table stop taking events"
+    CREATE OR REPLACE VIEW soc.bridge_recent_newest
+      DEFINER = default SQL SECURITY DEFINER AS
+      SELECT max(ingest_ts) AS newest FROM soc.events_recent WHERE ingest_ts >= now() - INTERVAL 1 DAY;
+    GRANT SELECT ON soc.bridge_recent_newest TO bridge_reader_role;
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[bridge-reader] FATAL: soc.bridge_operational_faults NOT created or NOT granted — the bot cannot say that a log source stopped or a disk is full"
+    CREATE OR REPLACE VIEW soc.bridge_operational_faults
+      DEFINER = default SQL SECURITY DEFINER AS
+      SELECT detector, uniqExact(tenant_id, lead_key) AS faults
+      FROM soc.hunt_leads
+      WHERE source = 'operations' AND updated_at > now() - INTERVAL 3 HOUR
+      GROUP BY detector;
+    GRANT SELECT ON soc.bridge_operational_faults TO bridge_reader_role;
+    SQL
+    V=$(CLICKHOUSE_PASSWORD="${CH_BRIDGE_READER_PASSWORD}" clickhouse-client --user bridge_reader \
+          -q "SELECT signal, count() FROM soc.bridge_priority_signals GROUP BY signal ORDER BY signal" 2>&1 || true)
+    echo "[bridge-reader] view probe: ${V:-no rows yet (an empty ledger and risk table)}"
+    echo "[bridge-reader]   ^ must be rows or nothing. An error is a grant that did not take effect: the queue loses the signals."
+    A=$(CLICKHOUSE_PASSWORD="${CH_BRIDGE_READER_PASSWORD}" clickhouse-client --user bridge_reader \
+          -q "SELECT count(), uniqExact(tenant_id, ip) FROM soc.bridge_address_holders" 2>&1 || true)
+    echo "[bridge-reader] address probe: ${A:-empty response}"
+    echo "[bridge-reader]   ^ must be two numbers (machine-address pairs, addresses). An error is a grant that did not take effect: no alert address binds to a machine."
+    D=$(CLICKHOUSE_PASSWORD="${CH_BRIDGE_READER_PASSWORD}" clickhouse-client --user bridge_reader \
+          -q "SELECT count() FROM soc.case_outcomes WHERE 0" 2>&1 || true)
+    echo "[bridge-reader] scope probe: ${D:-empty response}"
+    echo "[bridge-reader]   ^ must be an ACCESS_DENIED error. A number means the bridge can read the ledger itself."
+    fi
+
+  49-backup-reader.sh: |
+    #!/bin/bash
+    if [ -z "${CH_BACKUP_READER_PASSWORD:-}" ] || [ "${CH_BACKUP_READER_PASSWORD#REPLACE_}" != "$CH_BACKUP_READER_PASSWORD" ]; then
+      echo "[backup-reader] FATAL: CH_BACKUP_READER_PASSWORD is unset or the template placeholder — backup_reader NOT created; backup-clickhouse takes no backup"
+      clickhouse-client -q "DROP USER IF EXISTS backup_reader" \
+        || echo "[backup-reader] FATAL: the backup_reader an earlier start created could NOT be dropped"
+    else
+    clickhouse-client -n <<SQL || echo "[backup-reader] FATAL: DDL failed — backup_reader NOT created; backup-clickhouse takes no backup"
+    CREATE ROLE IF NOT EXISTS backup_reader_role;
+    REVOKE ALL ON *.* FROM backup_reader_role;
+    GRANT SELECT ON soc_state.* TO backup_reader_role;
+    GRANT SELECT ON soc.case_outcomes TO backup_reader_role;
+    GRANT SELECT ON soc.tuning_proposals TO backup_reader_role;
+    GRANT SELECT ON soc.hunt_leads TO backup_reader_role;
+    GRANT SELECT ON soc.hunt_runs TO backup_reader_role;
+    GRANT SELECT ON soc.airgap_attestations TO backup_reader_role;
+    CREATE USER IF NOT EXISTS backup_reader IDENTIFIED WITH sha256_password BY '${CH_BACKUP_READER_PASSWORD}';
+    ALTER  USER backup_reader IDENTIFIED WITH sha256_password BY '${CH_BACKUP_READER_PASSWORD}' SETTINGS PROFILE 'backup_profile';
+    GRANT backup_reader_role TO backup_reader;
+    SQL
+    R=$(CLICKHOUSE_PASSWORD="${CH_BACKUP_READER_PASSWORD}" clickhouse-client --user backup_reader \
+          -q "SELECT (SELECT count() FROM soc_state.case_alert WHERE 0) + (SELECT count() FROM soc.case_outcomes WHERE 0) + (SELECT count() FROM soc.hunt_leads WHERE 0) + (SELECT count() FROM soc.hunt_runs WHERE 0) + (SELECT count() FROM soc.airgap_attestations WHERE 0)" 2>&1 | head -1 || true)
+    echo "[backup-reader] read probe: ${R:-empty response}"
+    echo "[backup-reader]   ^ must be 0. An error is a grant that did not take effect: the backup misses a table."
+    D=$(CLICKHOUSE_PASSWORD="${CH_BACKUP_READER_PASSWORD}" clickhouse-client --user backup_reader \
+          -q "SELECT count() FROM soc.events_all WHERE 0" 2>&1 | head -2 | tail -1 || true)
+    echo "[backup-reader] scope probe: ${D:-empty response}"
+    echo "[backup-reader]   ^ must be an ACCESS_DENIED error. A number means the backup's account reads the lake."
+    fi
+
+  48-tuning.sh: |
+    #!/bin/bash
+    clickhouse-client -n <<'SQL' || echo "[tuning] FATAL: soc.tuning_proposals NOT created — no tuning proposal is recorded"
+    CREATE TABLE IF NOT EXISTS soc.tuning_proposals (
+      tenant_id      String,
+      proposal_id    String,
+      step           LowCardinality(String),
+      pillar         LowCardinality(String),
+      rule_id        String,
+      hunt_name      String,
+      scope_json     String,
+      condition_json String,
+      state          LowCardinality(String),
+      state_reason   String,
+      basis_json     String,
+      dry_run_json   String,
+      tp_dropped     UInt32,
+      evidence_json  String,
+      draft_yaml     String,
+      iris_case_id   UInt64,
+      iris_task_id   UInt64,
+      decided_by     String,
+      generated_at   DateTime('UTC'),
+      presented_at   Nullable(DateTime('UTC')),
+      decided_at     Nullable(DateTime('UTC')),
+      version        UInt64
+    ) ENGINE = ReplacingMergeTree(version)
+      ORDER BY (tenant_id, proposal_id);
+    SQL
+    if [ -z "${CH_OUTCOME_WRITER_PASSWORD:-}" ] || [ "${CH_OUTCOME_WRITER_PASSWORD#REPLACE_}" != "$CH_OUTCOME_WRITER_PASSWORD" ]; then
+      echo "[tuning] FATAL: CH_OUTCOME_WRITER_PASSWORD is unset or the template placeholder — soc.tuning_proposals has no writer"
+    else
+    clickhouse-client -q "GRANT SELECT, INSERT ON soc.tuning_proposals TO outcome_writer_role" \
+      || echo "[tuning] FATAL: outcome_writer_role was NOT granted soc.tuning_proposals — every run's record is refused"
+    W=$(CLICKHOUSE_PASSWORD="${CH_OUTCOME_WRITER_PASSWORD}" clickhouse-client --user outcome_writer \
+          -q "SELECT count() FROM soc.tuning_proposals WHERE 0" 2>&1 || true)
+    echo "[tuning] table probe: ${W:-empty response}"
+    echo "[tuning]   ^ must be 0. Anything else is a grant that did not take effect: no proposal is recorded."
+    fi
+
+  44-identities-assets.sh: |
+    #!/bin/bash
+    clickhouse-client -n <<'SQL' || echo "[identity] FATAL: soc.identities NOT created — no account lookup until the next start"
+    DROP VIEW IF EXISTS soc.identities SYNC;
+    CREATE MATERIALIZED VIEW soc.identities
+      REFRESH EVERY 15 MINUTE OFFSET 5 MINUTE
+      ENGINE = MergeTree ORDER BY (tenant_id, user_key)
+      DEFINER = default SQL SECURITY DEFINER
+    AS SELECT tenant_id, user_key,
+              multiIf(has(bases, 'local'), 'local', has_uid, 'uid', has(bases, 'upn'), 'upn',
+                      has(bases, 'netbios'), 'netbios', 'name') AS user_key_basis,
+              spellings, uids, first_seen, last_seen, event_count
+    FROM (
+      SELECT tenant_id, uk AS user_key, groupUniqArray(ub) AS bases,
+             max(arrayExists(u -> NOT match(u, '^[0-9]{1,10}$'), ev_uids)) AS has_uid,
+             groupUniqArray(spelling) AS spellings,
+             groupUniqArrayArray(arrayFilter(u -> u != '', arrayMap(
+               u -> if(NOT match(u, '^[0-9]{1,10}$'), u, if(host = '', '', concat(host, '\\', u))), ev_uids))) AS uids,
+             toDateTime(min(time)) AS first_seen, toDateTime(max(time)) AS last_seen, count() AS event_count
+      FROM (
+        SELECT tenant_id, time, ifNull(user_key, '') AS uk, ifNull(user_key_basis, '') AS ub,
+               ifNull(hostname, '') AS host, ifNull(user_name, '') AS un,
+               lower(un) = lower(ifNull(actor_user, '')) AS by_actor,
+               lower(un) = lower(ifNull(target_user, '')) AS by_target,
+               multiIf(by_actor AND ifNull(actor_domain, '') != '', ifNull(actor_domain, ''),
+                       by_target, ifNull(target_domain, ''), '') AS dom,
+               if(dom = '' OR position(un, '@') > 0, un, concat(dom, '\\', un)) AS spelling,
+               arrayFilter(u -> u != '', [if(by_actor, ifNull(actor_uid, ''), ''),
+                                          if(by_target, ifNull(target_uid, ''), '')]) AS ev_uids
+        FROM soc.events_all
+        WHERE time > now() - INTERVAL 14 DAY AND ifNull(user_key, '') != ''
+      )
+      GROUP BY tenant_id, uk
+    );
+    SQL
+    clickhouse-client -n <<'SQL' || echo "[asset] FATAL: soc.assets NOT created — no machine lookup until the next start"
+    DROP VIEW IF EXISTS soc.assets SYNC;
+    CREATE MATERIALIZED VIEW soc.assets
+      REFRESH EVERY 15 MINUTE OFFSET 10 MINUTE
+      ENGINE = MergeTree ORDER BY (tenant_id, device_key)
+      DEFINER = default SQL SECURITY DEFINER
+    AS SELECT tenant_id, device_key, fqdns,
+              tupleElement(ip_first, 1) AS ips,
+              arrayMap(s -> toDateTime(s), tupleElement(ip_first, 2)) AS ip_first_seen,
+              arrayMap(s -> toDateTime(s), tupleElement(ip_last, 2)) AS ip_last_seen,
+              products, vendors, max_severity, first_seen, last_seen, event_count
+    FROM (
+      SELECT tenant_id, ifNull(hostname, '') AS device_key,
+             groupUniqArrayIf(ifNull(fqdn, ''), ifNull(fqdn, '') != '') AS fqdns,
+             minMapIf([ifNull(device_ip, '')], [toUnixTimestamp(toDateTime(time))], ifNull(device_ip, '') != '') AS ip_first,
+             maxMapIf([ifNull(device_ip, '')], [toUnixTimestamp(toDateTime(time))], ifNull(device_ip, '') != '') AS ip_last,
+             groupUniqArrayIf(ifNull(device_product, ''), ifNull(device_product, '') != '') AS products,
+             groupUniqArrayIf(ifNull(device_vendor, ''), ifNull(device_vendor, '') != '') AS vendors,
+             toUInt8(max(ifNull(severity_id, 0))) AS max_severity,
+             toDateTime(min(time)) AS first_seen, toDateTime(max(time)) AS last_seen, count() AS event_count
+      FROM soc.events_all
+      WHERE time > now() - INTERVAL 14 DAY AND ifNull(hostname, '') != ''
+      GROUP BY tenant_id, device_key
+    );
+    SQL
+    for V in identities assets; do
+      R=$(timeout 30 clickhouse-client -q "SYSTEM WAIT VIEW soc.$V" 2>&1) && echo "[identity] soc.$V: first refresh done" \
+        || echo "[identity] soc.$V: first refresh NOT done (${R:-no answer in 30s}) — re-created above, it stays empty until its next refresh"
+    done

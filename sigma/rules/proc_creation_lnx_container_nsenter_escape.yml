@@ -1,0 +1,38 @@
+title: Container Namespace Escape via Nsenter Targeting Host PID 1
+id: 8c4e2b91-5d1a-4f73-9b2e-61a8d40e3c11
+status: stable
+description: |
+  Detects nsenter invoked against PID 1 with mount, PID, network, or UTS namespace flags.
+  Inside a privileged container sharing the host PID namespace (hostPID: true), entering
+  PID 1's mount and PID namespaces is the standard breakout to a root shell on the underlying
+  Kubernetes worker node.
+author: Aletheia SOC
+date: 2026-11-23
+tags:
+  - attack.privilege_escalation
+  - attack.t1611
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_img:
+    - Image|endswith: '/nsenter'
+    - Image|endswith:
+        - '/busybox'
+        - '/toybox'
+      CommandLine|contains: 'nsenter '
+  selection_target:
+    CommandLine|re: '\s(-[A-Za-z]*t\s*|--target[=\s]\s*)1(\s|$)'
+  selection_ns:
+    CommandLine|contains:
+      - '-a'
+      - '-m'
+      - '--mount'
+      - '-p'
+      - '--pid'
+      - '-n'
+      - '-u'
+  condition: selection_img and selection_target and selection_ns
+falsepositives:
+  - Node-level debugging DaemonSets explicitly entering host namespaces during an approved maintenance window
+level: critical

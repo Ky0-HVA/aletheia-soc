@@ -1,0 +1,32 @@
+domain: remote_access
+
+checks:
+  - id: remote_access.installed
+    question: Was a remote-access tool or VPN/overlay installed here — a service, a file or a registry key named for it — and is it new?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT rule_id, process_name, user_name, coalesce(file_path, reg_key, rule_description) AS artefact,
+             count() AS hits, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND ({baseline} OR {window})
+        AND ((rule_id IN ('win_eid_7045', 'win_eid_4697')
+              AND (raw ILIKE {list:remote_tools.marker} OR raw ILIKE {list:vpn_overlay.marker}))
+          OR file_path ILIKE {list:remote_tools.marker} OR file_path ILIKE {list:vpn_overlay.marker}
+          OR reg_key ILIKE {list:remote_tools.marker} OR reg_key ILIKE {list:vpn_overlay.marker})
+      GROUP BY rule_id, process_name, user_name, artefact
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_installs, take: new, column: first_seen}
+      - {fact: artefacts, take: values, column: artefact}
+      - {fact: accounts, take: values, column: user_name}
+    supports: "A service or files for a remote tool or an overlay written in the window, by an account that does not deploy software."
+    refutes: "An install with a long history, deployed by IT's account — and declared."
+    stage: TA0011
+    mechanism: c2.remote_access_overlay
+    proof_role: effect
+    bears: {reading: malicious, fact: new_installs, weight_tier: E2, mechanism: new_remote_access_tool}

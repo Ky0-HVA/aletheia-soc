@@ -1,0 +1,92 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: iceberg-compaction
+  namespace: aletheia
+  labels: { app: iceberg-compaction }
+spec:
+  schedule: "0 19 * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata: { labels: { app: iceberg-compaction } }
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          initContainers:
+          - name: wait-jm
+            image: busybox:1.37
+            command:
+            - sh
+            - -c
+            - |
+              n=0
+              until wget -qO- http://flink-jobmanager:8081/overview >/dev/null 2>&1; do
+                n=$((n+5))
+                if [ "$n" -ge 300 ]; then
+                  echo "[compaction] GAVE UP after ${n}s — http://flink-jobmanager:8081/overview never answered."
+                  echo "[compaction] the probe, unmuted:"
+                  wget -S -T 5 -O /dev/null http://flink-jobmanager:8081/overview 2>&1 | tail -6
+                  echo "[compaction] Nothing was compacted. The janitor at 04:00 DEFERS an unpacked"
+                  echo "[compaction] day — but only up to WORM_DEFER_MAX_DAYS (30): past that it"
+                  echo "[compaction] promotes the day anyway, and WORM is one-way. So a run that"
+                  echo "[compaction] keeps failing has a deadline, and it is 30 days."
+                  exit 1
+                fi
+                sleep 5
+              done
+          containers:
+          - name: submit
+            image: flink:2.2.1-java17
+            env:
+            - { name: AWS_ACCESS_KEY_ID,     valueFrom: { secretKeyRef: { name: object-store-writer-credentials, key: access-key } } }
+            - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: object-store-writer-credentials, key: secret-key } } }
+            - { name: AWS_REGION,            value: us-east-1 }
+            - { name: CATALOG_TOKEN,         valueFrom: { secretKeyRef: { name: iceberg-catalog-token, key: token } } }
+            - { name: S3_ENDPOINT,           valueFrom: { configMapKeyRef: { name: aletheia-object-store, key: S3_ENDPOINT } } }
+            - { name: CATALOG_URI,           value: "http://iceberg-rest-catalog.aletheia.svc.cluster.local:8181" }
+            command: ["bash","-c"]
+            args:
+            - |
+              set -e
+              JAR=/jobs/aletheia-flink-jobs.jar
+              if [ ! -f "$JAR" ]; then
+                echo "[ERR] $JAR missing — run 'make deploy-flink-jobs' first"
+                exit 1
+              fi
+              # Iceberg's FlinkCatalogFactory.clusterHadoopConf() does `new Configuration()` even for a
+              # REST catalog, so the CLIENT-SIDE catalog load in CompactionJob.main() needs Hadoop on the
+              # classpath or `flink run` dies with NoClassDefFoundError: org/apache/hadoop/conf/Configuration
+              # (exit 1). The uber-jar bundles hadoop-client-api → put it on HADOOP_CLASSPATH, exactly as the
+              # OCSFIcebergSink submit does. Safe UNSCOPED here: this pod submits ONLY
+              # CompactionJob (Iceberg-only, no Kafka source → none of the classloader clash).
+              export HADOOP_CLASSPATH="$JAR"
+              echo "[compaction] Submitting CompactionJob (HOT table only)..."
+              # -p 1 explicitly: this job declares no parallelism in its source, so without it the
+              # ask is whatever parallelism.default happens to be. A deploy gate holds that the standing jobs
+              # leave room for it.
+              flink run -m flink-jobmanager:8081 -p 1 \
+                -c io.aletheia.soc.CompactionJob "$JAR" \
+                --catalog-uri    "$CATALOG_URI" \
+                --warehouse      s3://soc-staging/warehouse \
+                --table          soc.events \
+                --target-file-size-bytes 134217728 \
+                --max-age-days   400 \
+                --min-input-files 5 \
+                --s3-endpoint    "$S3_ENDPOINT"
+              # SUBMITTED, not done: the job is detached and the JobManager tracks it from here, so
+              # this pod cannot know the outcome. It used to print DONE and exit 0 either way.
+              echo "[compaction] submitted — JobManager owns it now; outcome is in the Flink UI."
+            volumeMounts:
+            - { name: jobs, mountPath: /jobs }
+            resources:
+              requests: { memory: 256Mi, cpu: 200m }
+              limits:   { memory: 1Gi,   cpu: 1000m }
+          volumes:
+          - { name: jobs, persistentVolumeClaim: { claimName: flink-jobs-pvc } }

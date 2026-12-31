@@ -1,0 +1,151 @@
+category: generic
+description: Entity-agnostic questions (what fired, is it new for the entity, does anything corroborate it). Asked beside the entity's playbook when an entity kind chose it. For an undeclared alert these are the only steps at planning; code also runs the checks for a host, a personal account or a source address it names, and none for a role account, a resolver or a placeholder.
+investigation_phases:
+  - id: 1
+    name: "Entity Graph"
+    todo: "Map the edges of the entity the alert names — host, account, or address — plus all linked campaign members if this is a Campaign Umbrella"
+    checks: []
+    evidence: "Primary entity identifier, entity_context 1-hop neighbors, and any campaign_member_alerts or absorbed alerts in the 24h window."
+    if_found: "Trace each edge with its direction and event time. Verify each member separately. Treat an adjacent host as a search target until a cited action on that host establishes its role."
+    if_empty: "If entity resolution failed (`BLIND`), reconstruct pivot from raw log lines before scoping."
+  - id: 2
+    name: "What fired"
+    todo: "Inspect the exact rule and log line behind the alert: for `THREAT_SCORE_CROSSED` list every contributor weight in Flink's `contributors` map, for `UEBA_ANOMALY` read Flink's `ueba_deviation`, its `reasons` and `current_rate` against `baseline_rate`, and for Campaign Umbrellas list all member signals"
+    checks: []
+    evidence: "Alert `rule_id`/`alert_type`, raw vendor/EDR/SIEM line, `THREAT_SCORE_CROSSED` `contributors` weights, `UEBA_ANOMALY` detector feature attribution, or earliest campaign member timestamp."
+    if_found: "Pin every driving signal. The checks code runs on this case are listed with it; when the signal belongs to a category they do not cover, name it for the analyst: no branch opens it from here."
+    if_empty: "If the detector record is incomplete, recover the contributing IDs or aggregate interval from the source. Mark UNKNOWN when unresolved. Keep surrounding activity separate. Verify cited rows against their original task and digest."
+  - id: 3
+    name: "Entity history"
+    todo: "Check this entity's own 30-day history: has this rule, signal, or composite behaviour ever fired cleanly on it before"
+    checks: []
+    evidence: "30-day historical hit rate on this rule/entity, baseline role (`host_role` / service owner), and prior false-positive precedents."
+    if_found: "If the entity historically generates the same benign maintenance/scanner burst for this rule, record that history as support for the benign reading only: it never refutes the malicious reading, so keep the case open until Corroboration and After the alert answer non-BLIND."
+    if_empty: "If this signal is first-seen in 30 days on a crown-jewel or production entity, treat novelty as positive suspicion."
+  - id: 4
+    name: "Corroboration"
+    todo: "Query all other detections on the same entity (or connected campaign entities) within 24h — one signal may be noise, two independent ones agree"
+    checks: []
+    evidence: "24h sibling alerts across EDR, IdP, firewall, DNS, cloud, and email sharing the host, user, or source/destination IP."
+    if_found: "Compare event IDs, actors and timeline. Link cases only on evidence of one incident. A common IP alone cannot establish a shared session."
+    if_empty: "If 0 corroborating signals exist AND sensor coverage is verified healthy (non-BLIND), keep scope limited to the single signal."
+  - id: 5
+    name: "After the alert"
+    todo: "Trace what the entity did and reached in the 2h after the alert: sign-ins, processes, API calls, or outbound connections by entity kind"
+    checks: []
+    evidence: "Post-alert process/auth/network/API trace and any missing ATT&CK stages across campaign members."
+    if_found: "State the ATT&CK stage it shows in the malicious reading, which is what opens that stage's attack playbook, and scope downstream targets."
+    if_empty: "Record what was covered. Look back for preparation before the alert and state any blind interval."
+  - id: 6
+    name: "Synthesis"
+    todo: "Decide verdict + MITRE map + IOCs + timeline; record which specific category playbook (or campaign umbrella) owns follow-up and flag any BLIND log source"
+    checks: []
+    evidence: "Combined timeline across contributing signals, entity baseline, 24h corroboration, and post-alert behavior."
+    if_found: "Execute coordinated containment across all confirmed campaign/entity pivots and assign category-specific eradication tasks."
+    if_empty: "Hold for review unless every malicious reading is independently refuted AND no attack-related line remains AND (complete required logs do not confirm the triggering event OR the customer confirms this activity with no impact)."
+response_tasks:
+  - id: preserve-generic-evidence
+    action: "export the raw composite signal/campaign member alerts, entity timeline, and related 24h logs before remediation"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only evidence preservation"
+    auto_execute: false
+  - id: contain-confirmed-entities
+    action: "the entities the investigation confirmed malicious"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: network
+    service_impact: "unknown until the entities are named: a generic case has no category-specific containment"
+    precautions:
+      - "Name each entity and the exact action before approving"
+    auto_execute: false
+  - id: notify-generic-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify entity/service owners and coordinate campaign-wide containment before resetting individual credentials or hosts"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "coordination notice only; prevents tipping off multi-host intruders"
+    precautions:
+      - "For CAMPAIGN umbrellas, verify every member's patient zero and shared C2/account before starting teardown"
+    auto_execute: false
+  - id: eradicate-remove-found
+    action: "remove what the investigation found planted"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: network
+    service_impact: "unknown until the artefacts are named"
+    precautions:
+      - "Collect each artefact as evidence before removing it"
+    auto_execute: false
+  - id: verify-generic-clean-state
+    action: "verify 0 follow-on anomalies or campaign stage recurrences across all scoped entities over a 24h-48h watch window"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only post-remediation verification"
+    auto_execute: false
+  - id: recover-return-to-service
+    action: "return the affected entities to service"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: service
+    service_impact: "the entities' service resumes"
+    precautions:
+      - "Return them only once eradication is verified"
+    auto_execute: false
+  - id: lessons-record-generic
+    action: "record root cause, proper category playbook routing, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: false
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; this is the incident record"
+    auto_execute: false
+checklist:
+  - "Record the detector, observer, rule, trigger events, why the case opened and the initial entities and time range. Mark missing answers UNKNOWN."
+  - "Test operations, attack, mixed activity and reporting errors against distinct log events. Revisit the hypotheses when evidence contradicts them."
+  - "Verify whether this case is a Campaign Umbrella (ordering ALL member detections chronologically to locate patient zero) or a single composite/generic signal"
+  - "Identify every contributor behind `THREAT_SCORE_CROSSED` (`contributors` map), every anomalous feature in `UEBA_ANOMALY` (`reasons`), or custom rule logic plus the primary entity owner (`host_role` / service owner)"
+  - "Compare against the entity's own 30-day history to separate first-seen anomalies from chronic benign maintenance noise (history supports a benign reading; it never rules out an attack)"
+  - "Check for corroborating alerts across ALL telemetry planes within 24h and verify the causal connection before merging into the earliest open case (`merge:#<id>`)"
+  - "Trace 2h post-alert activity by entity kind (`process` for host, `auth` for user, `flow` for IP) and explicitly flag any missing log source as BLIND"
+decision_logic: |
+  IF multiple independent signals or campaign stages agree across the entity graph OR post-alert trace confirms unauthorized execution/access:
+    VERDICT = CONFIRMED_MULTI_SIGNAL_INCIDENT · pivot into category/attack playbooks and coordinate simultaneous containment
+  ELSE IF all malicious readings are independently refuted AND no attack-related line remains AND (complete required logs do not confirm the triggering event OR the customer confirms this activity with no impact):
+    VERDICT = BENIGN_BASELINE_CONFIRMED · document owner confirmation and approved precedent
+  ELSE:
+    VERDICT = HOLD_FOR_REVIEW · verify missing category telemetry or request `@kira replan` once sibling alerts settle
+expected_outcomes:
+  benign:
+    - "Authorized vulnerability scanner, IT asset inventory, or scheduled patching raising a composite anomaly score with 0 execution/credential corroboration"
+    - "Routine developer or CI workflow matching 30-day baseline and documented owner approval"
+  malicious:
+    - "Coordinated multi-stage campaign starting on one host/account and fanning into credential theft, lateral movement, or outbound C2"
+    - "First-seen anomalous signal paired with post-alert persistence or suspicious outbound connections"
+  ambiguous_needs_context:
+    - "High composite UEBA/threat score from unfamiliar timing/activity where entity owner has not yet confirmed maintenance or travel"
+common_mistakes:
+  - "Treating a Campaign Umbrella like an isolated single-alert triage and forgetting to order member alerts back to patient zero"
+  - "Closing a composite alert as FP without checking whether one contributor came from a missing/blind telemetry plane"
+  - "Triggering host containment on one generic member while sibling campaign footholds remain untouched"
+escalate_if:
+  - "Campaign spans >= 2 hosts, privileged accounts, or separate ATT&CK tactics within 24h"
+  - "Entity involves crown-jewel infrastructure (DC, IdP, backup, hypervisor, payment/data tier)"
+  - "Post-alert behavior exhibits unauthorized privilege gain, persistence, or external C2"
+time_budget:
+  total_minutes: 30
+  per_check: {}
+tora_hints:
+  - "Is this entity historically noisy for this rule, or is this the first time it fired?"
+  - "Which signals contributed to the score, and did any of them fire on this entity before?"
+  - "Is the flagged behaviour new for this entity, or does its 30-day history already show it?"
+  - "Did any OTHER rule fire on the same entity around this alert — one signal is noise, two agree?"
+scope:
+  pivot: ""

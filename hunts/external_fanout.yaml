@@ -1,0 +1,34 @@
+name: external_fanout
+title: "Host fanning out to many external destinations"
+hypothesis: |
+  One internal host contacting an unusually large number of DISTINCT external
+  IPs in a short window suggests scanning, mass-exfil spread, or worm-style
+  propagation. Excludes RFC1918 destinations.
+mitre_tactics:    ["TA0010", "TA0011"]
+mitre_techniques: ["T1041"]
+playbook:         network
+schedule:         "0 */4 * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    src_ip,
+    uniqExact(dst_ip) AS distinct_dsts,
+    count()           AS connections,
+    {{ provenance }},
+    min(time)         AS first_seen,
+    max(time)         AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND class_uid = 4001
+    AND isIPv4String(dst_ip)
+    AND NOT ( isIPAddressInRange(dst_ip, '10.0.0.0/8')
+           OR isIPAddressInRange(dst_ip, '172.16.0.0/12')
+           OR isIPAddressInRange(dst_ip, '192.168.0.0/16') )
+  GROUP BY src_ip
+  HAVING distinct_dsts >= 50
+severity_expr: "4 if distinct_dsts < 200 else 5"
+iris:
+  case_title: "External fanout — {{ src_ip }} → {{ distinct_dsts }} dsts ({{ tenant_id }})"
+  classification: "Exfiltration"

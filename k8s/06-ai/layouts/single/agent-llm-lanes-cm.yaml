@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: agent-llm-lanes, namespace: aletheia, labels: { aletheia.io/ai-layout: single } }
+data:
+  LOCAL_OLLAMA_URL:         "http://ollama-heavy.aletheia.svc.cluster.local:11434"
+  EMBED_URL:                "http://ollama-heavy.aletheia.svc.cluster.local:11434"
+  LOCAL_VRAM_BUDGET_MB:     "30000"
+  LOCAL_MODEL_VRAM_COST_MB: "7000"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: agent-llm-heavy, namespace: aletheia, labels: { aletheia.io/ai-layout: single } }
+data:
+  vram-budget-mb:  "30000"
+  kira-lane-slots: "2"

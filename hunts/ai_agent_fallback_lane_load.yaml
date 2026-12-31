@@ -1,0 +1,46 @@
+name: ai_agent_fallback_lane_load
+title: "Reasoning is running on the fallback LLM lane, not the agent's own GPU"
+hypothesis: |
+  An agent's LLM calls are going to the fallback endpoint instead of its primary lane. The
+  router is designed to fail over silently, so nothing breaks and nothing complains — the
+  platform just quietly gets slower and shallower reasoning while every dashboard stays
+  green. Sustained fallback traffic means the primary lane is unhealthy (breaker open,
+  model evicted, GPU busy or gone) and should be treated as a platform fault, not a
+  preference.
+
+  It is also a security signal in its own right: the fallback lane leaves the node over
+  Tailscale, so a shift there changes where prompt content travels. A run of fallback
+  calls that nobody chose is worth knowing about.
+
+  The lane is recorded by the breaker that selected the endpoint, not inferred from the
+  URL — each agent points its primary at a different Ollama service, so a URL match reads
+  a healthy primary as a fallback and hides the real case.
+mitre_tactics:    ["TA0005"]
+mitre_techniques: ["T1562"]
+playbook:         ai_agent
+schedule:         "37 */4 * * *"
+tenants:          ["sys"]
+lookback_days:    1
+sql: |
+  SELECT
+    user_name                                                            AS agent,
+    count()                                                              AS total_calls,
+    countIf(JSONExtractString(raw, 'lane') = 'fallback')                 AS fallback_calls,
+    round(100.0 * countIf(JSONExtractString(raw, 'lane') = 'fallback')
+          / nullIf(count(), 0), 1)                                       AS fallback_pct,
+    round(avg(JSONExtractInt(raw, 'latency_ms')))                        AS avg_latency_ms,
+    {{ provenance }},
+    min(time)                                                            AS first_seen,
+    max(time)                                                            AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id = 'audit-llm-llm_call'
+    AND user_name != ''
+  GROUP BY agent
+  HAVING total_calls >= 20
+     AND fallback_pct >= 50
+severity_expr: "4 if fallback_pct >= 90 else 3"
+iris:
+  case_title: "AI agent {{ agent }} — {{ fallback_pct }}% of {{ total_calls }} LLM calls on the fallback lane (sys)"
+  classification: "Platform self-monitoring — degraded reasoning lane"

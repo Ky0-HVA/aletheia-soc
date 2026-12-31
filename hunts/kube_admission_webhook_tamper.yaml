@@ -1,0 +1,89 @@
+name: kube_admission_webhook_tamper
+title: "K8s Mutating/ValidatingWebhookConfiguration altered outside system controllers"
+hypothesis: |
+  Modifying cluster admission webhooks lets an adversary intercept, mutate, or
+  bypass security checks for every admitted workload in the cluster, or mirror
+  admission payloads and injected secrets. Non-system identities changing
+  admissionregistration webhooks are critical control-plane tampering.
+mitre_tactics:    ["TA0003", "TA0005"]
+mitre_techniques: ["T1556", "T1562"]
+playbook:         cloud
+schedule:         "10 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  SELECT
+    user_name,
+    user_key,
+    user_key_basis,
+    src_ip,
+    rule_id,
+    JSONExtractString(raw, 'objectRef', 'name')          AS webhook_name,
+    JSONExtractString(raw, 'objectRef', 'resource')      AS resource,
+    coalesce(JSONExtractString(raw, 'sim_run_id'), '')   AS sim_run_id,
+    coalesce(JSONExtractString(raw, 'sim_scenario'), '') AS sim_scenario,
+    time,
+    time AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND rule_id IN (
+      'create:mutatingwebhookconfigurations',
+      'update:mutatingwebhookconfigurations',
+      'patch:mutatingwebhookconfigurations',
+      'delete:mutatingwebhookconfigurations',
+      'create:validatingwebhookconfigurations',
+      'update:validatingwebhookconfigurations',
+      'patch:validatingwebhookconfigurations',
+      'delete:validatingwebhookconfigurations'
+    )
+    AND outcome = 'success'
+    AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+    AND NOT (user_name IN ('system:kube-controller-manager', 'system:apiserver'))
+severity_expr: "5"
+fixtures:
+  positive:
+    why: "CI runner registers an admission ValidatingWebhookConfiguration cluster-wide"
+    event:
+      rule_id: "create:validatingwebhookconfigurations"
+      outcome: "success"
+      user_name: "system:serviceaccount:default:gitlab-runner"
+      hostname: "k3s-cp"
+      raw:
+        objectRef:
+          name: "purple-cicd-webhook"
+          resource: "validatingwebhookconfigurations"
+  negative:
+    - why: "read-only listing of validating webhooks does not alter admission flow"
+      event:
+        rule_id: "get:validatingwebhookconfigurations"
+        outcome: "success"
+        user_name: "system:admin"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            name: "purple-cicd-webhook"
+            resource: "validatingwebhookconfigurations"
+    - why: "kube-system cert controller CA injection patch is standard lifecycle"
+      event:
+        rule_id: "patch:validatingwebhookconfigurations"
+        outcome: "success"
+        user_name: "system:serviceaccount:kube-system:cert-manager-cainjector"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            name: "kyverno-resource-validating-webhook-cfg"
+            resource: "validatingwebhookconfigurations"
+    - why: "denied webhook change did not apply"
+      event:
+        rule_id: "create:validatingwebhookconfigurations"
+        outcome: "failure"
+        user_name: "system:serviceaccount:default:gitlab-runner"
+        hostname: "k3s-cp"
+        raw:
+          objectRef:
+            name: "purple-cicd-webhook"
+            resource: "validatingwebhookconfigurations"
+iris:
+  case_title: "K8s admission webhook tampered — {{ webhook_name }} by {{ user_name }} ({{ tenant_id }})"
+  classification: "Persistence"

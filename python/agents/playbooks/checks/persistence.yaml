@@ -1,0 +1,98 @@
+domain: persistence
+
+checks:
+  - id: persistence.local_accounts
+    question: Was an account created on this host, added to a local group, or given a key or a sudo rule?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT rule_id, actor_user, target_user, any(coalesce(cmd_line, file_path, rule_description)) AS what,
+             count() AS changes, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND (rule_id IN ('win_eid_4720', 'win_eid_4722', 'win_eid_4732', 'win_eid_4738')
+          OR (class_uid = 1007 AND (cmd_line ILIKE '%net user%/add%' OR cmd_line ILIKE '%net localgroup%/add%'
+            OR cmd_line ILIKE '%useradd%' OR cmd_line ILIKE '%adduser%' OR cmd_line ILIKE '%usermod%'
+            OR cmd_line ILIKE '%new-localuser%' OR cmd_line ILIKE '%add-localgroupmember%'))
+          OR file_path ILIKE '%authorized_keys%' OR file_path ILIKE '/etc/sudoers%'
+          OR file_path ILIKE '/etc/passwd' OR file_path ILIKE '/etc/shadow')
+      GROUP BY rule_id, actor_user, target_user
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: changes, take: sum, column: changes}
+      - {fact: accounts, take: values, column: target_user}
+    supports: "A local account or key planted in the window — it survives the removal of every tool and a password reset of the domain account."
+    refutes: "The configuration-management account doing its routine work."
+    stage: TA0003
+    mechanism: persistence.account_lifecycle
+    proof_role: precondition
+    bears: {reading: malicious, fact: changes, weight_tier: E1, mechanism: local_account_persistence}
+
+  - id: persistence.service_lifecycle_and_cicd_trigger
+    question: Were any services stopped or restarted, hung processes killed, or CI/CD runner services cycled on this host in the window?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    sql: |
+      SELECT event_id, hostname, outcome, cmd_line, process_hash,
+             rule_id, coalesce(actor_user, user_name) AS actor, process_name,
+             any(coalesce(cmd_line, rule_description)) AS action_taken,
+             count() AS events, min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND {window}
+        AND (rule_id IN ('win_eid_7036', 'win_eid_7040')
+          OR (class_uid = 1007 AND (process_name IN ('systemctl', 'service', 'kill', 'pkill', 'killall', 'taskkill.exe', 'sc.exe')
+            OR process_name IN {list:cicd_runners.process}
+            OR raw ILIKE '%systemctl%restart%' OR raw ILIKE '%systemctl%stop%'
+            OR raw ILIKE '%stop-service%' OR raw ILIKE '%restart-service%'
+            OR raw ILIKE '%taskkill%' OR raw ILIKE {list:cicd_runners.marker})))
+      GROUP BY event_id, hostname, outcome, cmd_line, process_hash, rule_id, actor, process_name
+      ORDER BY first_seen
+      LIMIT 100
+    reads:
+      - {fact: lifecycle_events, take: sum, column: events}
+      - {fact: actors, take: values, column: actor}
+    supports: "A service restart, process kill or CI/CD runner reload in the window — a dual-use operational trigger that can activate a planted unit, wrapper, webhook or poisoned runner job."
+    refutes: "An isolated maintenance restart whose post-restart child tree matches the host's prior baseline and opens no new external channel."
+    stage: TA0003
+    mechanism: persistence.service_lifecycle
+    proof_role: precondition
+    bears: {reading: malicious, fact: lifecycle_events, weight_tier: E1, mechanism: service_lifecycle_trigger}
+
+  - id: persistence.cicd_runner_post_restart_activity
+    question: Did a CI/CD runner or restarted service spawn shells, script interpreters or payload fetchers on this host for the first time in the incident window?
+    applies_to: [host]
+    role: any
+    needs: [on_host]
+    baseline: true
+    sql: |
+      SELECT parent_process_name, process_name, user_name,
+             any(coalesce(cmd_line, rule_description)) AS command, count() AS launches,
+             min(time) AS first_seen, max(time) AS last_seen
+      FROM {events}
+      WHERE hostname = {entity}
+        AND class_uid = 1007
+        AND ({baseline} OR {window})
+        AND (parent_process_name IN {list:cicd_runners.process}
+          OR process_name IN {list:cicd_runners.process}
+          OR raw ILIKE {list:cicd_runners.marker})
+      GROUP BY parent_process_name, process_name, user_name
+      ORDER BY first_seen DESC
+      LIMIT 100
+    reads:
+      - {fact: new_children, take: new, column: first_seen}
+      - {fact: seen_before, take: seen_before, column: first_seen}
+      - {fact: new_shells, take: new, column: first_seen, where: {process_name: [cmd.exe, powershell.exe, pwsh.exe, sh, bash, dash, python, python3, curl, curl.exe, wget]}}
+    supports: "A CI/CD runner or restarted service spawned a shell, script interpreter or downloader with no baseline history on this host — the shape of a poisoned pipeline or service hijack activated on restart."
+    refutes: "The runner's parent-child pairs match prior builds in the host's baseline."
+    stage: TA0004
+    mechanism: privesc.cicd_post_restart
+    proof_role: effect
+    bears:
+      - {reading: malicious, fact: new_shells, weight_tier: E3, mechanism: post_restart_shell}
+      - {reading: malicious, fact: new_children, weight_tier: E2, mechanism: post_restart_child}
+      - {reading: benign, fact: seen_before, weight_tier: B1}

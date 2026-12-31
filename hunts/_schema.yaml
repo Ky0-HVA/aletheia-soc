@@ -1,0 +1,51 @@
+name:           short-slug-id
+title:          "Human-readable title"
+hypothesis: |
+  Multi-line description of the threat hypothesis. Used in
+  the IRIS case body and dashboard tooltip.
+mitre_tactics:  ["TA0001", "TA0008"]
+mitre_techniques: ["T1078.004"]
+playbook:       identity
+
+schedule:       "0 6 * * *"
+
+tenants:        ["all"]
+lookback_days:  100
+
+sql: |
+  SELECT
+      argMax(user_name, time) AS actor,
+      user_key,
+      min(user_key_basis) AS user_key_basis,
+      count() AS event_count,
+      min(time) AS first_seen,
+      max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+  GROUP BY user_key, ifNull(user_key, user_name)
+  HAVING event_count > 10
+
+severity_expr:  "4 if event_count > 30 else 3"
+
+fixtures:
+  positive:
+    why: "what makes this the attack shape"
+    event:
+      rule_id: win_eid_4732
+      user_name: helpdesk.op
+      raw:
+        TargetSid: S-1-5-21-…-512
+  negative:
+    - why: "the benign neighbour, and which discrimination keeps it out"
+      event:
+        rule_id: win_eid_4732
+        user_name: helpdesk.op
+        raw:
+          TargetSid: S-1-5-21-…-513
+
+iris:
+  case_title:        "{{ name }} — {{ actor }} on {{ tenant_id }}"
+  classification:    "Suspicious activity"
+  severity_id:       "{{ severity_id }}"
+  body_template:     "_default-body.md.j2"

@@ -1,0 +1,204 @@
+category: ai_agent
+description: >-
+  One of the platform's own AI agents (TORA, VERA, Kira) worked outside an investigation's shape: a run
+  of data-access calls on one case, its reasoning moved to the fallback lane, injected text caught in
+  what it read, its verdict mix departed from its own history, or the agents' lake account read in
+  bulk. Tenant `sys`: the agent's reasoning ledger and the lake's query audit answer it, never the
+  customer estate, and the customer cases it touched are what the answer is for.
+investigation_phases:
+  - id: 1
+    name: "What fired"
+    todo: "Pin the hunt or rule behind the alert and the agent, case and window it names: the ledger steps it counted."
+    checks: ["ai_agent.ledger_steps"]
+    evidence: "Alert metadata (tenant_id sys, rule_id, time), target agent name, case_id(s), and corroborating sys alerts in 24h."
+    if_found: "Scope the flagged agent run, window, and every customer case touched in that window."
+    if_empty: "If no ledger rows return, confirm agent ledger collection health (`BLIND`) before treating as benign."
+  - id: 2
+    name: "The agent's steps"
+    todo: "Read its ledger in the window by step kind and outcome: a few queries per case is a triage; one kind repeated with failures between is a loop."
+    checks: ["ai_agent.ledger_steps"]
+    evidence: "Ledger step_kind, retry/failure errors, query cadence per case_id, and total tool call count."
+    if_found: "Add stuck cases or failing query patterns to scope; mark platform loop if transport/syntax errors recur."
+    if_empty: "A step cadence that matches the agent's baseline supports a healthy run only: rule out runaway execution when `ai_agent.ledger_steps` answered non-BLIND with 0 retries and 0 loops in the window."
+  - id: 3
+    name: "Injected text"
+    todo: "Review guardrail findings on what it read and the case they came from; check which entities its steps after them asked about, inside or outside that case."
+    checks: ["ai_agent.guardrail_hits"]
+    evidence: "Guardrail hits in agent ledger, untrusted alert/raw payloads read before the anomaly, and post-hit entity pivots."
+    if_found: "Add the steered customer case, injection-bearing record, and any out-of-scope entities or control-plane calls (`cloud` branch) to urgent containment scope."
+    if_empty: "If guardrail scans ran with 0 hits and zero out-of-case pivots, scope stays on platform reliability rather than prompt injection; if guardrail scan failed/unmeasured, keep UNMEASURED."
+  - id: 4
+    name: "Reasoning lane"
+    todo: "Check its LLM calls by outcome, lane and model: a breaker on the primary, an evicted model or a GPU off the bus moves calls to the fallback, which leaves the node."
+    checks: ["ai_agent.reasoning_lane"]
+    evidence: "LLM lane tag (`local`, `heavy`, `fallback`), model digest, HTTP status, OOM/timeout errors, and fallback egress count."
+    if_found: "Scope GPU/lane outage or unintended external fallback data exposure; pause untrusted closures until primary lane recovers."
+    if_empty: "If primary local/heavy lanes answered cleanly with 0 fallback trips, exclude lane failure as root cause."
+  - id: 5
+    name: "Verdicts + lake reads"
+    todo: "Inspect the verdicts it gave in the window and on which cases; check the statements the lake account ran, how many distinct, refused, and from which address."
+    checks: ["ai_agent.verdicts_given", "ai_agent.lake_statements"]
+    evidence: "ClickHouse query_log for the agent reader account, client IP, refused queries, and the `soc.case_outcomes` rows written in the window."
+    if_found: "Flag every affected customer case whose verdict flipped or came from unauthorized caller IPs for analyst re-review (`@kira replan`)."
+    if_empty: "If `ai_agent.lake_statements` shows only authorized cluster pod IPs and `ai_agent.verdicts_given` shows no verdict flip in the window (both non-BLIND), no customer verdict rollback is needed; verdict ratios that match the baseline support this but never decide it alone."
+  - id: 6
+    name: "Synthesis"
+    todo: "Determine platform fault (lane, loop) vs steered agent vs benign case complexity; list customer cases whose verdict must be read again and name whether any check was BLIND."
+    checks: ["ai_agent.ledger_steps", "ai_agent.guardrail_hits", "ai_agent.verdicts_given"]
+    evidence: "Correlated timeline across agent ledger, guardrail logs, LLM router metrics, and customer cases modified."
+    if_found: "Open response tasks to re-open held customer cases, restore lane/guardrail, and document the platform or customer-record origin."
+    if_empty: "Close as benign operational burst only when all 5 ledger/lane/lake checks ran non-BLIND and customer verdicts verify clean."
+response_tasks:
+  - id: preserve-ai_agent-ledger-evidence
+    action: "export the agent's ledger rows, router audit records and triggering untrusted record before restarting pods or clearing queues"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only preservation of sys-tenant ledger and case state"
+    auto_execute: false
+  - id: contain-hold-agent-verdicts
+    action: "hold the agent's verdicts from the window for an analyst: re-open each case it closed"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: service
+    service_impact: "the agent tier's closures from the window wait for an analyst"
+    precautions:
+      - "List the cases from the verdicts the agent gave before re-opening them"
+    auto_execute: false
+  - id: contain-suspend-steered-agent
+    action: "when its steps were steered, stop the agent and revoke its lake account and IRIS key until the guardrail holds"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: service
+    service_impact: "the agent's tier stops triaging; its cases queue for an analyst"
+    precautions:
+      - "Name the steps the injected text steered before suspending: a lane fault needs the lane, not this"
+    auto_execute: false
+  - id: contain-restore-reasoning-lane
+    action: "restore the agent's primary reasoning lane (breaker, model, GPU) before its next verdict is trusted"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: true
+    blast_radius: service
+    service_impact: "the agent pauses while its lane restarts; queued cases wait"
+    precautions:
+      - "Read the lane's own logs first: a GPU that fell off the bus needs the host, not a restart"
+    auto_execute: false
+  - id: notify-ai_agent-owners
+    action: "as soon as containment is in place (before eradication and recovery), notify platform engineering on lane/loop faults"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "communication only; no runtime config changes"
+    precautions:
+      - "Name the agent run window, lane and affected cases"
+    auto_execute: false
+  - id: notify-ai_agent-tenant-owners
+    action: "notify the tenant owners when a customer payload carried prompt-injection attempts, as soon as containment is in place"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: false
+    blast_radius: none
+    service_impact: "customer notice that leaves the organisation; no runtime config changes"
+    precautions:
+      - "Share sanitized indicators only; do not echo customer PII across tenant channels"
+    auto_execute: false
+  - id: eradicate-quarantine-injection
+    action: "quarantine the record that carried the injected text and add its form to the guardrail"
+    requires_approval: true
+    approver_role: [soc_analyst_l3]
+    reversible: false
+    blast_radius: data
+    service_impact: "the record leaves what the agents read; the customer case keeps it as evidence"
+    precautions:
+      - "Keep the record whole as evidence before quarantining it"
+      - "Treat whoever could write that record as an attacker who knows the SOC reads with a model"
+    auto_execute: false
+  - id: verify-ai_agent-clean-run
+    action: "verify 0 guardrail bypasses, 0 fallback trips, and baseline ledger step counts over a 24h watch window before trusting autonomous triage"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "read-only validation of sys-tenant metrics"
+    auto_execute: false
+  - id: recover-requeue-held-cases
+    action: "re-queue the held cases for the agent tier once its lane and guardrail are sound, and compare the new verdicts with the held ones"
+    requires_approval: true
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: service
+    service_impact: "the agent tier works the held cases again"
+    precautions:
+      - "Re-queue only after the lane or guardrail fix is in"
+    auto_execute: false
+  - id: lessons-baseline-agent
+    action: "record root cause, agent baseline, and close DFIR-IRIS with HITL verdict (TP_CONFIRMED/TP_LATER/FP_DISMISSED/NEEDS_HUNT/BENIGN_ENV) + kb:approve or kb:reject"
+    requires_approval: false
+    approver_role: [soc_analyst_l2]
+    reversible: true
+    blast_radius: none
+    service_impact: "nothing changes on a system; this is the incident record"
+    auto_execute: false
+checklist:
+  - "Separate platform fault (GPU off bus, breaker open, loop errors) from prompt-injection steering: errors between calls indicate a fault; guardrail hits + out-of-scope queries indicate steering"
+  - "Check `ai_agent.verdicts_given` and re-audit every customer case whose verdict shifted or closed during the anomaly window"
+  - "Inspect which entities were queried immediately AFTER any neutralized injection hit — neutralized text can still influence downstream context if unsanitized fields leaked"
+  - "Confirm via `ai_agent.reasoning_lane` whether prompts left the cluster to a fallback/backup lane so customer-data exposure scope is known"
+  - "Verify `ai_agent.lake_statements` source IPs match known agent pods and rule out leaked lake reader credentials"
+decision_logic: |
+  IF ai_agent.guardrail_hits shows prompt injection AND post-hit queries targeted out-of-case entities or unauthorized callers queried the lake:
+    VERDICT = CONFIRMED_STEERING_OR_CREDENTIAL_ABUSE · suspend agent credentials, hold verdicts, quarantine injected record
+  ELSE IF repeated retries/timeouts or fallback lane routing distorted case verdicts:
+    VERDICT = PLATFORM_LANE_FAULT · hold affected case verdicts, fix primary lane/breaker, then requeue
+  ELSE IF high query volume came from a valid multi-member campaign investigation with 0 guardrail hits and normal lane routing:
+    VERDICT = BENIGN_LARGE_CAMPAIGN
+  ELSE:
+    VERDICT = HOLD_FOR_REVIEW · audit customer cases touched in the window and verify unmeasured ledger/query logs
+expected_outcomes:
+  benign:
+    - "Legitimate complex multi-member campaign generating higher ledger volume with primary lane healthy and 0 injection hits"
+    - "Planned lab benchmark or controlled prompt-injection test on an isolated test tenant"
+  malicious:
+    - "Adversarial log payload triggers guardrail finding and subsequent ledger steps query unrelated tenants or admin endpoints"
+    - "Unauthorized external IP uses agent ClickHouse credentials in `ai_agent.lake_statements`"
+  ambiguous_needs_context:
+    - "Spike in `reasoning_lane` fallback usage without host `nvidia-smi` errors — check router slot saturation vs intentional failover"
+common_mistakes:
+  - "Assuming a neutralised guardrail hit had zero effect without checking the entities queried in the next 3 ledger steps"
+  - "Restarting Kira/VERA pods on a GPU fall-off without preserving ledger rows or checking host GPU health first"
+  - "Tuning thresholds on tenant `sys` generically instead of fixing the broken self-monitoring case scope"
+escalate_if:
+  - "Customer verdicts were auto-closed while the agent was steered or running degraded on fallback"
+  - "Lake reader credentials ran queries from outside the agent pod subnet"
+  - "Customer data left the node to an unexpected fallback LLM endpoint without tenant authorization"
+time_budget:
+  total_minutes: 30
+  per_check:
+    ai_agent.ledger_steps: 5
+    ai_agent.guardrail_hits: 5
+    ai_agent.reasoning_lane: 5
+    ai_agent.verdicts_given: 5
+    ai_agent.lake_statements: 5
+tora_hints:
+  - "Which step kinds did this agent run in the window, how many failed, and do the failures repeat?"
+  - "Did the guardrail catch injected text in what the agent read, on which case, and what did it query next?"
+  - "Which lane and model served its LLM calls, and how many ended in an error, an OOM or a context overflow?"
+  - "Which verdicts did it give in the window, on which cases, against its usual mix?"
+  - "Which statements did the agents' lake account run, how many distinct, how many refused, from which address?"
+scope:
+  pivot: ""
+checks:
+  - ai_agent.ledger_steps
+  - ai_agent.guardrail_hits
+  - ai_agent.reasoning_lane
+  - ai_agent.verdicts_given
+  - ai_agent.lake_statements
+branches:
+  - when: {check: ai_agent.guardrail_hits, fact: findings, above: 0}
+    open: cloud
+    why: "Injected text reached the agent, or one of its findings failed: what the principals the case names did next on the platform's own control planes (API activity new for them, a cluster exec, a grant) is the audit's to say."

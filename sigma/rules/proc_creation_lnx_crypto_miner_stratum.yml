@@ -1,0 +1,35 @@
+title: Crypto Miner Execution or Stratum Pool Argument on Linux
+id: 4f9a7c32-8e6b-41d0-a5c4-92b7e10f8d22
+status: stable
+description: |
+  Detects known cryptocurrency mining binaries or command lines specifying a Stratum mining
+  pool URI or XMRig-specific algorithm and donation arguments on Linux hosts and containers.
+author: Aletheia SOC
+date: 2026-11-23
+tags:
+  - attack.impact
+  - attack.t1496
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_binary:
+    Image|endswith:
+      - '/xmrig'
+      - '/minerd'
+      - '/cpuminer'
+      - '/ethminer'
+      - '/nbminer'
+      - '/t-rex'
+  selection_cmdline:
+    CommandLine|contains:
+      - 'stratum+tcp://'
+      - 'stratum+ssl://'
+      - 'stratum+tls://'
+      - '--donate-level'
+      - '--coin=monero'
+      - 'rx/0'
+  condition: selection_binary or selection_cmdline
+falsepositives:
+  - Security scanners or log shippers passing literal Stratum strings on the command line (rare; SOC agents query via SQL body, not process argv)
+level: critical

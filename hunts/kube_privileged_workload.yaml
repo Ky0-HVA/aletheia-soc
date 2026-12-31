@@ -1,0 +1,92 @@
+name: kube_privileged_workload
+title: "K8s workload asks for the host — privileged, host namespaces or the node's root"
+hypothesis: |
+  A Pod or a workload template that runs privileged, shares the node's PID or
+  IPC namespace, or mounts the node's root filesystem or container-runtime
+  socket hands its container the node. Read from the request body, which the
+  range's policy records at Request level for pods and workloads.
+
+  Agents, CNI and storage DaemonSets legitimately ask for this, and they are
+  re-applied on every upgrade, so the query checks the two weeks before the
+  window and emits `seen_before` for `(namespace, name)` already written this
+  way rather than dropping alerts in `WHERE`. kube-system and the controllers
+  that copy a template into its Pods remain excluded. A policy that keeps
+  workload writes at Metadata has no body, and this hunt then matches nothing
+  there.
+mitre_tactics:    ["TA0002", "TA0004", "TA0005"]
+mitre_techniques: ["T1610", "T1611"]
+playbook:         container
+schedule:         "25 * * * *"
+tenants:          ["all"]
+lookback_days:    1
+sql: |
+  WITH
+    current AS (
+      SELECT
+        argMax(user_name, time)                              AS actor,
+        user_key,
+        min(user_key_basis)                                  AS user_key_basis,
+        JSONExtractString(raw, 'objectRef', 'namespace')     AS namespace,
+        JSONExtractString(raw, 'objectRef', 'resource')      AS resource,
+        JSONExtractString(raw, 'objectRef', 'name')          AS workload,
+        count()                                              AS writes,
+        {{ provenance }},
+        min(time)                                            AS first_seen,
+        max(time)                                            AS last_seen
+      FROM soc.events_all
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND {{ window }}
+        AND match(rule_id, '^(create|update|patch):(pods|deployments|daemonsets|statefulsets|replicasets|jobs|cronjobs)$')
+        AND outcome = 'success'
+        AND JSONExtractString(raw, 'objectRef', 'namespace') != 'kube-system'
+        AND user_name NOT LIKE 'system:serviceaccount:kube-system:%'
+        AND user_name NOT LIKE 'system:node:%'
+        AND user_name != 'system:kube-controller-manager'
+        AND ( positionCaseInsensitive(raw, '"privileged":true') > 0
+           OR positionCaseInsensitive(raw, '"hostPID":true') > 0
+           OR positionCaseInsensitive(raw, '"hostIPC":true') > 0
+           OR positionCaseInsensitive(raw, '"hostPath":{"path":"/"') > 0
+           OR positionCaseInsensitive(raw, 'containerd.sock') > 0
+           OR positionCaseInsensitive(raw, 'docker.sock') > 0
+           OR positionCaseInsensitive(raw, 'crio.sock') > 0 )
+      GROUP BY user_key, ifNull(user_key, user_name), namespace, resource, workload
+      HAVING writes >= 1
+    ),
+    -- History: mark workloads written this way before the window (never drop in WHERE).
+    history AS (
+      SELECT
+        concat(JSONExtractString(raw, 'objectRef', 'namespace'), '/', JSONExtractString(raw, 'objectRef', 'name')) AS k,
+        toUInt8(1) AS seen
+      FROM soc.events_all
+      WHERE tenant_id = '{{ tenant_id }}'
+        AND time BETWEEN now() - INTERVAL 15 DAY AND now() - INTERVAL {{ lookback_days }} DAY
+        AND match(rule_id, '^(create|update|patch):(pods|deployments|daemonsets|statefulsets|replicasets|jobs|cronjobs)$')
+        AND ( positionCaseInsensitive(raw, '"privileged":true') > 0
+           OR positionCaseInsensitive(raw, '"hostPID":true') > 0
+           OR positionCaseInsensitive(raw, '"hostIPC":true') > 0
+           OR positionCaseInsensitive(raw, '"hostPath":{"path":"/"') > 0
+           OR positionCaseInsensitive(raw, 'containerd.sock') > 0
+           OR positionCaseInsensitive(raw, 'docker.sock') > 0
+           OR positionCaseInsensitive(raw, 'crio.sock') > 0 )
+      GROUP BY k
+    )
+  SELECT
+    c.actor                                                  AS actor,
+    c.user_key                                               AS user_key,
+    c.user_key_basis                                         AS user_key_basis,
+    c.namespace                                              AS namespace,
+    c.resource                                               AS resource,
+    c.workload                                               AS workload,
+    c.writes                                                 AS writes,
+    coalesce(h.seen, 0) != 0                                 AS seen_before,
+    c.sim_run_id                                             AS sim_run_id,
+    c.sim_scenario                                           AS sim_scenario,
+    c.event_ids                                              AS event_ids,
+    c.first_seen                                             AS first_seen,
+    c.last_seen                                              AS last_seen
+  FROM current AS c
+  LEFT JOIN history AS h ON h.k = concat(c.namespace, '/', c.workload)
+severity_expr: "4"
+iris:
+  case_title: "K8s workload asks for the host — {{ namespace }}/{{ workload }} by {{ actor }} ({{ tenant_id }})"
+  classification: "Privilege escalation"

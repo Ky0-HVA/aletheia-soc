@@ -1,0 +1,59 @@
+name: svc_account_misuse
+title: "Service account interactive logon"
+hypothesis: |
+  Service accounts (named svc_* / *-bot / *-sa) should never have
+  interactive logons. Any such row is high-fidelity TP candidate.
+mitre_tactics:    ["TA0001"]
+mitre_techniques: ["T1078.004"]
+playbook:         identity
+schedule:         "0 */2 * * *"
+tenants:          ["all"]
+lookback_days:    7
+sql: |
+  SELECT
+    argMax(user_name, time) AS actor,
+    user_key,
+    min(user_key_basis) AS user_key_basis,
+    hostname,
+    count() AS interactive_logons,
+    uniqExact(rule_id) AS distinct_rules,
+    groupUniqArray(20)(rule_id) AS rules,
+    {{ provenance }},
+    min(time) AS first_seen,
+    max(time) AS last_seen
+  FROM soc.events_all
+  WHERE tenant_id = '{{ tenant_id }}'
+    AND {{ window }}
+    AND ( user_name LIKE 'svc\\_%' OR user_name LIKE '%-bot' OR user_name LIKE '%-sa' )
+    AND rule_id LIKE 'auth-success%'
+    -- a network logon (SMB share, SQL, WinRM) is how a service account does its job
+    AND rule_id NOT LIKE '%-network'
+  GROUP BY user_key, ifNull(user_key, user_name), hostname
+  HAVING interactive_logons >= 1
+severity_expr: "5"
+iris:
+  case_title: "Service account interactive — {{ actor }} ({{ tenant_id }})"
+  classification: "Credential abuse"
+fixtures:
+  positive:
+    why: "a service account completing an interactive logon"
+    event:
+      user_name: svc_backup
+      rule_id: auth-success-windows
+      hostname: fileserver01
+  negative:
+    - why: "a FAILED logon by the same account is a different hypothesis"
+      event:
+        user_name: svc_backup
+        rule_id: auth-fail-windows
+        hostname: fileserver01
+    - why: "a human account logging in successfully is the ordinary case"
+      event:
+        user_name: jane.doe
+        rule_id: auth-success-windows
+        hostname: fileserver01
+    - why: "a service account's network logon is it doing its job"
+      event:
+        user_name: svc_backup
+        rule_id: auth-success-windows-network
+        hostname: fileserver01

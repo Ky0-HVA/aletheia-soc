@@ -1,0 +1,31 @@
+# Install to /etc/systemd/system/ on the Wazuh manager's host; the steps are at the top of archive-shipper.yaml.
+[Unit]
+Description=Aletheia Wazuh shipper (Vector to the intake)
+After=network-online.target wazuh-manager.service
+Wants=network-online.target
+
+[Service]
+# The account that owns /var/ossec/logs (Wazuh 4.3 and later).
+User=wazuh
+Group=wazuh
+# Read by systemd as root, so the token file stays 0600 root.
+EnvironmentFile=/etc/aletheia/wazuh-shipper.env
+Environment=VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION=true
+StateDirectory=aletheia-wazuh-shipper
+StateDirectoryMode=0700
+ExecStart=/usr/bin/vector --config /etc/aletheia/wazuh/archive-shipper.yaml
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
