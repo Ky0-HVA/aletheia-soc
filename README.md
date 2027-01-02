@@ -6,8 +6,9 @@
 
 <sub><i>Aletheia</i> (ἀλήθεια) is the Greek word for truth: that which is no longer hidden.</sub>
 
-**A self-hosted security operations platform with AI investigators.** It takes in your logs, detects and correlates
-attacks, opens cases, and has three AI agents investigate each case on your own GPU. People decide the response.
+**A self-hosted security operations platform for enterprises, with AI investigators.** It joins a modern streaming data
+stack (**Redpanda + Flink CEP + ClickHouse**) with the structured method of intelligence analysis (**an ACH hypothesis
+matrix + Forward Prediction**). Three AI agents investigate each case on your own GPU. People decide the response.
 
 [![License: BSL 1.1](https://img.shields.io/badge/license-BSL%201.1-0ea5e9?style=flat-square)](LICENSE)
 [![Version](https://img.shields.io/badge/version-v0.1-f59e0b?style=flat-square)](CHANGELOG.md)
@@ -23,6 +24,27 @@ attacks, opens cases, and has three AI agents investigate each case on your own 
 Logs arrive from Wazuh, HTTPS, syslog or S3 and are normalised to OCSF. Sigma rules, event correlation, behaviour
 baselines, threat intelligence and scheduled hunts look for attacks in them. Related alerts are folded into one case in
 DFIR-IRIS, and the agents test an attack hypothesis against a harmless one, quoting the log lines each answer rests on.
+
+### A streaming stack and an analyst's method, in one platform
+
+| | What it is | What it gives an investigation |
+|---|---|---|
+| **Redpanda** | one replayable stream of every event | detection, search and archive all read the same events |
+| **Flink CEP** | event correlation with memory, by the time the event happened | a chain of small steps across minutes or hours becomes one alert |
+| **ClickHouse** | the last 7 days, and the whole Iceberg lake behind it | the agents and the hunts query the raw log lines themselves |
+| **ACH hypothesis matrix** | analysis of competing hypotheses: two to four explanations of the case, at least one of them harmless, each with what would refute it | code adds up what the collected log lines say for and against every explanation and sets the verdict: true positive, false positive or "needs review". The model's word alone never rules an attack out |
+| **Forward Prediction** | from the furthest ATT&CK stage the case reached, the stages that usually come next | they steer the in-depth investigation and rank the tests still open, and the report says which were seen, not seen or not answered. In an undecided case, the log line an attack would leave next is looked for again for about six hours, and one that arrives late reopens the investigation |
+
+History can speak for the harmless explanation ("this was seen here before"); it can never rule the attack out. Forward
+Prediction asks the next question: it is a table of usual sequences, never evidence and never an automatic action.
+
+### Who it is for
+
+An enterprise that runs its own security team and has to keep its logs, and the AI that reads them, on its own
+hardware: because it is regulated, or because it will not send telemetry to a cloud model. An analyst opens a case that
+is already investigated, with the log lines its findings rest on, and can read back every step the agents took.
+
+### What you can rely on
 
 - **Your data stays on your host.** The models run locally. Nothing leaves for AI processing unless you set a backup
   model server, and online threat-intelligence lookups are off until you add their keys.
@@ -133,13 +155,53 @@ flowchart LR
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) follows a log line through every part.
 
-## AI layouts
+## AI models and where they run
 
-| `AI_LAYOUT` | Cards | Models |
+Every model runs on your own GPU, in one of two inference engines:
+
+- [**Ollama**](https://github.com/ollama/ollama) serves every model of the `single` and `dual` layouts, and the small
+  models of `dual-basalt`.
+- [**Basalt**](https://github.com/jesdga95/basalt) serves the reasoning model of `dual-basalt`. It keeps part of a 32 GB
+  mixture-of-experts model in the host's memory, so the model runs on a 16 GB card.
+
+| `AI_LAYOUT` | Cards | Kira and VERA: planning, reasoning, reports | TORA: triage | Embeddings |
+|---|---|---|---|---|
+| `single` (default) | one of 32 GB | qwen3:14b on Ollama | qwen2.5:7b-instruct on Ollama | bge-m3 on Ollama |
+| `dual` | 16 GB and 8 GB | qwen3:14b on Ollama | qwen2.5:7b-instruct on Ollama | bge-m3 on Ollama |
+| `dual-basalt` | a 16 GB RTX 50-series card and 8 GB | Qwen4-35B-A3B on Basalt | qwen2.5:7b-instruct on Ollama | bge-m3 on Ollama |
+
+Versions, sizes and licenses are in [Requirements](docs/REQUIREMENTS.md#ai-layouts-and-models).
+
+## Measured capacity
+
+| | RTX 5070 Ti (16 GB) + RTX 3060 Ti (8 GB) | RTX 5090 (32 GB) |
 |---|---|---|
-| `single` (default) | one of 32 GB | qwen3:14b, qwen2.5:7b-instruct, bge-m3 |
-| `dual` | 16 GB and 8 GB | the same three |
-| `dual-basalt` | a 16 GB RTX 50-series card and 8 GB | Qwen4-35B-A3B for reasoning, the two small models beside it |
+| Layout | `dual-basalt`: Qwen4-35B-A3B on Basalt | `single`: qwen3:14b on Ollama |
+| Cases investigated an hour | **17.2** | not measured yet |
+| Minutes an investigation takes | 5.8 median; nine in ten within 6.9 | not measured yet |
+| Reasoning model, tokens a second per call | 168 | not measured yet |
+| Tokens a case, read and written | 179,857 and 49,407 | not measured yet |
+| Events a second it keeps up with | not measured yet | not measured yet |
+
+The first column is 140 cases in 8.1 hours of work on 1 and 2 January 2027, simulated attacks and the host's own alerts,
+1.8 in work at once on average, on a 16-core Ryzen 9 5950X with 64 GB of RAM. Three runs in December 2026, of 122 to 233 cases
+on the same cards, gave 15.4 to 18.1 cases an hour over the whole run. The two columns run different models on different
+engines, so they compare two ways to run the platform, not two cards.
+
+Measure your own host with the same ruler:
+
+```bash
+# Cases an hour, minutes a case, tokens: reads the last 24 hours and writes nothing.
+# On a new host, SEND=10 first sends ten rounds of the incident test and waits for them.
+make benchmark-cases
+
+# The event rate it keeps up with: 5 minutes at each rate until something falls behind.
+# It stores up to 2.25 million harmless test events, which the vault keeps for a year.
+make benchmark-eps
+```
+
+A rate counts only when the intake took it, the recent-events table and the lake hold every event of it, neither the
+table's writer nor any Flink job was falling behind, and it raised no alert. A trial of 750 events goes first.
 
 ## Run it and fix it
 
@@ -151,6 +213,7 @@ flowchart LR
 | Bring back one service, after an edit or a fault | `make rebuild APP=<name>` |
 | Rebuild and restart all of the platform's own services | `make refresh-images` |
 | Test how it works an incident | `make incident-test` |
+| Measure what this hardware gives | `make benchmark-cases`, `make benchmark-eps` |
 | Re-apply one layer, keeping its data | `make deploy-streaming`, `deploy-pipeline`, `deploy-flink-jobs`, `ai-apply` |
 | Check an edited rule or configuration, offline | `make gates` |
 | Stop, keeping the data | `make teardown`, then `make up` |

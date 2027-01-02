@@ -1,15 +1,47 @@
-# Internal VPN ingress. Replace the host, certificates and upstream before testing.
-# Restrict access to Next to this proxy. Bind IRIS to the same hostname on a separate TLS port.
+# Internal VPN TLS reverse proxy for read-only SOC Portal (Wave 5).
+# Replace the VPN bind/CIDR, hostname, certificates and private Next.js upstream before deploying.
+# Bind DFIR-IRIS to the same hostname on a separate HTTPS port so its host-only session cookie applies.
+# Both ports must serve certificates from an internal CA trusted by SOC analyst browsers (SAN matching
+# the shared hostname) because Next.js sends Strict-Transport-Security with includeSubDomains.
+
 server {
+    listen 443 ssl default_server;
+    ssl_reject_handshake on;
+}
+
+server {
+    # Bind only to the private VPN interface address in deployment (for example 192.0.2.10:443 ssl).
     listen 443 ssl;
     server_name soc.example.invalid;
+    server_tokens off;
+
+    # Allow only the private SOC VPN subnet. Replace 192.0.2.0/24 with the operator VPN CIDR.
+    allow 192.0.2.0/24;
+    deny all;
+
     ssl_certificate /etc/nginx/tls/tls.crt;
     ssl_certificate_key /etc/nginx/tls/tls.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_tickets off;
+
+    # Do not log query strings (cursor, run_id) or headers (Cookie). Keep error_log at warn or higher.
     access_log off;
-    if ($host != soc.example.invalid) { return 421; }
+    error_log /var/log/nginx/portal-error.log warn;
+    client_max_body_size 1k;
+
+    # Match exact Host header expected by BFF new URL(PORTAL_ORIGIN).host.
+    # If Portal listens on a non-443 port (for example 8444), include the port ("soc.example.invalid:8444").
+    if ($http_host != "soc.example.invalid") { return 421; }
+
+    # Enforce strict GET-only at the edge (nginx limit_except GET also permits HEAD; BFF rejects HEAD with 405).
+    if ($request_method != GET) { return 405; }
+
     location / {
-        limit_except GET { deny all; }
-        proxy_pass http://portal-next:3000;
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_redirect off;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $remote_addr;
@@ -18,7 +50,12 @@ server {
         proxy_set_header X-Portal-Client-Address "";
         proxy_set_header X-Middleware-Subrequest "";
         proxy_set_header Authorization "";
+        proxy_set_header X-Lab-View "";
+        proxy_hide_header X-Powered-By;
         proxy_cache off;
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 10s;
+        # Exceeds BFF 30s timeout (backend.ts), which exceeds listener worst-case 12s IRIS + 12s store + 4.5s audit.
         proxy_read_timeout 35s;
     }
 }

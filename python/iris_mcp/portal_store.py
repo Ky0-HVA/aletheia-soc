@@ -5,7 +5,10 @@ each case it names. Grants, scoped by UUID, live only for the duration of this r
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
+import math
 import os
 import re
 import time
@@ -20,10 +23,36 @@ from portal_wire import UNKNOWN, json_digest
 _TENANT = "lab"
 _CURSOR = re.compile(r"(listCases|listAlerts):(-1|[0-9]{1,15}):([A-F0-9]{64})")
 STORE_BUDGET_S = float(os.getenv("PORTAL_STORE_BUDGET_S", "12.0"))
+GROUP_CASE_LIMIT = max(1, int(os.getenv("PORTAL_GROUP_CASE_LIMIT", "12")))
+_REQUEST_DEADLINE: ContextVar[float | None] = ContextVar("portal_store_deadline", default=None)
 
 
 class _Invalid(ValueError):
     """Only bad request parameters map to 422. A malformed stored value is a source failure."""
+
+
+class _BadAnswer(RuntimeError):
+    """Stored data returned by ClickHouse failed JSON or structural checks."""
+
+
+@contextmanager
+def read_deadline(deadline: float | None):
+    """Cap a PortalStore read by the enclosing listener request budget."""
+    tok = _REQUEST_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _REQUEST_DEADLINE.reset(tok)
+
+
+def _budget_deadline() -> float:
+    now = time.monotonic()
+    budget = STORE_BUDGET_S if math.isfinite(STORE_BUDGET_S) and STORE_BUDGET_S > 0 else 0.0
+    deadline = now + budget
+    outer = _REQUEST_DEADLINE.get()
+    if outer is None:
+        return deadline
+    return min(deadline, outer) if math.isfinite(outer) else now
 
 
 def _scope(row: dict) -> tuple:
@@ -93,23 +122,45 @@ def _record(row: dict, container: bool, *, origin: bool) -> dict:
     return {**_case(row), "alert": alert}
 
 
+def _is_waiting(clocks: list) -> bool:
+    return any(c["clock"] == "analyst" and c["end_ms"] is None for c in clocks)
+
+
 def _cases(rows: list, after, allowed, waiting: bool | None) -> dict:
     visible = [row for row in rows if allowed(row)]
+    if not visible:
+        return {"items": [], "next": after}
     timed = state.sla_cases([_TENANT], visible, int(time.time() * 1000))
     clocks = {_scope(r): r["clocks"] for r in timed}
     items = []
     for candidate in visible:
         scope = _scope(candidate)
+        if scope not in clocks:
+            raise RuntimeError("case changed during page read")
+        case_clocks = clocks[scope]
+        if waiting is not None and _is_waiting(case_clocks) != waiting:
+            continue
         row = state.alert(*scope)
         if not row or _scope(row) != scope:
             raise RuntimeError("case changed during page read")
         life = state.life(state.transitions(*scope))
         runs = state.verdicts(*scope)
-        item = view.case_row(row, life["state"], clocks[scope], runs[-1] if runs else {},
-                             _record(row, life["container"], origin=False))
-        if waiting is None or item["waiting"] == waiting:
-            items.append(item)
+        items.append(view.case_row(row, life["state"], case_clocks, runs[-1] if runs else {},
+                                   _record(row, life["container"], origin=False)))
     return {"items": items, "next": after}
+
+
+def _bound_members(members: list, own_cid: int, limit: int) -> list:
+    """Keep alert-only rows (zero extra lookups) and at most `limit` distinct external member cases."""
+    kept, seen = [], set()
+    for member in members:
+        mcid = member.get("member_case_id") or 0
+        if not mcid or mcid == own_cid or mcid in seen:
+            kept.append(member)
+        elif len(seen) < limit:
+            seen.add(mcid)
+            kept.append(member)
+    return kept
 
 
 def _group(case: dict, allowed) -> dict:
@@ -125,7 +176,8 @@ def _group(case: dict, allowed) -> dict:
         if (not parent or parent.get("tenant_id", tenant) != tenant or parent["member_iris_epoch"] != epoch
                 or parent["state"] != "moved" or parent["role"] not in ("merged", "founding")):
             raise RuntimeError("fold changed during group read")
-    owners = {}
+    bounded = _bound_members(members, cid, max(1, int(GROUP_CASE_LIMIT)))
+    owners = {(cid, epoch): tenant}
 
     def same_tenant(ref: dict) -> bool:
         if not allowed(ref):
@@ -135,7 +187,7 @@ def _group(case: dict, allowed) -> dict:
             owners[key] = state.tenant_of(*key)
         return owners[key] == tenant
 
-    return view.group(case, members, links, parent or {}, total, same_tenant)
+    return view.group(case, bounded, links, parent or {}, total, same_tenant)
 
 
 def _person(detail: dict) -> dict:
@@ -211,20 +263,26 @@ def _dispatch(operation: str, params: dict, allowed) -> dict:
 class PortalStore:
     def read(self, operation: str, params: dict, may_open: Callable[[int], str | None]) -> dict:
         grants = {}
+        deadline = _budget_deadline()
 
         def allowed(ref: dict) -> bool:
             tenant, cid, epoch = _scope(ref)
             if tenant != _TENANT or not cid or not epoch:
                 return False
             if cid not in grants:
+                if time.monotonic() >= deadline:
+                    raise state.StateUnavailable("timeout", "portal read budget exceeded")
                 grants[cid] = may_open(cid)
             return grants[cid] == epoch
 
-        deadline = time.monotonic() + STORE_BUDGET_S
+        if time.monotonic() >= deadline:
+            raise RuntimeError("case state unreadable")
         try:
             with state.portal_reader(deadline=deadline):
                 return _dispatch(operation, params, allowed)
         except _Invalid:
             raise
-        except (state.StateUnavailable, KeyError, TypeError, AttributeError, ValueError) as exc:
+        except state.StateUnavailable as exc:
             raise RuntimeError("case state unreadable") from exc
+        except (KeyError, TypeError, AttributeError, ValueError) as exc:
+            raise _BadAnswer("case state unreadable") from exc

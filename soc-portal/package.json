@@ -44,6 +44,7 @@
     "typecheck": "pnpm generate && tsc --noEmit",
     "test": "pnpm generate && vitest run tests/unit.test.ts",
     "e2e": "playwright test",
-    "build": "pnpm generate && next build --webpack && node tools/check-build.mjs"
+    "build": "pnpm generate && next build --webpack && node tools/check-build.mjs",
+    "build:standalone": "pnpm generate && PORTAL_STANDALONE=1 next build --webpack && node tools/check-build.mjs"
   }
 }

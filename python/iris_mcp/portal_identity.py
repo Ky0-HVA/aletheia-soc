@@ -1,9 +1,16 @@
 """IRIS session reads for the Portal. Never substitute an agent's identity for the browser's."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from contextvars import ContextVar
+import logging
+import math
 import os
+from pathlib import Path
 import re
+import signal
+import sys
+import threading
 import time
 from urllib.parse import quote, urlsplit
 from uuid import UUID
@@ -15,12 +22,17 @@ from feedback_collector import case_sweep
 from iris_mcp import identity, portal_directory
 from portal_wire import ROLE_GROUPS
 
+log = logging.getLogger("aletheia.portal_identity")
 _RESERVED_LOGINS = frozenset({*identity.ROLES, "administrator", "admin"})
+_ADMIN_PERM = identity._PERMISSION["server_administrator"]
 _LOGIN_TARGETS = frozenset({"/login", "/auth/login", "/mfa", "/login/mfa", "/auth/mfa-verify"})
+_UID_TOKEN_RE = re.compile(r"^[1-9][0-9]*$")
+_MAX_UID_FILE_BYTES = 65536
 _IRIS_DEADLINE: ContextVar[float | None] = ContextVar("portal_iris_deadline", default=None)
 IRIS_TIMEOUT_S = float(os.getenv("PORTAL_IRIS_TIMEOUT_S", "4.0"))
 IRIS_CONNECT_TIMEOUT_S = float(os.getenv("PORTAL_IRIS_CONNECT_TIMEOUT_S", "2.0"))
 IRIS_BUDGET_S = float(os.getenv("PORTAL_IRIS_BUDGET_S", "12.0"))
+DEFAULT_SYNC_INTERVAL_S = 20.0
 
 
 class IrisUnavailable(Exception):
@@ -52,9 +64,21 @@ def _whoami(who):
     uid_uuid = _uuid(who["user_uuid"])
     if who.get("user_active") is False or who.get("user_is_service_account") is True:
         raise AccessDenied(403)
-    if login.casefold() in _RESERVED_LOGINS:
+    if login.strip().casefold() in _RESERVED_LOGINS:
         raise AccessDenied(403)
     return uid, uid_uuid, login
+
+
+def _check_permissions(raw: dict) -> None:
+    permissions = raw.get("user_permissions")
+    if not isinstance(permissions, dict) or not permissions:
+        raise AccessDenied(403)
+    for key, item in permissions.items():
+        if not isinstance(item, dict) or type(item.get("value")) is not int:
+            raise AccessDenied(403)
+        value = item["value"]
+        if str(value) != key or value < 1 or value & _ADMIN_PERM or item.get("name") == "server_administrator":
+            raise AccessDenied(403)
 
 
 def _role(account):
@@ -66,7 +90,7 @@ def _role(account):
     login = account["user_login"]
     if not isinstance(login, str) or not login.strip():
         raise ValueError("user_login")
-    if login.casefold() in _RESERVED_LOGINS:
+    if login.strip().casefold() in _RESERVED_LOGINS:
         raise AccessDenied(403)
     groups = account["user_groups"]
     if not isinstance(groups, list):
@@ -76,6 +100,9 @@ def _role(account):
     group = groups[0]
     if not isinstance(group, dict) or not isinstance(group.get("group_name"), str):
         raise ValueError("group_name")
+    mask = group.get("group_permissions", 0)
+    if type(mask) is not int or mask & _ADMIN_PERM:
+        raise AccessDenied(403)
     for role, name in ROLE_GROUPS.items():
         if group["group_name"] == name:
             return role
@@ -252,18 +279,337 @@ class IrisSession:
         return (self.case(number) or {}).get("iris_epoch")
 
 
-def refresh(uid: int) -> None:
+def _scoped_lab_customer(*, required: bool = False) -> str | None:
+    mapping = iris_enrich._tenant_customers()
+    if not mapping:
+        if required or os.environ.get("TENANT_CUSTOMERS_DIR", "").strip():
+            raise IrisUnavailable("bad_answer")
+        return None
+    lab = mapping.get("lab")
+    if not lab or list(mapping.values()).count(lab) != 1:
+        raise IrisUnavailable("bad_answer")
+    return lab
+
+
+def _filter_customers(customers: object, lab_customer: str | None) -> list[dict[str, object]]:
+    if not isinstance(customers, list):
+        raise ValueError("user_customers")
+    out: list[dict[str, object]] = []
+    for item in customers:
+        if not isinstance(item, dict):
+            raise ValueError("customer")
+        cid, cname = item.get("customer_id"), item.get("customer_name")
+        if type(cid) is not int or cid < 1 or not isinstance(cname, str) or not cname.strip():
+            raise ValueError("customer")
+        if lab_customer is None or cname == lab_customer:
+            out.append({"customer_id": cid, "customer_name": cname})
+    if lab_customer is not None and len(out) > 1:
+        raise ValueError("duplicate_lab_customer")
+    return out
+
+
+def _eligible_account(uid: int, raw: object, lab_customer: str | None) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("account")
+    if type(raw.get("user_id")) is not int or raw["user_id"] != uid:
+        raise ValueError("user_id")
+    if not isinstance(raw.get("user_uuid"), str):
+        raise ValueError("user_uuid")
+    _uuid(raw["user_uuid"])
+    if not isinstance(raw.get("user_name"), str) or not raw["user_name"].strip():
+        raise ValueError("user_name")
+    _check_permissions(raw)
+    _role(raw)
+    return dict(raw, user_customers=_filter_customers(raw.get("user_customers"), lab_customer))
+
+
+def _safe_revoke(uid: int) -> None:
+    try:
+        portal_directory.revoke(uid)
+    except (OSError, RuntimeError):
+        log.warning("portal membership revoke failed uid=%s", uid)
+
+
+def _refresh_account(uid: int, *, lab_customer: str | None, ttl: float) -> None:
+    if type(uid) is not int or uid < 1:
+        raise ValueError("user_id")
+    started_wall = time.time()
+    started_mono = time.monotonic()
+    try:
+        raw = identity.portal_account(uid)
+        elapsed = max(0.0, time.monotonic() - started_mono)
+        now = time.time()
+        checked = min(started_wall, now - elapsed)
+        if not 0 <= now - checked < ttl:
+            raise RuntimeError("membership out of date")
+        account = _eligible_account(uid, raw, lab_customer)
+        portal_directory.publish(uid, checked, account, ttl=ttl)
+    except Exception:
+        _safe_revoke(uid)
+        raise
+
+
+def refresh(uid: int, *, ttl: float = portal_directory.MAX_AGE_S, require_tenant_map: bool = False) -> None:
     """Operator command only. Account lookup time counts towards the freshness limit."""
-    checked = time.time()
-    portal_directory.publish(uid, checked, identity.portal_account(uid))
+    try:
+        lab_customer = _scoped_lab_customer(required=require_tenant_map)
+    except Exception:
+        _safe_revoke(uid)
+        raise
+    _refresh_account(uid, lab_customer=lab_customer, ttl=ttl)
+
+
+def revoke(uid: int) -> bool:
+    """Immediately revoke one user's cached Portal membership without calling IRIS."""
+    return portal_directory.revoke(uid)
+
+
+def parse_user_ids(raw: str) -> list[int]:
+    """Parse declared IRIS user IDs separated by whitespace or commas; '#' starts a comment."""
+    if not isinstance(raw, str):
+        raise ValueError("user_ids")
+    uids: set[int] = set()
+    for line in raw.splitlines():
+        body = line.split("#", 1)[0]
+        for token in body.replace(",", " ").split():
+            if not _UID_TOKEN_RE.fullmatch(token):
+                raise ValueError("user_id")
+            uids.add(int(token))
+    return sorted(uids)
+
+
+def load_user_ids_file(path: str | os.PathLike[str]) -> list[int]:
+    """Read and parse a declared SOC user-ID file (supports K8s ConfigMap symlinks)."""
+    target = Path(path)
+    data = target.read_bytes()
+    if len(data) > _MAX_UID_FILE_BYTES:
+        raise ValueError("user_ids_file_too_large")
+    return parse_user_ids(data.decode("utf-8"))
+
+
+def _normalize_uids(user_ids: Iterable[int]) -> list[int]:
+    uids: set[int] = set()
+    for uid in user_ids:
+        if type(uid) is not int or uid < 1:
+            raise ValueError("user_id")
+        uids.add(uid)
+    return sorted(uids)
+
+
+def _error_code(exc: Exception) -> str:
+    if isinstance(exc, RuntimeError) and str(exc) == "membership out of date":
+        return "stale_fetch"
+    if isinstance(exc, httpx.HTTPError):
+        return "iris_unreachable"
+    if isinstance(exc, (IrisUnavailable, RuntimeError)):
+        return "iris_unavailable"
+    if isinstance(exc, OSError):
+        return "io_error"
+    return "invalid_account"
+
+
+def _prune_all_safe() -> list[str]:
+    try:
+        return portal_directory.prune(())
+    except (OSError, RuntimeError):
+        log.warning("portal membership fail-closed prune failed")
+        return []
+
+
+def sync_once(user_ids: Iterable[int], *, ttl: float = portal_directory.MAX_AGE_S,
+              require_tenant_map: bool = False) -> dict:
+    """Sync declared SOC user IDs, pruning removed entries first and revoking failures immediately."""
+    if type(ttl) not in (int, float) or not math.isfinite(ttl) or not 0 < ttl <= portal_directory.MAX_AGE_S:
+        raise ValueError("membership ttl")
+    uids = _normalize_uids(user_ids)
+    pruned = portal_directory.prune(uids)
+    try:
+        lab_customer = _scoped_lab_customer(required=require_tenant_map)
+    except Exception:
+        pruned = sorted(set(pruned) | set(_prune_all_safe()))
+        return {"published": [], "revoked": [], "pruned": pruned, "errors": {"tenant_map": "invalid_tenant_map"}}
+    published: list[int] = []
+    revoked: list[int] = []
+    errors: dict[int | str, str] = {}
+    for uid in uids:
+        try:
+            _refresh_account(uid, lab_customer=lab_customer, ttl=ttl)
+        except AccessDenied:
+            revoked.append(uid)
+        except Exception as exc:
+            errors[uid] = _error_code(exc)
+        else:
+            published.append(uid)
+    return {"published": published, "revoked": revoked, "pruned": pruned, "errors": errors}
+
+
+def _run_sync_round(load_uids: Callable[[], Iterable[int]], *, ttl: float, require_tenant_map: bool) -> dict:
+    try:
+        uids = _normalize_uids(load_uids())
+    except Exception:
+        pruned = _prune_all_safe()
+        return {"published": [], "revoked": [], "pruned": pruned, "errors": {"user_ids": "invalid_declaration"}}
+    try:
+        return sync_once(uids, ttl=ttl, require_tenant_map=require_tenant_map)
+    except Exception as exc:
+        return {"published": [], "revoked": [], "pruned": [], "errors": {"sync": _error_code(exc)}}
+
+
+def sync_forever(
+    load_uids: Callable[[], Iterable[int]],
+    *,
+    interval_s: float = DEFAULT_SYNC_INTERVAL_S,
+    ttl: float = portal_directory.MAX_AGE_S,
+    require_tenant_map: bool = False,
+    stop_event: threading.Event | None = None,
+    max_rounds: int | None = None,
+    on_round: Callable[[dict], None] | None = None,
+) -> int:
+    """Periodically sync declared SOC user IDs while maintaining hard expiry under 60s."""
+    if type(ttl) not in (int, float) or not math.isfinite(ttl) or not 0 < ttl <= portal_directory.MAX_AGE_S:
+        raise ValueError("membership ttl")
+    if type(interval_s) not in (int, float) or not math.isfinite(interval_s) or not 0 < interval_s < ttl:
+        raise ValueError("membership interval")
+    if max_rounds is not None and (type(max_rounds) is not int or max_rounds < 1):
+        raise ValueError("max_rounds")
+    stop = stop_event or threading.Event()
+    rounds = 0
+    while not stop.is_set():
+        started = time.monotonic()
+        summary = _run_sync_round(load_uids, ttl=ttl, require_tenant_map=require_tenant_map)
+        rounds += 1
+        if on_round is not None:
+            on_round(summary)
+        if max_rounds is not None and rounds >= max_rounds:
+            break
+        wait_s = max(0.0, interval_s - max(0.0, time.monotonic() - started))
+        if stop.wait(wait_s):
+            break
+    return rounds
+
+
+def _positive_int(raw: str) -> int:
+    if not _UID_TOKEN_RE.fullmatch(raw):
+        raise ValueError("user_id")
+    return int(raw)
+
+
+def _positive_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("number")
+    return value
+
+
+def _build_parser():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Sync declared IRIS SOC memberships for the read-only Portal.")
+    parser.add_argument("--user-id", action="append", type=_positive_int, dest="user_ids",
+                        help="Approved IRIS user ID (repeatable).")
+    parser.add_argument("--user-ids-file", default="", help="File listing approved IRIS user IDs (reloaded each round).")
+    parser.add_argument("--watch", action="store_true", help="Run periodically until SIGTERM/SIGINT.")
+    parser.add_argument("--interval", default=None,
+                        help="Refresh period in seconds for --watch (must be < --ttl).")
+    parser.add_argument("--ttl", default=None,
+                        help="Hard membership lifetime in seconds (max 60).")
+    parser.add_argument("--revoke", action="append", type=_positive_int,
+                        help="Immediately remove cached membership for one or more user IDs.")
+    parser.add_argument("--revoke-all", action="store_true",
+                        help="Immediately remove all cached memberships in PORTAL_MEMBERSHIP_DIR.")
+    return parser
+
+
+def _resolve_timing(args) -> tuple[float, float]:
+    raw_ttl = args.ttl if args.ttl is not None else os.getenv("PORTAL_MEMBERSHIP_TTL_S", str(portal_directory.MAX_AGE_S))
+    ttl = _positive_float(str(raw_ttl))
+    if ttl > portal_directory.MAX_AGE_S:
+        raise ValueError("membership ttl")
+    raw_interval = (args.interval if args.interval is not None
+                    else os.getenv("PORTAL_MEMBERSHIP_INTERVAL_S", str(DEFAULT_SYNC_INTERVAL_S)))
+    interval = _positive_float(str(raw_interval)) if args.watch else 0.0
+    if args.watch and interval >= ttl:
+        raise ValueError("membership interval")
+    return interval, ttl
+
+
+def _resolve_uid_loader(args) -> Callable[[], list[int]]:
+    if args.user_ids and args.user_ids_file:
+        raise ValueError("combine --user-id and --user-ids-file")
+    if args.user_ids:
+        fixed = _normalize_uids(args.user_ids)
+        return lambda: list(fixed)
+    file_path = args.user_ids_file or os.getenv("PORTAL_MEMBERSHIP_USER_IDS_FILE", "").strip()
+    if file_path:
+        return lambda: load_user_ids_file(file_path)
+    raw_env = os.getenv("PORTAL_MEMBERSHIP_USER_IDS")
+    if raw_env is not None:
+        return lambda: parse_user_ids(raw_env)
+    raise ValueError("no declared user IDs")
+
+
+def _log_round(summary: dict) -> None:
+    level = logging.WARNING if summary["errors"] or summary["revoked"] else logging.INFO
+    log.log(level, "PORTAL_MEMBERSHIP published=%d revoked=%d pruned=%d errors=%d",
+            len(summary["published"]), len(summary["revoked"]), len(summary["pruned"]), len(summary["errors"]))
+
+
+def _install_stop_signals(stop: threading.Event) -> None:
+    def _stop(_signum, _frame):
+        stop.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, _stop)
+
+
+def _run_revoke(args) -> int:
+    if args.user_ids or args.user_ids_file or args.watch:
+        print("IRIS membership revoke cannot be combined with sync options", file=sys.stderr)
+        return 2
+    if args.revoke_all:
+        portal_directory.prune(())
+        return 0
+    for uid in _normalize_uids(args.revoke):
+        revoke(uid)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    if args.revoke or args.revoke_all:
+        try:
+            return _run_revoke(args)
+        except Exception:
+            print("IRIS membership revoke failed", file=sys.stderr)
+            return 1
+    try:
+        load_uids = _resolve_uid_loader(args)
+        interval, ttl = _resolve_timing(args)
+        portal_directory._directory()
+    except Exception:
+        print("IRIS membership configuration invalid", file=sys.stderr)
+        return 2
+    if args.user_ids and not args.watch:
+        try:
+            for uid in load_uids():
+                refresh(uid, ttl=ttl, require_tenant_map=True)
+        except Exception:
+            print("IRIS membership refresh failed", file=sys.stderr)
+            return 1
+        return 0
+    if args.watch:
+        logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
+        stop = threading.Event()
+        _install_stop_signals(stop)
+        sync_forever(load_uids, interval_s=interval, ttl=ttl,
+                     require_tenant_map=True, stop_event=stop, on_round=_log_round)
+        return 0
+    summary = _run_sync_round(load_uids, ttl=ttl, require_tenant_map=True)
+    if summary["errors"] or summary["revoked"]:
+        print("IRIS membership refresh failed", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Refresh one IRIS membership for the read-only Portal.")
-    parser.add_argument("--user-id", type=int, required=True)
-    try:
-        refresh(parser.parse_args().user_id)
-    except Exception:
-        raise SystemExit("IRIS membership refresh failed") from None
+    raise SystemExit(main())

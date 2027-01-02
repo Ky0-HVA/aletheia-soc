@@ -2209,6 +2209,12 @@ rebuild: ## Bring ONE workload back from this checkout: APP=<name> builds its im
 incident-test: ## Can this deployment work an incident: send two attacks and one harmless piece of administrator's work as test tenant lab, then report for each the alert, the case, what the AI agents concluded and how long it took. Run make smoke-test SETUP=1 first. [ONLY=id,id] [WAIT=3600] LIST=1 prints the scenarios
 	@NS=$(NS) KUBE="$(KUBE)" SITE_ENV='$(SITE_ENV)' python3 -B scripts/incident-test.py $(if $(LIST),--list) $(if $(ONLY),--only '$(ONLY)') $(if $(WAIT),--wait '$(WAIT)')
 
+benchmark-cases: ## What this host's GPUs give, read only: cases the agents concluded an hour, minutes a case, tokens a second and a case, over the last HOURS (24, at most 168). SEND=<rounds> first sends that many rounds of the incident test's scenarios as test tenant lab and waits for them [WAIT=7200]
+	@NS=$(NS) KUBE="$(KUBE)" SITE_ENV='$(SITE_ENV)' python3 -B scripts/benchmark.py cases $(if $(HOURS),--hours '$(HOURS)') $(if $(SEND),--send '$(SEND)') $(if $(WAIT),--wait '$(WAIT)')
+
+benchmark-eps: ## Events a second this host keeps up with: sends harmless events through the intake as test tenant lab, HOLD seconds (300, at least 200) at each of RATES ("500 1000 2000 4000"), and stops at the first rate something falls behind or is lost. WRITES: up to 2.25 million rows that stay 7 days in ClickHouse and 365 days in the vault; alerts of real traffic wait behind the load. Run make smoke-test SETUP=1 first
+	@NS=$(NS) KUBE="$(KUBE)" SITE_ENV='$(SITE_ENV)' python3 -B scripts/benchmark.py eps $(if $(RATES),--rates '$(RATES)') $(if $(HOLD),--hold '$(HOLD)')
+
 check-incident-test: ## Offline: the incident scenarios through the real gateway VRL and the Sigma rules: each attack raises the alert it names, the harmless work raises none.
 	@python3 -B scripts/incident-test.py --check
 
@@ -2438,4 +2444,4 @@ probe-ollama: ## Curl TORA's local and fallback Ollama endpoints from inside its
         hunt-sql-check ollama-wait ollama-pull basalt-pull ollama-status wazuh-verify-collection push-raw-logs \
         gates verify-running-code check-worm-enforced net-baseline crown-jewels tenant-facts-status \
         tenant-facts-get tenant-facts-set falco-driver debug-dataflow smoke-test check-debug-dataflow \
-        check-smoke-atomic rebuild incident-test check-incident-test
+        check-smoke-atomic rebuild incident-test check-incident-test benchmark-cases benchmark-eps

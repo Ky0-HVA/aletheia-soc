@@ -11,7 +11,7 @@ this order, because each depends on the ones before it.
 | P3 pipeline | `k8s/03-pipeline` | Vector intake (TLS, per-source credentials, refusals counted), Vector gateway (OCSF), sink to the ClickHouse recent-events table, node collector. The platform runs no Wazuh manager: a Wazuh, Suricata or syslog source is onboarded through the intake |
 | P4 search | `k8s/04b-clickhouse` | ClickHouse: the recent-events table `soc.events_recent` (every event, 7 days by arrival) and the Iceberg lake |
 | P5 stream processing | `k8s/05-flink` | Flink: lake sink, Sigma, CEP, threat score, UEBA, vendor verdicts and IOC matches |
-| P6 AI | `k8s/06-ai` | DFIR-IRIS, PostgreSQL, Qdrant, Redis, Ollama, agents, MCP tool servers |
+| P6 AI | `k8s/06-ai` | DFIR-IRIS, PostgreSQL, Qdrant, Redis, Ollama (and Basalt in the `dual-basalt` layout), agents, MCP tool servers |
 | P7–P9 | `k8s/07-feedback`, `k8s/08-hunt-engine`, `k8s/09-cronjobs` | analyst feedback, the tenant registry and the S3 collector, the optional Telegram bot, scheduled hunts, maintenance and backups |
 
 ## Data path
@@ -42,9 +42,9 @@ this order, because each depends on the ones before it.
 
 | Agent | Role | Model |
 |---|---|---|
-| Kira | plans the investigation from the case and its playbook; only entities in the case's table may be named | qwen3:14b |
+| Kira | plans the investigation from the case and its playbook; only entities in the case's table may be named | qwen3:14b; Qwen4-35B-A3B on Basalt in `dual-basalt` |
 | TORA | runs exactly the queries it is given and reports what matched and what was not checked | qwen2.5:7b-instruct |
-| VERA | investigates in depth, tests the leading hypothesis against a benign one, writes the report | qwen3:14b |
+| VERA | investigates in depth, tests the leading hypothesis against a benign one, writes the report | the same as Kira |
 
 - **Playbooks** (`python/agents/playbooks`) are code-run checks; every check on a concluded case has a
   status.

@@ -1,9 +1,24 @@
+import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = dirname(fileURLToPath(import.meta.url))
+const standalone = process.env.PORTAL_STANDALONE === '1'
+
 const config = {
   devIndicators: false,
   agentRules: false,
   poweredByHeader: false,
   productionBrowserSourceMaps: false,
-  serverExternalPackages: ['msw'],
+  serverExternalPackages: process.env.NODE_ENV === 'development' ? ['msw'] : [],
+  ...(standalone
+    ? {
+        output: 'standalone',
+        outputFileTracingRoot: root,
+        outputFileTracingExcludes: {
+          '*': ['./src/**/*.ts', './src/**/*.tsx', './src/generated/**'],
+        },
+      }
+    : {}),
   async headers() {
     return [
       {

@@ -4,10 +4,12 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import logging
+import math
 import os
 from pathlib import Path
 import re
 import threading
+import time
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
@@ -16,7 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 from _common.secret_env import is_unset
 from iris_mcp.portal_audit import AccessLog, event
 from iris_mcp.portal_identity import AccessDenied, IrisSession, IrisUnavailable
-from iris_mcp.portal_store import PortalStore
+from iris_mcp.portal_store import PortalStore, _BadAnswer, read_deadline
 from portal_review_contract import TABLE, parse
 from portal_wire import LineRef
 
@@ -24,6 +26,7 @@ log = logging.getLogger(__name__)
 _HEADERS = {"Cache-Control": "private, no-store"}
 _REF = TypeAdapter(LineRef)
 _FORBIDDEN_ENV = ("IRIS_ADMIN_API_KEY", "CH_STATE_WRITER_PASSWORD", "CH_DECISION_WRITER_PASSWORD")
+READ_BUDGET_S = float(os.getenv("PORTAL_READ_BUDGET_S", "18.0"))
 
 
 def _one(headers, name):
@@ -80,11 +83,15 @@ def _scope(data, number, epoch):
 
 
 class Portal:
-    def __init__(self, credential, store, audit, session, capacity):
+    def __init__(self, credential, store, audit, session, capacity, read_budget_s=READ_BUDGET_S):
         if is_unset(credential) or not re.fullmatch(r"[!-~]{32,512}", credential):
             raise ValueError("invalid portal service credential")
+        budget = float(read_budget_s)
+        if not math.isfinite(budget) or budget <= 0:
+            raise ValueError("invalid portal read budget")
         self.bearer = ("Bearer " + credential).encode()
         self.store, self.audit, self.session = store, audit, session
+        self.read_budget_s = budget
         self.slots = threading.BoundedSemaphore(capacity)
 
     def handler(self, op):
@@ -110,10 +117,25 @@ class Portal:
             return result
         return read
 
+    def _cap_session(self, session, deadline: float) -> None:
+        current = getattr(session, "_deadline", None)
+        if isinstance(current, (int, float)) and not isinstance(current, bool):
+            session._deadline = min(current, deadline)
+
+    def _read_source(self, op, source, session, params, deadline):
+        if source == "access_log":
+            return self.audit.page(session.user["role"], **params)
+        with read_deadline(deadline):
+            return self.store.read(op.name, params, session.may_open)
+
     def _read(self, op, request, context):
         source = "iris"
+        deadline = time.monotonic() + self.read_budget_s
         try:
             session = self.session(_one(request.headers, "cookie"))
+            self._cap_session(session, deadline)
+            if time.monotonic() >= deadline:
+                return _unreadable(source, "no_answer")
             context["user"] = parse("getSession", 200, session.user).model_dump()
             if context["user"]["role"] not in op.roles:
                 return _refused(403)
@@ -135,10 +157,11 @@ class Portal:
             if session.user["tenants"] != ["lab"]:
                 return _refused(403)
             source = "access_log" if op.name == "listAccessLog" else "case_state"
-            if source == "access_log":
-                data = self.audit.page(session.user["role"], **params)
-            else:
-                data = self.store.read(op.name, params, session.may_open)
+            if time.monotonic() >= deadline:
+                return _unreadable(source, "no_answer")
+            data = self._read_source(op, source, session, params, deadline)
+            if time.monotonic() >= deadline:
+                return _unreadable(source, "no_answer")
             _scope(data, context["case_id"], context["epoch"])
             if op.name == "getCitedLine" and any(data[k] != params[k] for k in ("run_id", "ref")):
                 return _unreadable(source, "bad_answer")
@@ -148,7 +171,7 @@ class Portal:
             return _refused(exc.args[0])
         except IrisUnavailable as exc:
             return _unreadable("iris", exc.args[0])
-        except (KeyError, TypeError, ValidationError, AttributeError):
+        except (_BadAnswer, KeyError, TypeError, ValidationError, AttributeError):
             return _unreadable(source, "bad_answer")
         except ValueError as exc:
             if len(exc.args) == 2 and exc.args[1] in ("malformed", "missing", "out_of_range", "not_in_report"):
@@ -160,9 +183,9 @@ class Portal:
             return _unreadable(source, "no_answer")
 
 
-def create_app(credential, store, audit, session=IrisSession, capacity=8):
+def create_app(credential, store, audit, session=IrisSession, capacity=8, read_budget_s=READ_BUDGET_S):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
-    portal = Portal(credential, store, audit, session, capacity)
+    portal = Portal(credential, store, audit, session, capacity, read_budget_s=read_budget_s)
     for op in TABLE:
         if op.release == 1 and op.method == "GET":
             app.add_api_route("/api/v1" + op.path, portal.handler(op), name=op.name, methods=["GET"])
